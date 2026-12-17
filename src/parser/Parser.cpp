@@ -698,8 +698,9 @@ std::unique_ptr<ast::VariableDecl> Parser::tryParseVariableDecl() {
     }
 
     std::unique_ptr<ast::Node> type;
-    // 只有 Explicit 类型（没有 let/var）才需要显式类型
-    if (kind == ast::VariableKind::Explicit) {
+    // Explicit 必须写类型；late let 也必须写类型；late var 仍然非法。
+    if (kind == ast::VariableKind::Explicit ||
+        (isLate && kind == ast::VariableKind::Let)) {
       if (auto parsedType = parseType()) {
         type = std::move(parsedType);
       }
@@ -806,6 +807,8 @@ std::unique_ptr<ast::FunctionDecl> Parser::parseFunctionDecl() {
       tempSpecifiers += "virtual ";
     } else if (match(lexer::TokenType::Abstract)) {
       tempSpecifiers += "abstract ";
+    } else if (match(lexer::TokenType::Override)) {
+      tempSpecifiers += "override ";
     } else {
       break;
     }
@@ -844,6 +847,8 @@ std::unique_ptr<ast::FunctionDecl> Parser::parseFunctionDecl() {
       specifiers += (specifiers.empty() ? "" : " ") + std::string("virtual");
     } else if (match(lexer::TokenType::Abstract)) {
       specifiers += (specifiers.empty() ? "" : " ") + std::string("abstract");
+    } else if (match(lexer::TokenType::Override)) {
+      specifiers += (specifiers.empty() ? "" : " ") + std::string("override");
     } else {
       break;
     }
@@ -1169,13 +1174,15 @@ std::unique_ptr<ast::FunctionDecl> Parser::parseFunctionDecl() {
   std::unique_ptr<ast::Node> body;
   std::unique_ptr<ast::Expression> arrowExpr;
 
-  // 解析 super() 构造函数调用
-  std::unique_ptr<ast::Expression> superCall;
+  // 解析 base() 构造函数调用
+  std::unique_ptr<ast::Expression> baseCall;
   if (match(lexer::TokenType::Colon)) {
-    if (match(lexer::TokenType::Super)) {
-      expect(lexer::TokenType::LParen, "Expected '(' after 'super'");
-      superCall = parseExpression();
-      expect(lexer::TokenType::RParen, "Expected ')' after super arguments");
+    if (match(lexer::TokenType::Base)) {
+      expect(lexer::TokenType::LParen, "Expected '(' after 'base'");
+      if (!check(lexer::TokenType::RParen)) {
+        baseCall = parseExpression();
+      }
+      expect(lexer::TokenType::RParen, "Expected ')' after base arguments");
     }
   }
 
@@ -1206,7 +1213,7 @@ std::unique_ptr<ast::FunctionDecl> Parser::parseFunctionDecl() {
   return std::make_unique<ast::FunctionDecl>(
       specifiers, name, std::move(templateParams), std::move(params),
       std::move(returnType), std::move(whereClause), std::move(requiresClause),
-      std::move(body), std::move(arrowExpr), isImmutable, std::move(superCall),
+      std::move(body), std::move(arrowExpr), isImmutable, std::move(baseCall),
       isVariadic, isStatic);
 }
 
@@ -1281,6 +1288,12 @@ std::unique_ptr<ast::ClassDecl> Parser::parseClassDecl() {
     } while (match(lexer::TokenType::Comma));
   }
 
+  // 类级 where 约束：class Box<T> where Comparable<T> { ... }
+  std::unique_ptr<ast::WhereClause> whereClause;
+  if (match(lexer::TokenType::Where)) {
+    whereClause = parseWhereClause();
+  }
+
   expect(lexer::TokenType::LBrace, "Expected '{' after class declaration");
 
   std::vector<std::unique_ptr<ast::Node>> members;
@@ -1346,7 +1359,8 @@ std::unique_ptr<ast::ClassDecl> Parser::parseClassDecl() {
 
   return std::make_unique<ast::ClassDecl>(
       specifiers, name, std::move(templateParams), baseClass,
-      std::move(baseClasses), std::move(interfaces), std::move(members));
+      std::move(baseClasses), std::move(interfaces), std::move(members),
+      std::move(whereClause));
 }
 
 // 解析接口声明
@@ -1448,6 +1462,24 @@ std::unique_ptr<ast::ConceptDecl> Parser::parseConceptDecl() {
 
   // 解析约束（可选）
   std::vector<std::unique_ptr<ast::Node>> constraints;
+
+  // 推荐写法：concept Addable<T> = requires (T a, T b) { ... };
+  if (match(lexer::TokenType::Assign)) {
+    if (!match(lexer::TokenType::Requires)) {
+      error("Expected 'requires' after '=' in concept declaration");
+      return nullptr;
+    }
+    auto requiresExpr = parseRequiresExpression();
+    if (!requiresExpr) {
+      return nullptr;
+    }
+    constraints.push_back(std::move(requiresExpr));
+    expect(lexer::TokenType::Semicolon,
+           "Expected ';' after concept requires clause");
+    return std::make_unique<ast::ConceptDecl>(
+        name, std::move(templateParams), std::move(constraints));
+  }
+
   if (match(lexer::TokenType::Where)) {
     // 简化处理：跳过 where 子句内容直到 { 或 ;
     while (!check(lexer::TokenType::LBrace) &&
@@ -1631,6 +1663,18 @@ std::unique_ptr<ast::StructDecl> Parser::parseStructDecl() {
   std::string name = currentToken->getValue();
   advance();
 
+  // 解析模板参数：struct Point<T> { ... }
+  std::vector<std::unique_ptr<ast::Node>> templateParams;
+  if (match(lexer::TokenType::Lt)) {
+    auto rawTemplateParams = parseTemplateParameters();
+    for (auto &param : rawTemplateParams) {
+      templateParams.push_back(std::unique_ptr<ast::Node>(param.release()));
+    }
+    if (!match(lexer::TokenType::Gt)) {
+      error("Expected '>' after template parameters");
+    }
+  }
+
   expect(lexer::TokenType::LBrace, "Expected '{' after struct declaration");
 
   std::vector<std::unique_ptr<ast::Node>> members;
@@ -1642,6 +1686,7 @@ std::unique_ptr<ast::StructDecl> Parser::parseStructDecl() {
   expect(lexer::TokenType::RBrace, "Expected '}' after struct body");
 
   return std::make_unique<ast::StructDecl>(specifiers, name,
+                                           std::move(templateParams),
                                            std::move(members));
 }
 
@@ -1982,6 +2027,8 @@ std::unique_ptr<ast::Statement> Parser::parseStatement() {
     return attachAttributes(parseIfStmt());
   } else if (match(lexer::TokenType::While)) {
     return attachAttributes(parseWhileStmt());
+  } else if (match(lexer::TokenType::Do)) {
+    return attachAttributes(parseDoWhileStmt());
   } else if (match(lexer::TokenType::Return)) {
     return attachAttributes(parseReturnStmt());
   } else if (match(lexer::TokenType::Yield)) {
@@ -2707,10 +2754,7 @@ std::unique_ptr<ast::Expression> Parser::parseUnaryExpr() {
     }
     expect(lexer::TokenType::RParen,
            "Expected ')' after type in sizeof expression");
-    // 创建一个 SizeofExpr 表达式
-    return std::make_unique<ast::CallExpr>(
-        std::make_unique<ast::Identifier>("sizeof"),
-        std::vector<std::unique_ptr<ast::Expression>>());
+    return std::make_unique<ast::SizeofExpr>(std::move(type));
   } else if (match(lexer::TokenType::Typeof)) {
     expect(lexer::TokenType::LParen, "Expected '(' after 'typeof'");
     auto expr = parseExpression();
@@ -2733,7 +2777,7 @@ std::unique_ptr<ast::Expression> Parser::parsePrimaryExpr() {
   if (match(lexer::TokenType::Self)) {
     expr = std::make_unique<ast::Identifier>("self");
   } else if (match(lexer::TokenType::Base)) {
-    expr = std::make_unique<ast::SuperExpr>();
+    expr = std::make_unique<ast::BaseExpr>();
   } else if (match(lexer::TokenType::BuiltinVar)) {
     std::string name = previousToken->getValue();
     expr = std::make_unique<ast::BuiltinVarExpr>(name);
@@ -2814,13 +2858,24 @@ std::unique_ptr<ast::Expression> Parser::parsePrimaryExpr() {
       restoreState(state); // 回退
     }
 
-    if (!shouldParseLambda && (check(lexer::TokenType::LBracket) ||
-                               check(lexer::TokenType::IntegerLiteral) ||
-                               check(lexer::TokenType::FloatingLiteral) ||
-                               check(lexer::TokenType::StringLiteral) ||
-                               check(lexer::TokenType::BooleanLiteral) ||
-                               check(lexer::TokenType::CharacterLiteral) ||
-                               check(lexer::TokenType::Null))) {
+    bool identifierCallArray = false;
+    if (check(lexer::TokenType::Identifier)) {
+      ParserState state = saveState();
+      advance();
+      identifierCallArray = check(lexer::TokenType::LParen) ||
+                            check(lexer::TokenType::Dot) ||
+                            check(lexer::TokenType::Arrow);
+      restoreState(state);
+    }
+
+    if (!shouldParseLambda &&
+        (identifierCallArray || check(lexer::TokenType::LBracket) ||
+         check(lexer::TokenType::IntegerLiteral) ||
+         check(lexer::TokenType::FloatingLiteral) ||
+         check(lexer::TokenType::StringLiteral) ||
+         check(lexer::TokenType::BooleanLiteral) ||
+         check(lexer::TokenType::CharacterLiteral) ||
+         check(lexer::TokenType::Null))) {
       expr = parseArrayInit();
     } else {
       expr = parseLambdaOrArrayInit();
@@ -2912,7 +2967,10 @@ Parser::parsePostfixExpr(std::unique_ptr<ast::Expression> expr) {
       expr = std::make_unique<ast::UnaryExpr>(ast::UnaryExpr::Op::ForceUnwrap,
                                               std::move(expr));
     } else if (match(lexer::TokenType::Range)) {
-      expr = parseRangeExpr(std::move(expr));
+      expr = parseRangeExpr(std::move(expr), ast::BinaryExpr::Op::Range);
+    } else if (match(lexer::TokenType::RangeInclusive)) {
+      expr = parseRangeExpr(std::move(expr),
+                            ast::BinaryExpr::Op::RangeInclusive);
     } else if (match(lexer::TokenType::DoubleColon)) {
       expr = parseNamespaceAccessExpr(std::move(expr));
     } else if (match(lexer::TokenType::Ellipsis)) {
@@ -2986,10 +3044,11 @@ Parser::parseNamespaceAccessExpr(std::unique_ptr<ast::Expression> object) {
 
 // 解析范围表达式
 std::unique_ptr<ast::Expression>
-Parser::parseRangeExpr(std::unique_ptr<ast::Expression> start) {
+Parser::parseRangeExpr(std::unique_ptr<ast::Expression> start,
+                       ast::BinaryExpr::Op op) {
   auto end = parsePrimaryExpr();
-  return std::make_unique<ast::BinaryExpr>(
-      std::move(start), ast::BinaryExpr::Op::Range, std::move(end));
+  return std::make_unique<ast::BinaryExpr>(std::move(start), op,
+                                           std::move(end));
 }
 
 // 解析数组初始化
@@ -2997,9 +3056,18 @@ std::unique_ptr<ast::Expression> Parser::parseArrayInit() {
   std::vector<std::unique_ptr<ast::Expression>> elements;
 
   if (!check(lexer::TokenType::RBracket)) {
-    do {
+    auto first = parseExpression();
+    if (match(lexer::TokenType::Semicolon)) {
+      auto count = parseExpression();
+      expect(lexer::TokenType::RBracket,
+             "Expected ']' after repeated array initializer");
+      return std::make_unique<ast::ArrayInitExpr>(std::move(first),
+                                                  std::move(count));
+    }
+    elements.push_back(std::move(first));
+    while (match(lexer::TokenType::Comma)) {
       elements.push_back(parseExpression());
-    } while (match(lexer::TokenType::Comma));
+    }
   }
 
   expect(lexer::TokenType::RBracket, "Expected ']' after array elements");
@@ -3330,7 +3398,18 @@ std::unique_ptr<ast::Type> Parser::parseBasicType() {
   } else if (name == "literalview") {
     type = std::make_unique<ast::NamedType>("literalview");
   } else {
-    type = std::make_unique<ast::NamedType>(name);
+    std::string fullName = name;
+    while (check(lexer::TokenType::Dot)) {
+      ParserState dotState = saveState();
+      advance(); // consume '.'
+      if (!check(lexer::TokenType::Identifier)) {
+        restoreState(dotState);
+        break;
+      }
+      fullName += "." + currentToken->getValue();
+      advance();
+    }
+    type = std::make_unique<ast::NamedType>(fullName);
   }
 
   // 检查是否有泛型参数 <Type1, Type2, ...>
@@ -3540,15 +3619,28 @@ std::unique_ptr<ast::Node> Parser::parseParameter() {
   bool isVariadic = false;
   bool isSelf = false;
   bool isSelfImmutable = false;
+  bool isOut = false;
+
+  if (match(lexer::TokenType::Out)) {
+    isOut = true;
+  }
 
   // 检查是否是变参（... 在参数开头）
   if (match(lexer::TokenType::Ellipsis)) {
     isVariadic = true;
+    if (isOut) {
+      error("out cannot be applied to a variadic parameter");
+      return nullptr;
+    }
     return std::make_unique<ast::Parameter>("", nullptr, nullptr, true);
   }
 
   // 检查是否是 self 或 self! 参数
   if (check(lexer::TokenType::Self)) {
+    if (isOut) {
+      error("out cannot be applied to self");
+      return nullptr;
+    }
     advance();
     isSelf = true;
     if (match(lexer::TokenType::Not)) {
@@ -3565,6 +3657,28 @@ std::unique_ptr<ast::Node> Parser::parseParameter() {
                                             isSelfImmutable);
   }
 
+  // 支持 name: Type 形式的参数（属性 setter 文档使用 value: int）。
+  if (check(lexer::TokenType::Identifier)) {
+    ParserState nameState = saveState();
+    std::string potentialName = currentToken->getValue();
+    advance();
+    if (match(lexer::TokenType::Colon)) {
+      auto namedType = parseType();
+      if (!namedType) {
+        error("Expected type after ':' in parameter");
+        return nullptr;
+      }
+      std::unique_ptr<ast::Expression> defaultValue;
+      if (match(lexer::TokenType::Assign)) {
+        defaultValue = parseExpression();
+      }
+      return std::make_unique<ast::Parameter>(
+          potentialName, std::move(namedType), std::move(defaultValue),
+          false);
+    }
+    restoreState(nameState);
+  }
+
   if (!check(lexer::TokenType::Identifier) && !isTypeKeyword() &&
       !check(lexer::TokenType::LParen)) {
     error("Expected parameter type");
@@ -3572,6 +3686,17 @@ std::unique_ptr<ast::Node> Parser::parseParameter() {
   }
 
   auto type = parseType();
+  if (isOut) {
+    auto *refType = dynamic_cast<ast::ReferenceType *>(type.get());
+    if (!refType) {
+      error("out requires a reference parameter type: out T&");
+      return nullptr;
+    }
+    if (dynamic_cast<ast::ReadonlyType *>(refType->baseType.get())) {
+      error("out cannot be applied to a readonly reference: out T!&");
+      return nullptr;
+    }
+  }
 
   // 检查是否是变参（... 在类型之后）
   if (match(lexer::TokenType::Ellipsis)) {
@@ -3590,7 +3715,8 @@ std::unique_ptr<ast::Node> Parser::parseParameter() {
   }
 
   return std::make_unique<ast::Parameter>(name, std::move(type),
-                                          std::move(defaultValue), isVariadic);
+                                          std::move(defaultValue), isVariadic,
+                                          false, false, isOut);
 }
 
 // 解析参数包
@@ -3707,17 +3833,77 @@ std::unique_ptr<ast::RequiresExpression> Parser::parseRequiresExpression() {
   std::vector<std::unique_ptr<ast::Node>> params;
   std::vector<std::unique_ptr<ast::Requirement>> requirements;
 
+  // 可选参数列表：requires (T a, T b) { ... }
+  bool hasParams = false;
   if (!check(lexer::TokenType::RParen)) {
-    requirements = parseRequirementList();
+    ParserState paramState = saveState();
+    auto firstParam = parseParameter();
+    if (firstParam && (check(lexer::TokenType::Comma) ||
+                       check(lexer::TokenType::RParen))) {
+      hasParams = true;
+      params.push_back(std::move(firstParam));
+      while (match(lexer::TokenType::Comma)) {
+        auto param = parseParameter();
+        if (!param) {
+          return nullptr;
+        }
+        params.push_back(std::move(param));
+      }
+    } else {
+      restoreState(paramState);
+    }
   }
 
-  expect(lexer::TokenType::RParen, "Expected ')' after requires expression");
+  if (hasParams) {
+    expect(lexer::TokenType::RParen,
+           "Expected ')' after requires parameters");
+    // concept 语法：requires (T a, T b) { requirements }
+    if (match(lexer::TokenType::LBrace)) {
+      requirements = parseRequirementList();
+      expect(lexer::TokenType::RBrace,
+             "Expected '}' after concept requirements");
+    }
+  } else {
+    if (!check(lexer::TokenType::RParen)) {
+      requirements = parseRequirementList();
+    }
+    expect(lexer::TokenType::RParen,
+           "Expected ')' after requires expression");
+  }
+
   return std::make_unique<ast::RequiresExpression>(std::move(params),
                                                    std::move(requirements));
 }
 
 // 解析需求
 std::unique_ptr<ast::Requirement> Parser::parseRequirement() {
+  if (match(lexer::TokenType::LBrace)) {
+    auto expr = parseExpression();
+    if (!expr) {
+      error("Expected expression in compound requirement");
+      return nullptr;
+    }
+    expect(lexer::TokenType::RBrace,
+           "Expected '}' after compound requirement expression");
+    std::unique_ptr<ast::Type> targetType;
+    if (match(lexer::TokenType::Arrow)) {
+      targetType = parseType();
+      if (!targetType) {
+        error("Expected type after '->' in compound requirement");
+        return nullptr;
+      }
+    }
+    return std::make_unique<ast::Requirement>(
+        ast::Requirement::RequirementType::Compound, std::move(expr),
+        std::move(targetType));
+  }
+
+  if (match(lexer::TokenType::Requires)) {
+    auto type = parseType();
+    return std::make_unique<ast::Requirement>(
+        ast::Requirement::RequirementType::Typename, std::move(type));
+  }
+
   if (check(lexer::TokenType::Identifier)) {
     auto type = parseType();
 
@@ -3755,9 +3941,24 @@ std::unique_ptr<ast::Requirement> Parser::parseRequirement() {
 std::vector<std::unique_ptr<ast::Requirement>> Parser::parseRequirementList() {
   std::vector<std::unique_ptr<ast::Requirement>> requirements;
 
-  do {
-    requirements.push_back(parseRequirement());
-  } while (match(lexer::TokenType::Comma));
+  while (true) {
+    auto requirement = parseRequirement();
+    if (!requirement) {
+      break;
+    }
+    requirements.push_back(std::move(requirement));
+
+    bool separator = match(lexer::TokenType::Semicolon) ||
+                     match(lexer::TokenType::Comma);
+    if (check(lexer::TokenType::RBrace) ||
+        check(lexer::TokenType::RParen) ||
+        check(lexer::TokenType::EndOfFile)) {
+      break;
+    }
+    if (!separator) {
+      break;
+    }
+  }
 
   return requirements;
 }
@@ -3877,6 +4078,21 @@ std::unique_ptr<ast::Pattern> Parser::parsePattern() {
       return pattern;
     }
     advance();
+    std::unique_ptr<ast::Expression> patternExpr =
+        std::make_unique<ast::Identifier>(val);
+    while (match(lexer::TokenType::Dot)) {
+      if (!check(lexer::TokenType::Identifier)) {
+        error("Expected enum member after '.' in pattern");
+        return nullptr;
+      }
+      std::string member = currentToken->getValue();
+      advance();
+      patternExpr = std::make_unique<ast::MemberExpr>(
+          std::move(patternExpr), member, false);
+    }
+    if (dynamic_cast<ast::MemberExpr *>(patternExpr.get())) {
+      return std::make_unique<ast::Pattern>(std::move(patternExpr));
+    }
     return std::make_unique<ast::Pattern>(
         std::make_unique<ast::Identifier>(val));
   } else if (match(lexer::TokenType::IntegerLiteral)) {
@@ -3956,6 +4172,10 @@ std::unique_ptr<ast::CatchStmt> Parser::parseCatchStmt() {
 }
 
 std::unique_ptr<ast::Statement> Parser::parseDeferStmt() {
+  if (check(lexer::TokenType::LBrace)) {
+    auto body = parseCompoundStmt();
+    return std::make_unique<ast::DeferStmt>(std::move(body));
+  }
   auto expr = parseExpression();
   expect(lexer::TokenType::Semicolon, "Expected ';' after defer expression");
   return std::make_unique<ast::DeferStmt>(std::move(expr));

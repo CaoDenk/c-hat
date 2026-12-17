@@ -12,6 +12,7 @@
 #include "expressions/ConditionalExpr.h"
 #include "expressions/TypeIsExpr.h"
 #include "expressions/TypeofExpr.h"
+#include "expressions/SizeofExpr.h"
 #include "expressions/MetaFieldAccessExpr.h"
 #include "expressions/DeleteExpr.h"
 #include "expressions/ExpansionExpr.h"
@@ -26,8 +27,7 @@
 #include "expressions/SelfExpr.h"
 #include "expressions/StructInitExpr.h"
 #include "expressions/SubscriptExpr.h"
-#include "expressions/SuperExpr.h"
-#include "expressions/ThisExpr.h"
+#include "expressions/BaseExpr.h"
 #include "expressions/TupleExpr.h"
 #include "expressions/UnaryExpr.h"
 

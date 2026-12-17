@@ -76,8 +76,12 @@ func conditional_init(bool use_fast_path) {
 1. `late` 声明的变量在栈上预留空间，但不调用构造函数
 2. 首次赋值时，编译器确保在预留空间上构造（RVO）
 3. 编译器追踪所有代码路径，确保在使用前已初始化
-4. 如果初始化失败（如抛出异常），变量保持未构造状态，不会调用析构函数
-5. 如果成功初始化，作用域结束时自动调用析构函数
+4. 初始化状态按**变量级**检查，不做逐元素/逐字段分析
+5. 固定数组是整体值：只有整体初始化/整体赋值才算初始化；`a[0] = ...` 不改变整体状态
+6. 大数组使用 `[value; N]` 批量初始化；`N` 必须是编译期常量
+7. 跨函数初始化使用 `out T&` 契约；`out T!&` 非法，调用点写 `fill(&a)`
+8. 如果初始化失败（如抛出异常），变量保持未构造状态，不会调用析构函数
+9. 如果成功初始化，作用域结束时自动调用析构函数
 
 ### 2.3 示例
 
@@ -137,7 +141,7 @@ Point^ pt = new Point(1.0, 2.0);
 #### 语法
 
 ```
-delete_expression ::= 'delete' expression
+delete_expression ::= 'delete' '[' ']'? expression
 ```
 
 #### 语义
@@ -155,9 +159,9 @@ int^ p = new int(42);
 delete p;
 // p 现在悬空，不应再使用
 
-// 删除数组
+// 删除数组：推荐写 delete[]
 int[] arr = new int[10];
-delete arr;
+delete[] arr;
 
 // 删除类对象
 Point^ pt = new Point(1.0, 2.0);
@@ -252,7 +256,7 @@ class File {
 class File {
     int fd;
     
-    public ~ {
+    public ~File() {
         if (fd >= 0) {
             close(fd);
         }
@@ -264,16 +268,18 @@ class File {
 
 ```cpp
 func readFile(string path) -> string {
-    var file = File(path);  // 调用 init
-    defer file.~();         // 确保析构（可选，RAII自动处理）
-    
+    var file = File(path);  // 调用 File(...) 构造函数
+    // 离开作用域时自动调用 ~File()，不需要手动 defer
     return file.readAll();
-}  // file 在这里自动销毁，调用 ~File()
+}
 ```
 
 ## 6. 所有权系统
 
-### 6.1 所有权规则
+### 6.1 所有权规则（设计目标）
+
+> ⚠️ 当前实现没有借用检查器。下面是语言的设计目标，不是编译器强制保证；
+> 实际语义是 RAII + move + 可选智能指针。
 
 1. 每个值有且只有一个所有者
 2. 当所有者离开作用域，值被销毁
@@ -285,20 +291,21 @@ func readFile(string path) -> string {
 class UniquePtr<T> {
     T^ ptr;
     
-    public func init(T^ p) {
+    public UniquePtr(T^ p) {
         ptr = p;
     }
     
-    public ~ {
+    public ~UniquePtr() {
         delete ptr;
     }
     
-    // 禁止拷贝
-    delete func UniquePtr(UniquePtr& other);
-    delete func operator=(UniquePtr& other);
+    // 禁止拷贝：当前实现尚未支持 deleted 函数声明，
+    // 这里只保留设计意图。
+    // UniquePtr(UniquePtr& other) = deleted;
+    // operator=(UniquePtr& other) = deleted;
     
     // 允许移动
-    public  UniquePtr(UniquePtr~ other) {
+    public UniquePtr(UniquePtr~ other) {
         ptr = other.ptr;
         other.ptr = null;
     }

@@ -56,7 +56,7 @@ TEST_CASE("Semantic: Variable declarations", "[semantic][variables]") {
     REQUIRE(analyzeSource("let pi = 3.14;") == true);
   }
 
-  SECTION("Late variable") { REQUIRE(analyzeSource("late int x;") == true); }
+  SECTION("Late variable") { REQUIRE(analyzeSource("func test() { late int x; }") == true); }
 
   SECTION("Const variable") {
     REQUIRE(analyzeSource("const int x = 10;") == true);
@@ -102,11 +102,11 @@ TEST_CASE("Semantic: Array literals", "[semantic][arrays]") {
 
 TEST_CASE("Semantic: Late variables", "[semantic][late]") {
   SECTION("Late variable with type") {
-    REQUIRE(analyzeSource("late int x;") == true);
+    REQUIRE(analyzeSource("func test() { late int x; }") == true);
   }
 
   SECTION("Late variable without type") {
-    REQUIRE(analyzeSource("late var x;") == true);
+    REQUIRE(analyzeSource("func test() { late var x; }") == false);
   }
 }
 
@@ -141,5 +141,35 @@ TEST_CASE("Semantic: Expression type checking", "[semantic][expressions]") {
   SECTION("Function call") {
     REQUIRE(analyzeSource("func foo(int x) -> int { return x; } func test() -> "
                           "int { return foo(42); }") == true);
+  }
+}
+
+TEST_CASE("Semantic: readonly views are one-way", "[semantic][readonly]") {
+  SECTION("mutable slice can be passed to a readonly parameter") {
+    REQUIRE(analyzeSource(R"(
+      func take(int![] xs) { }
+      func use(int[] xs) { take(xs); }
+    )") == true);
+  }
+
+  SECTION("readonly slice cannot be passed to a mutable parameter") {
+    REQUIRE(analyzeSource(R"(
+      func fill(int[] xs) { }
+      func use(int![] ro) { fill(ro); }
+    )") == false);
+  }
+
+  SECTION("literalview cannot be converted to a writable pointer") {
+    REQUIRE(analyzeSource(R"(
+      func write(byte^ p) { }
+      func use() { write("hello"); }
+    )") == false);
+  }
+
+  SECTION("literalview can be converted to a readonly pointer") {
+    REQUIRE(analyzeSource(R"(
+      func read(byte!^ p) { }
+      func use() { read("hello"); }
+    )") == true);
   }
 }

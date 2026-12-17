@@ -16,6 +16,21 @@ namespace semantic {
 
 namespace fs = std::filesystem;
 
+struct ModuleFunctionAlias {
+  std::string name;
+  std::string linkName;
+};
+
+struct ModuleTypeAlias {
+  std::string name;
+  std::string linkName;
+};
+
+struct ModuleVariableAlias {
+  std::string name;
+  std::string linkName;
+};
+
 class ModuleLoader {
 public:
   ModuleLoader(const std::string &stdlibPath) : stdlibPath_(stdlibPath) {
@@ -47,16 +62,40 @@ public:
   std::string
   modulePathToString(const std::vector<std::string> &modulePath) const;
 
+  void addFunctionAlias(const std::string &name, const std::string &linkName);
+
+  const std::vector<ModuleFunctionAlias> &getFunctionAliases() const {
+    return functionAliases_;
+  }
+
+  void addTypeAlias(const std::string &name, const std::string &linkName);
+
+  const std::vector<ModuleTypeAlias> &getTypeAliases() const {
+    return typeAliases_;
+  }
+
+  void addVariableAlias(const std::string &name, const std::string &linkName);
+
+  const std::vector<ModuleVariableAlias> &getVariableAliases() const {
+    return variableAliases_;
+  }
+
 private:
   std::string stdlibPath_;
   std::vector<std::string> modulePaths_;
   std::unordered_set<std::string> loadedModules_;
   std::unordered_set<std::string> loadingModules_;
+  std::vector<ModuleFunctionAlias> functionAliases_;
+  std::vector<ModuleTypeAlias> typeAliases_;
+  std::vector<ModuleVariableAlias> variableAliases_;
 
   fs::path modulePathToFilePath(const std::vector<std::string> &modulePath);
 
   std::unique_ptr<ast::Program> parseFile(const fs::path &filePath);
 };
+
+// 递归加载 import 的模块，并把模块声明追加到主程序。
+void loadImportsInto(ast::Program &program, ModuleLoader &loader);
 
 } // namespace semantic
 } // namespace c_hat

@@ -39,6 +39,7 @@ static std::unordered_map<std::string, TokenType> keywordMap = {
     {"yield", TokenType::Yield},
     {"comptime", TokenType::Comptime},
     {"late", TokenType::Late},
+    {"out", TokenType::Out},
     {"var", TokenType::Var},
     {"let", TokenType::Let},
     {"void", TokenType::Void},
@@ -65,7 +66,6 @@ static std::unordered_map<std::string, TokenType> keywordMap = {
     {"null", TokenType::Null},
     {"self", TokenType::Self},
     {"base", TokenType::Base},
-    {"super", TokenType::Super},
     {"new", TokenType::New},
     {"delete", TokenType::Delete},
     {"if", TokenType::If},
@@ -193,6 +193,9 @@ std::string Token::toString() const {
   case TokenType::Late:
     typeStr = "Late";
     break;
+  case TokenType::Out:
+    typeStr = "Out";
+    break;
   case TokenType::Var:
     typeStr = "Var";
     break;
@@ -258,9 +261,6 @@ std::string Token::toString() const {
     break;
   case TokenType::Base:
     typeStr = "Base";
-    break;
-  case TokenType::Super:
-    typeStr = "Super";
     break;
   case TokenType::New:
     typeStr = "New";
@@ -514,6 +514,9 @@ std::string Token::toString() const {
   case TokenType::Range:
     typeStr = "Range";
     break;
+  case TokenType::RangeInclusive:
+    typeStr = "RangeInclusive";
+    break;
   case TokenType::Dollar:
     typeStr = "Dollar";
     break;
@@ -684,8 +687,10 @@ std::optional<Token> Lexer::processNumber() {
     column++;
   }
 
-  // 处理小数部分
-  if (!isEOF() && currentChar() == '.') {
+  // 处理小数部分。只有“点后面是数字”才当成小数点，避免把 0..4
+  // 这类范围表达式误读成浮点字面量 0.
+  if (!isEOF() && currentChar() == '.' && peekChar() != '.' &&
+      std::isdigit(peekChar())) {
     isFloat = true;
     number += '.';
     advance();
@@ -1080,6 +1085,11 @@ std::optional<Token> Lexer::processOperator() {
         advance();
         column++;
         return Token(TokenType::Ellipsis, "...", startLine, startColumn);
+      }
+      if (!isEOF() && currentChar() == '=') {
+        advance();
+        column++;
+        return Token(TokenType::RangeInclusive, "..=", startLine, startColumn);
       }
       return Token(TokenType::Range, "..", startLine, startColumn);
     }

@@ -2,10 +2,19 @@
 // 测试 parser → semantic → LLVM codegen → JIT 执行 完整链路
 #include "../src/parser/Parser.h"
 #include "../src/semantic/SemanticAnalyzer.h"
+#include "../src/semantic/ModuleLoader.h"
 #include "../src/llvm/LLVMCodeGenerator.h"
 #include <catch2/catch_test_macros.hpp>
+#include <csignal>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using namespace c_hat;
 
@@ -19,6 +28,7 @@ static int compileAndRun(const std::string &source) {
   if (analyzer.hasError()) return -2;
 
   llvm_codegen::LLVMCodeGenerator codeGen("test_module");
+  codeGen.setSemanticModel(&analyzer.getSemanticModel());
   codeGen.generate(std::move(program));
   if (!codeGen.verifyIR()) return -3;
   if (!codeGen.hasJIT()) return -4;
@@ -27,9 +37,85 @@ static int compileAndRun(const std::string &source) {
   return codeGen.runJIT("main");
 }
 
+
+static int compileAndRunWithModules(const std::string &source,
+                                    const std::string &moduleDir) {
+  parser::Parser parser(source);
+  auto program = parser.parseProgram();
+  if (!program) return -1;
+
+  semantic::ModuleLoader moduleLoader(std::vector<std::string>{moduleDir});
+  semantic::loadImportsInto(*program, moduleLoader);
+
+  semantic::SemanticAnalyzer analyzer(std::vector<std::string>{moduleDir}, false);
+  analyzer.setModuleFunctionAliases(moduleLoader.getFunctionAliases());
+  analyzer.setModuleTypeAliases(moduleLoader.getTypeAliases());
+  analyzer.setModuleVariableAliases(moduleLoader.getVariableAliases());
+  analyzer.analyze(*program);
+  if (analyzer.hasError()) return -2;
+
+  llvm_codegen::LLVMCodeGenerator codeGen("test_module_imports");
+  codeGen.setSemanticModel(&analyzer.getSemanticModel());
+  codeGen.generate(std::move(program));
+  if (!codeGen.verifyIR()) return -3;
+  if (!codeGen.hasJIT()) return -4;
+  return codeGen.runJIT("main");
+}
+
+TEST_CASE("Integration: global variables", "[integration][global]") {
+  REQUIRE(compileAndRun(
+      "var g = 40;\n"
+      "func main() -> int {\n"
+      "    g = g + 2;\n"
+      "    return g;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "var a = 40;\n"
+      "var b = 2;\n"
+      "func main() -> int { return a + b; }\n") == 42);
+}
+
 TEST_CASE("Integration: main returns constant", "[integration][e2e]") {
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: logical short circuit", "[integration][logic]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "func touch(Box^ b) -> bool { b->value = b->value + 1; return true; }\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    if (false && touch(b)) { return 1; }\n"
+      "    if (true || touch(b)) { }\n"
+      "    return b->value + 42;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    long a = 4;\n"
+      "    long b = 8;\n"
+      "    if (a == 4 && b == 8) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: sizeof", "[integration][sizeof]") {
+  REQUIRE(compileAndRun(
+      "struct P { int x; int y; }\n"
+      "func main() -> int {\n"
+      "    long a = sizeof(int);\n"
+      "    long b = sizeof(long);\n"
+      "    long c = sizeof(int[3]);\n"
+      "    long d = sizeof(P);\n"
+      "    if (a != 4) { return 1; }\n"
+      "    if (b != 8) { return 2; }\n"
+      "    if (c != 12) { return 3; }\n"
+      "    if (d != 8) { return 4; }\n"
       "    return 42;\n"
       "}\n") == 42);
 }
@@ -72,3 +158,1992 @@ TEST_CASE("Integration: function call", "[integration][e2e]") {
       "    return r;\n"
       "}\n") == 42);
 }
+
+TEST_CASE("Integration: compound assignment and increment", "[integration][ops]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var x = 40;\n"
+      "    x += 2;\n"
+      "    return x;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var i = 0;\n"
+      "    i++;\n"
+      "    ++i;\n"
+      "    return i;\n"
+      "}\n") == 2);
+}
+
+TEST_CASE("Integration: constructor receives arguments", "[integration][class]") {
+  REQUIRE(compileAndRun(
+      "class P {\n"
+      "    int x;\n"
+      "    P(int v) { x = v; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    P^ p = new P(42);\n"
+      "    return 0;\n"
+      "}\n") == 0);
+}
+
+TEST_CASE("Integration: while and for loops", "[integration][loop]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var i = 0;\n"
+      "    var s = 0;\n"
+      "    while (i < 3) {\n"
+      "        s = s + i;\n"
+      "        i++;\n"
+      "    }\n"
+      "    return s;\n"
+      "}\n") == 3);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var s = 0;\n"
+      "    for (int i = 0; i < 3; i++) {\n"
+      "        s += i;\n"
+      "    }\n"
+      "    return s;\n"
+      "}\n") == 3);
+}
+
+TEST_CASE("Integration: class method and self field", "[integration][class]") {
+  REQUIRE(compileAndRun(
+      "class P {\n"
+      "    int x;\n"
+      "    P(int v) { x = v; }\n"
+      "    func add(int d) -> int {\n"
+      "        x = x + d;\n"
+      "        return x;\n"
+      "    }\n"
+      "    func get_x(self!) -> int { return self.x; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    P^ p = new P(40);\n"
+      "    p->add(2);\n"
+      "    return p->get_x();\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: virtual dispatch", "[integration][class][virtual]") {
+  REQUIRE(compileAndRun(
+      "class Animal {\n"
+      "    public int x;\n"
+      "    public Animal() { x = 0; }\n"
+      "    public virtual func speak() -> int { return 1; }\n"
+      "    public virtual func eat() -> int { return 2; }\n"
+      "    public func describe() -> int { return self.speak(); }\n"
+      "}\n"
+      "class Dog : Animal {\n"
+      "    public Dog() : base() { }\n"
+      "    public override func speak() -> int { return x + 10; }\n"
+      "}\n"
+      "class Cow : Animal {\n"
+      "    public Cow() : base() { }\n"
+      "    public override func eat() -> int { return 29; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Animal^ d = new Dog();\n"
+      "    Animal^ c = new Cow();\n"
+      "    return d->describe() + d->eat() + c->speak() + c->eat();\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: interface dispatch", "[integration][class][interface]") {
+  REQUIRE(compileAndRun(
+      "interface Drawable { func draw() -> int; }\n"
+      "interface Named { func name() -> int; }\n"
+      "class A : Drawable, Named {\n"
+      "    public func draw() -> int { return 10; }\n"
+      "    public func name() -> int { return 1; }\n"
+      "}\n"
+      "class B : Drawable {\n"
+      "    public func draw() -> int { return 31; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Drawable^ a = new A();\n"
+      "    Drawable^ b = new B();\n"
+      "    Named^ n = new A();\n"
+      "    return a->draw() + b->draw() + n->name();\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "interface I { func ia() -> int; }\n"
+      "class A : I {\n"
+      "    public virtual func va() -> int { return 1; }\n"
+      "    public func ia() -> int { return 20; }\n"
+      "}\n"
+      "class B : A {\n"
+      "    public override func va() -> int { return 2; }\n"
+      "    public override func ia() -> int { return 40; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    I^ x = new B();\n"
+      "    A^ y = new B();\n"
+      "    return x->ia() + y->va();\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: struct field assignment", "[integration][struct]") {
+  REQUIRE(compileAndRun(
+      "struct P { int x; }\n"
+      "func main() -> int {\n"
+      "    P^ p = new P();\n"
+      "    p->x = 7;\n"
+      "    return p->x;\n"
+      "}\n") == 7);
+}
+
+TEST_CASE("Integration: match statement", "[integration][match]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var total = 0;\n"
+      "    for (int i = 0; i < 4; i++) {\n"
+      "        match (i) {\n"
+      "            0 => { total = total + 1; }\n"
+      "            1 => { total = total + 10; }\n"
+      "            _ => { total = total + 100; }\n"
+      "        }\n"
+      "    }\n"
+      "    return total;\n"
+      "}\n") == 211);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var n = 5;\n"
+      "    var r = 0;\n"
+      "    match (n) {\n"
+      "        x if x > 10 => { r = 1; }\n"
+      "        x if x > 3  => { r = 2; }\n"
+      "        _           => { r = 3; }\n"
+      "    }\n"
+      "    return r;\n"
+      "}\n") == 2);
+}
+
+TEST_CASE("Integration: foreach", "[integration][foreach]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    var s = 0;\n"
+      "    foreach (var x : a) { s += x; }\n"
+      "    return s;\n"
+      "}\n") == 6);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var s = 0;\n"
+      "    foreach (var i : 0..4) { s += i; }\n"
+      "    return s;\n"
+      "}\n") == 6);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var s = 0;\n"
+      "    foreach (var i : 0..=4) { s += i; }\n"
+      "    return s;\n"
+      "}\n") == 10);
+}
+
+TEST_CASE("Integration: array and slice properties", "[integration][array]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[3] a = [0, 0, 0];\n"
+      "    a[0] = 20;\n"
+      "    a[1] = 22;\n"
+      "    int^ p = a.ptr;\n"
+      "    long l = a.len;\n"
+      "    int extra = 0;\n"
+      "    if (l > 0) { extra = 3; }\n"
+      "    return p[0] + p[1] + extra;\n"
+      "}\n") == 45);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[4] a = [10, 20, 12, 0];\n"
+      "    int[] s = a[1..3];\n"
+      "    s[0] = 40;\n"
+      "    int^ p = s.ptr;\n"
+      "    long l = a.len + s.len;\n"
+      "    int extra = 0;\n"
+      "    if (l > 0) { extra = 6; }\n"
+      "    return p[0] + p[1] + extra;\n"
+      "}\n") == 58);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[3] a = [20, 22, 3];\n"
+      "    long l = a.len + 1;\n"
+      "    if (l == 4) { return a[0] + a[1] + 3; }\n"
+      "    return 0;\n"
+      "}\n") == 45);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[4] a = [10, 20, 12, 0];\n"
+      "    int[] s = a[1..=3];\n"
+      "    long l = s.len;\n"
+      "    int extra = 0;\n"
+      "    if (l > 0) { extra = 3; }\n"
+      "    return s[0] + s[2] + extra;\n"
+      "}\n") == 23);
+}
+
+TEST_CASE("Integration: struct value construction", "[integration][struct]") {
+  REQUIRE(compileAndRun(
+      "struct P { int x; int y; }\n"
+      "func main() -> int {\n"
+      "    P p = P(40, 2);\n"
+      "    return p.x + p.y;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "struct Point<T> { T x; T y; }\n"
+      "func main() -> int {\n"
+      "    Point<int> p = Point<int>(40, 2);\n"
+      "    return p.x + p.y;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: stack object destructors", "[integration][raii]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = 42; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    { C c = C(b); }\n"
+      "    return b->value;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = 42; }\n"
+      "}\n"
+      "func f(Box^ b) -> int {\n"
+      "    { C c = C(b); return 0; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    f(b);\n"
+      "    return b->value;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = 42; }\n"
+      "}\n"
+      "func f(Box^ b) -> void {\n"
+      "    C c = C(b);\n"
+      "    throw 3;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    try { f(b); } catch (int e) { }\n"
+      "    return b->value;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = 42; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    {\n"
+      "        late C c;\n"
+      "        c = C(b);\n"
+      "    }\n"
+      "    return b->value;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = p->value + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    { C[3] arr = [C(b), C(b), C(b)]; }\n"
+      "    return b->value;\n"
+      "}\n") == 3);
+
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = p->value + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    {\n"
+      "        late C[2] arr;\n"
+      "        arr = [C(b), C(b)];\n"
+      "    }\n"
+      "    return b->value;\n"
+      "}\n") == 2);
+}
+
+TEST_CASE("Integration: goto defer registration count", "[integration][goto][defer]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "func f(Box^ b) -> void {\n"
+      "    var i = 0;\n"
+      "start:\n"
+      "    i = i + 1;\n"
+      "    defer b->value = b->value + 1;\n"
+      "    if (i < 3) { goto start; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    f(b);\n"
+      "    return b->value;\n"
+      "}\n") == 3);
+}
+
+TEST_CASE("Integration: goto cleanup", "[integration][goto][raii]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "func f(Box^ b) -> void {\n"
+      "    {\n"
+      "        defer b->value = 42;\n"
+      "        goto done;\n"
+      "    }\n"
+      "done:\n"
+      "    return;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    f(b);\n"
+      "    return b->value;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = 42; }\n"
+      "}\n"
+      "func f(Box^ b) -> void {\n"
+      "    {\n"
+      "        C c = C(b);\n"
+      "        goto done;\n"
+      "    }\n"
+      "done:\n"
+      "    return;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    f(b);\n"
+      "    return b->value;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: out array element destructor", "[integration][out][raii]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = p->value + 1; }\n"
+      "}\n"
+      "func fill(out C[2]& dst, Box^ b) { dst = [C(b), C(b)]; }\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    {\n"
+      "        late C[2] arr;\n"
+      "        fill(&arr, b);\n"
+      "    }\n"
+      "    return b->value;\n"
+      "}\n") == 2);
+}
+
+TEST_CASE("Integration: out object destructor", "[integration][out][raii]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = 42; }\n"
+      "}\n"
+      "func fill(out C& c, Box^ b) { c = C(b); }\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    {\n"
+      "        late C c;\n"
+      "        fill(&c, b);\n"
+      "    }\n"
+      "    return b->value;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: unified cleanup order", "[integration][raii][defer]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = p->value * 10 + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    {\n"
+      "        C c = C(b);\n"
+      "        defer b->value = b->value * 10 + 2;\n"
+      "    }\n"
+      "    return b->value + 20;\n"
+      "}\n") == 41);
+
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = p->value * 10 + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    {\n"
+      "        defer b->value = b->value * 10 + 2;\n"
+      "        C c = C(b);\n"
+      "    }\n"
+      "    return b->value + 20;\n"
+      "}\n") == 32);
+}
+
+TEST_CASE("Integration: FFI out reference", "[integration][ffi][out]") {
+  REQUIRE(compileAndRun(
+      "struct Timeval { long tv_sec; long tv_usec; }\n"
+      "extern \"C\" func gettimeofday(out Timeval& tv, byte^ tz) -> int;\n"
+      "func main() -> int {\n"
+      "    late Timeval tv;\n"
+      "    gettimeofday(&tv, null);\n"
+      "    if (tv.tv_sec > 0) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: out parameters", "[integration][out]") {
+  REQUIRE(compileAndRun(
+      "func assign_out(out int& x) { x = 42; }\n"
+      "func main() -> int {\n"
+      "    late int a;\n"
+      "    assign_out(&a);\n"
+      "    return a;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func fill(out int[5]& dst) {\n"
+      "    dst = [0; 5];\n"
+      "    dst[0] = 7;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    late int[5] a;\n"
+      "    fill(&a);\n"
+      "    return a[0] + a[1] + 35;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func bad(out int& x) { }\n"
+      "func main() -> int {\n"
+      "    late int a;\n"
+      "    bad(&a);\n"
+      "    return 0;\n"
+      "}\n") == -2);
+
+  REQUIRE(compileAndRun(
+      "func bad_return(out int& x, bool c) -> int {\n"
+      "    if (c) { return 0; }\n"
+      "    x = 1;\n"
+      "    return 0;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    late int a;\n"
+      "    bad_return(&a, true);\n"
+      "    return 0;\n"
+      "}\n") == -2);
+
+  REQUIRE(compileAndRun(
+      "func good(out int& x) -> int {\n"
+      "    x = 42;\n"
+      "    return 0;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    late int a;\n"
+      "    good(&a);\n"
+      "    return a;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "struct P { int x; int y; }\n"
+      "func copy_out(out P& dst, P src) { dst = src; }\n"
+      "func main() -> int {\n"
+      "    P^ s = new P();\n"
+      "    s->x = 40;\n"
+      "    s->y = 2;\n"
+      "    late P dst;\n"
+      "    copy_out(&dst, s^);\n"
+      "    return dst.x + dst.y;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "struct P { int x; int y; }\n"
+      "func bad(out P& dst) { }\n"
+      "func main() -> int {\n"
+      "    late P p;\n"
+      "    bad(&p);\n"
+      "    return 0;\n"
+      "}\n") == -2);
+
+  REQUIRE(compileAndRun(
+      "struct P { int x; int y; }\n"
+      "func fill(out P& dst) { dst = P(40, 2); }\n"
+      "func main() -> int {\n"
+      "    late P p;\n"
+      "    fill(&p);\n"
+      "    return p.x + p.y;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func assign_out(out int& x) { x = 42; }\n"
+      "func main() -> int {\n"
+      "    late let int a;\n"
+      "    assign_out(&a);\n"
+      "    return a;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func assign_out(out int& x) { x = 42; }\n"
+      "func main() -> int {\n"
+      "    let a = 0;\n"
+      "    assign_out(&a);\n"
+      "    return a;\n"
+      "}\n") == -2);
+
+  REQUIRE(compileAndRun(
+      "class C { int x; }\n"
+      "func copy_out(out C& dst, C src) { dst = src; }\n"
+      "func main() -> int {\n"
+      "    C^ s = new C();\n"
+      "    s->x = 42;\n"
+      "    late C dst;\n"
+      "    copy_out(&dst, s^);\n"
+      "    return dst.x;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: references", "[integration][reference]") {
+  REQUIRE(compileAndRun(
+      "func increment(int& x) { x = x + 1; }\n"
+      "func main() -> int {\n"
+      "    int a = 41;\n"
+      "    increment(&a);\n"
+      "    return a;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int a = 42;\n"
+      "    int& r = &a;\n"
+      "    r = r + 1;\n"
+      "    return a - 1;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func read(int!& x) -> int { return x; }\n"
+      "func main() -> int {\n"
+      "    int a = 42;\n"
+      "    return read(a);\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func set_element(int[3]& a) { a[1] = 42; }\n"
+      "func main() -> int {\n"
+      "    int[3] a = [0, 0, 0];\n"
+      "    set_element(&a);\n"
+      "    return a[1];\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: array to slice assignment", "[integration][array]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[3] a = [10, 20, 12];\n"
+      "    late int[] s;\n"
+      "    s = a;\n"
+      "    s[0] = 40;\n"
+      "    if (s.len == 3) { return a[0] + 2; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func bind(out int[]& s, int[] src) { s = src; }\n"
+      "func main() -> int {\n"
+      "    int[3] a = [10, 20, 12];\n"
+      "    late int[] s;\n"
+      "    bind(&s, a);\n"
+      "    return s[0] + s[2] + 20;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: fixed array value semantics", "[integration][array]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    int[3] b = a;\n"
+      "    b[0] = 9;\n"
+      "    return a[0] + b[0] + 32;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func change(int[3] x) -> int { x[0] = 9; return x[0]; }\n"
+      "func main() -> int {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    int[3] b = [0, 0, 0];\n"
+      "    b = a;\n"
+      "    b[1] = 8;\n"
+      "    var y = change(a);\n"
+      "    return a[0] + a[1] + b[1] + y + 22;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: late array whole assignment", "[integration][array][late]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    late int[5] a;\n"
+      "    a = [1, 2, 3, 4, 5];\n"
+      "    return a[0] + a[4] + 36;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    late int[100] a;\n"
+      "    a = [0; 100];\n"
+      "    a[0] = 20;\n"
+      "    a[99] = 22;\n"
+      "    return a[0] + a[99];\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: new array element lifecycle", "[integration][array][raii]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    static Box^ target;\n"
+      "    Box^ p;\n"
+      "    C() { p = target; }\n"
+      "    ~C() { p->value = p->value + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    C.target = b;\n"
+      "    C[] a = new C[3];\n"
+      "    delete[] a;\n"
+      "    return b->value;\n"
+      "}\n") == 3);
+}
+
+TEST_CASE("Integration: repeat array initializer", "[integration][array]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[10000] a = [0; 10000];\n"
+      "    a[0] = 1;\n"
+      "    a[9999] = 2;\n"
+      "    return a[0] + a[9999] + 39;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[3] a = [5; 3];\n"
+      "    return a[0] + a[2] + 32;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[] s = [5; 4];\n"
+      "    if (s.len == 4) { return s[0] + s[3] + 32; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: new array and delete[]", "[integration][array]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var a = new int[3];\n"
+      "    a[0] = 20;\n"
+      "    a[1] = 22;\n"
+      "    long l = a.len;\n"
+      "    int extra = 0;\n"
+      "    if (l > 0) { extra = 3; }\n"
+      "    var r = a[0] + a[1] + extra;\n"
+      "    delete[] a;\n"
+      "    return r;\n"
+      "}\n") == 45);
+}
+
+TEST_CASE("Integration: semantic expression types", "[integration][types]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    double[2] a = [1.5, 2.5];\n"
+      "    var x = a[0] + a[1];\n"
+      "    if (x > 3.9) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    double[2] a = [1.5, 2.5];\n"
+      "    double^ p = a.ptr;\n"
+      "    var x = p[0] + p[1];\n"
+      "    if (x > 3.9) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "struct P { double x; }\n"
+      "func main() -> int {\n"
+      "    P^ p = new P();\n"
+      "    p->x = 42.0;\n"
+      "    var y = p->x;\n"
+      "    if (y > 41.0) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: tuple access and destructuring", "[integration][tuple]") {
+  REQUIRE(compileAndRun(
+      "func pair() -> (int, int) { return (20, 22); }\n"
+      "func main() -> int {\n"
+      "    var (a, b) = pair();\n"
+      "    var t = (1, 2);\n"
+      "    return a + b + t[0] + t[1];\n"
+      "}\n") == 45);
+}
+
+TEST_CASE("Integration: enum match dispatch", "[integration][match][enum]") {
+  REQUIRE(compileAndRun(
+      "enum Color { Red, Green }\n"
+      "func main() -> int {\n"
+      "    Color c = Color.Green;\n"
+      "    match (c) {\n"
+      "        Color.Red => { return 1; }\n"
+      "        Color.Green => { return 42; }\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: do-while goto and enum", "[integration][control]") {
+  REQUIRE(compileAndRun(
+      "enum Color { Red, Green, Blue }\n"
+      "func main() -> int {\n"
+      "    var i = 0;\n"
+      "    do { i = i + 1; } while (i < 3);\n"
+      "    goto done;\n"
+      "    i = 99;\n"
+      "done:\n"
+      "    Color c = Color.Green;\n"
+      "    if (c == Color.Green) { return i + 1; }\n"
+      "    return 0;\n"
+      "}\n") == 4);
+}
+
+TEST_CASE("Integration: properties", "[integration][class]") {
+  REQUIRE(compileAndRun(
+      "class Counter {\n"
+      "    private int _count;\n"
+      "    public set count(value: int) { _count = value; }\n"
+      "    public get count -> int { return _count; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Counter^ c = new Counter();\n"
+      "    c->count = 42;\n"
+      "    return c->count;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: inheritance", "[integration][class]") {
+  REQUIRE(compileAndRun(
+      "class Animal {\n"
+      "    int x;\n"
+      "    Animal(int v) { x = v; }\n"
+      "    func speak() -> int { return x; }\n"
+      "}\n"
+      "class Dog : Animal {\n"
+      "    Dog(int v) : base(v) { }\n"
+      "    override func speak() -> int { return base.speak() + 1; }\n"
+      "    func base_x() -> int { return base.x; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Dog^ d = new Dog(41);\n"
+      "    return d->speak() + d->base_x() - 41;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: static members", "[integration][class]") {
+  REQUIRE(compileAndRun(
+      "class Counter {\n"
+      "    public static int count = 40;\n"
+      "    public static func get_count() -> int { return count; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Counter.count = 40;\n"
+      "    return Counter.get_count() + 2;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: interface values", "[integration][class][interface]") {
+  REQUIRE(compileAndRun(
+      "interface I { func value() -> int; }\n"
+      "class C : I { public func value() -> int { return 1; } }\n"
+      "class D : I { public func value() -> int { return 42; } }\n"
+      "func main() -> int {\n"
+      "    I c = new C();\n"
+      "    c = new D();\n"
+      "    return c.value();\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "interface I { func value() -> int; }\n"
+      "class C : I { public func value() -> int { return 42; } }\n"
+      "func take(I i) -> int { return i.value(); }\n"
+      "func make() -> I { return new C(); }\n"
+      "func main() -> int {\n"
+      "    I c = make();\n"
+      "    return take(c) + take(new C()) - 42;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: prvalue construction elision",
+          "[integration][class]") {
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part { public Part() { value = value + 1; } }\n"
+      "class Holder {\n"
+      "    public Part p;\n"
+      "    public Holder() { value = value + 10; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Holder h = Holder();\n"
+      "    return value;\n"
+      "}\n") == 11);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part { public Part() { value = value + 1; } }\n"
+      "class Holder {\n"
+      "    public Part p;\n"
+      "    public Holder() { value = value + 10; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    late Holder h;\n"
+      "    h = Holder();\n"
+      "    return value;\n"
+      "}\n") == 11);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part { public Part() { value = value + 1; } }\n"
+      "class Holder {\n"
+      "    public Part p;\n"
+      "    public Holder() { value = value + 10; }\n"
+      "}\n"
+      "func getT() -> Holder { return Holder(); }\n"
+      "func main() -> int {\n"
+      "    Holder h = getT();\n"
+      "    late Holder l;\n"
+      "    l = getT();\n"
+      "    return value;\n"
+      "}\n") == 22);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part { public Part() { value = value + 1; } }\n"
+      "class Holder {\n"
+      "    public Part p;\n"
+      "    public Holder() { value = value + 10; }\n"
+      "}\n"
+      "class Factory {\n"
+      "    public Factory() { }\n"
+      "    public func make() -> Holder { return Holder(); }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Factory f = Factory();\n"
+      "    Holder h = f.make();\n"
+      "    return value;\n"
+      "}\n") == 11);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part { public Part() { value = value + 1; } }\n"
+      "class Holder {\n"
+      "    public Part p;\n"
+      "    public Holder() { value = value + 10; }\n"
+      "}\n"
+      "class Factory {\n"
+      "    public Factory() { }\n"
+      "    public func make() -> Holder { return Holder(); }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Factory f = Factory();\n"
+      "    late Holder h;\n"
+      "    h = f.make();\n"
+      "    return value;\n"
+      "}\n") == 11);
+
+  REQUIRE(compileAndRun(
+      "class Holder { public int x; public Holder() { x = 0; } }\n"
+      "class A {\n"
+      "    public A() { }\n"
+      "    public virtual func make() -> Holder {\n"
+      "        Holder h = Holder(); h.x = 1; return h;\n"
+      "    }\n"
+      "}\n"
+      "class B : A {\n"
+      "    public B() : base() { }\n"
+      "    public override func make() -> Holder {\n"
+      "        Holder h = Holder(); h.x = 42; return h;\n"
+      "    }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    A^ a = new B();\n"
+      "    Holder h = a->make();\n"
+      "    return h.x;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class Holder { public int x; public Holder() { x = 0; } }\n"
+      "interface I { func make() -> Holder; }\n"
+      "class C : I {\n"
+      "    public func make() -> Holder {\n"
+      "        Holder h = Holder(); h.x = 42; return h;\n"
+      "    }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    I^ i = new C();\n"
+      "    Holder h = i->make();\n"
+      "    return h.x;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: class field initializers", "[integration][class]") {
+  REQUIRE(compileAndRun(
+      "class C {\n"
+      "    public int x = 40;\n"
+      "    public int y = 2;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    C c = C();\n"
+      "    return c.x + c.y;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class C {\n"
+      "    public int x = 40;\n"
+      "    public C() { value = x; }\n"
+      "}\n"
+      "func main() -> int { C c = C(); return value + c.x - 38; }\n") == 42);
+}
+
+TEST_CASE("Integration: class field constructors", "[integration][class]") {
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part { public Part() { value = value + 1; } }\n"
+      "class Holder {\n"
+      "    public Part p;\n"
+      "    public Holder() { value = value + 10; }\n"
+      "}\n"
+      "func main() -> int { Holder h = Holder(); return value; }\n") == 11);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part { public Part() { value = value + 1; } }\n"
+      "class Holder { public Part p; }\n"
+      "func main() -> int {\n"
+      "    { Holder h = Holder(); }\n"
+      "    return value;\n"
+      "}\n") == 1);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part { public Part() { value = value + 1; } }\n"
+      "class Holder { public Part[2][3] p; }\n"
+      "func main() -> int {\n"
+      "    { Holder h = Holder(); }\n"
+      "    return value;\n"
+      "}\n") == 6);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class A { public A() { value = value + 1; } }\n"
+      "class B : A { }\n"
+      "func main() -> int {\n"
+      "    { B b = B(); }\n"
+      "    return value;\n"
+      "}\n") == 1);
+}
+
+TEST_CASE("Integration: class field destructors", "[integration][class][raii]") {
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part {\n"
+      "    public Part() { }\n"
+      "    public ~Part() { value = value + 1; }\n"
+      "}\n"
+      "class Holder {\n"
+      "    public Part p;\n"
+      "    public Holder() { }\n"
+      "    public ~Holder() { value = value + 10; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    { Holder h = Holder(); }\n"
+      "    return value;\n"
+      "}\n") == 11);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part {\n"
+      "    public Part() { }\n"
+      "    public ~Part() { value = value + 1; }\n"
+      "}\n"
+      "class Holder {\n"
+      "    public Part p;\n"
+      "    public Holder() { }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    { Holder h = Holder(); }\n"
+      "    return value;\n"
+      "}\n") == 1);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class A {\n"
+      "    public A() { }\n"
+      "    public ~A() { value = value + 1; }\n"
+      "}\n"
+      "class B : A {\n"
+      "    public B() : base() { }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    { B b = B(); }\n"
+      "    return value;\n"
+      "}\n") == 1);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part {\n"
+      "    public Part() { }\n"
+      "    public ~Part() { value = value + 1; }\n"
+      "}\n"
+      "class Holder {\n"
+      "    public Part[3] p;\n"
+      "    public Holder() { }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    { Holder h = Holder(); }\n"
+      "    return value;\n"
+      "}\n") == 3);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class Part {\n"
+      "    public Part() { }\n"
+      "    public ~Part() { value = value + 1; }\n"
+      "}\n"
+      "class Holder {\n"
+      "    public Part[2][3] p;\n"
+      "    public Holder() { }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    { Holder h = Holder(); }\n"
+      "    return value;\n"
+      "}\n") == 6);
+}
+
+TEST_CASE("Integration: interface default methods",
+          "[integration][class][interface]") {
+  REQUIRE(compileAndRun(
+      "interface I {\n"
+      "    func value() -> int;\n"
+      "    func twice() -> int { return self.value() * 2; }\n"
+      "}\n"
+      "class C : I {\n"
+      "    public func value() -> int { return 21; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    I^ c = new C();\n"
+      "    return c->twice();\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "interface I {\n"
+      "    func value() -> int { return 1; }\n"
+      "    func twice() -> int { return self.value() * 2; }\n"
+      "}\n"
+      "class C : I { }\n"
+      "class D : I {\n"
+      "    public func value() -> int { return 10; }\n"
+      "    public func twice() -> int { return 5; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    I^ c = new C();\n"
+      "    I^ d = new D();\n"
+      "    return c->twice() + d->twice() + c->value();\n"
+      "}\n") == 8);
+}
+
+TEST_CASE("Integration: destructor chains", "[integration][class][raii]") {
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class A { public virtual ~A() { value = value + 1; } }\n"
+      "class B : A { public ~B() { value = value + 10; } }\n"
+      "class C : B { public ~C() { value = value + 100; } }\n"
+      "func main() -> int {\n"
+      "    A^ a = new C();\n"
+      "    delete a;\n"
+      "    return value;\n"
+      "}\n") == 111);
+
+  REQUIRE(compileAndRun(
+      "var value = 0;\n"
+      "class A {\n"
+      "    public A() { }\n"
+      "    public ~A() { value = value + 1; }\n"
+      "}\n"
+      "class B : A {\n"
+      "    public B() : base() { }\n"
+      "    public ~B() { value = value + 10; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    { B b = B(); }\n"
+      "    return value;\n"
+      "}\n") == 11);
+}
+
+TEST_CASE("Integration: explicit delete calls destructor", "[integration][class]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; Box(int v) { value = v; } }\n"
+      "class R {\n"
+      "    Box^ box;\n"
+      "    R(Box^ b) { box = b; }\n"
+      "    ~R() { box->value = 42; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box(0);\n"
+      "    R^ r = new R(b);\n"
+      "    delete r;\n"
+      "    return b->value;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: try/catch", "[integration][exception]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    try { throw 7; } catch (int e) { return e; }\n"
+      "    return 0;\n"
+      "}\n") == 7);
+
+  REQUIRE(compileAndRun(
+      "func boom() -> void { throw 9; }\n"
+      "func main() -> int {\n"
+      "    try { boom(); } catch (int e) { return e; }\n"
+      "    return 0;\n"
+      "}\n") == 9);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    try {\n"
+      "        try { throw 3; } catch (int e) { r = e; }\n"
+      "        throw 4;\n"
+      "    } catch (int e) { r = r + e; }\n"
+      "    return r;\n"
+      "}\n") == 7);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    try { throw 1; } catch (...) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: catch type matching", "[integration][exception]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    try { throw 42; }\n"
+      "    catch (double e) { r = 100; }\n"
+      "    catch (int e) { r = e; }\n"
+      "    catch (...) { r = 200; }\n"
+      "    return r;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    try { throw 2.5; }\n"
+      "    catch (int e) { r = 1; }\n"
+      "    catch (double e) { if (e > 2.0) { r = 7; } }\n"
+      "    return r;\n"
+      "}\n") == 7);
+
+  REQUIRE(compileAndRun(
+      "class ErrorA { int code; ErrorA(int c) { code = c; } }\n"
+      "class ErrorB { int code; ErrorB(int c) { code = c; } }\n"
+      "func main() -> int {\n"
+      "    try { throw new ErrorB(5); }\n"
+      "    catch (ErrorA^ e) { return 1; }\n"
+      "    catch (ErrorB^ e) { return e->code + 2; }\n"
+      "    return 0;\n"
+      "}\n") == 7);
+}
+
+TEST_CASE("Integration: catch base class and interface",
+          "[integration][exception][oop]") {
+  REQUIRE(compileAndRun(
+      "class A { }\n"
+      "class B : A { }\n"
+      "func main() -> int {\n"
+      "    try { throw new B(); }\n"
+      "    catch (A^ e) { return 42; }\n"
+      "    catch (...) { return 1; }\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "interface I { func value() -> int; }\n"
+      "interface J : I { func other() -> int; }\n"
+      "class C : J {\n"
+      "    public func value() -> int { return 1; }\n"
+      "    public func other() -> int { return 2; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    try { throw new C(); }\n"
+      "    catch (I^ e) { return 42; }\n"
+      "    catch (...) { return 1; }\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class A { public virtual func value() -> int { return 1; } }\n"
+      "class B : A {\n"
+      "    public override func value() -> int { return 2; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    A^ a = new B();\n"
+      "    try { throw a; }\n"
+      "    catch (B^ e) { return 42; }\n"
+      "    catch (...) { return 1; }\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "interface I { func value() -> int; }\n"
+      "class C : I { public func value() -> int { return 42; } }\n"
+      "func main() -> int {\n"
+      "    I^ i = new C();\n"
+      "    try { throw i; }\n"
+      "    catch (C^ e) { return 42; }\n"
+      "    catch (...) { return 1; }\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: catch fallthrough and rethrow", "[integration][exception]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    try {\n"
+      "        try { throw 3.5; }\n"
+      "        catch (int e) { r = 10; }\n"
+      "        catch (...) { r = 7; }\n"
+      "    } catch (...) { r = 99; }\n"
+      "    return r;\n"
+      "}\n") == 7);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    try {\n"
+      "        try { throw 8; }\n"
+      "        catch (double e) { r = 10; }\n"
+      "    } catch (int e) { r = e; }\n"
+      "    return r;\n"
+      "}\n") == 8);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    try {\n"
+      "        try { throw 8; }\n"
+      "        catch (int e) { throw; }\n"
+      "    } catch (int e) { r = e; }\n"
+      "    return r;\n"
+      "}\n") == 8);
+}
+
+TEST_CASE("Integration: try catch defer timing", "[integration][exception][defer]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    defer r = r + 100;\n"
+      "    try {\n"
+      "        defer r = r + 1;\n"
+      "        throw 3;\n"
+      "    } catch (int e) {\n"
+      "        r = r + 10;\n"
+      "    }\n"
+      "    return r;\n"
+      "}\n") == 11);
+
+  REQUIRE(compileAndRun(
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = 42; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    {\n"
+      "        C c = C(b);\n"
+      "        try { throw 3; } catch (int e) {\n"
+      "            if (b->value != 0) { return 1; }\n"
+      "        }\n"
+      "    }\n"
+      "    return b->value;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: defer on throw and return", "[integration][exception][defer]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    try {\n"
+      "        defer r = 7;\n"
+      "        throw 3;\n"
+      "    } catch (int e) { r = r + e; }\n"
+      "    return r;\n"
+      "}\n") == 10);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    try {\n"
+      "        defer r = r * 10 + 1;\n"
+      "        defer r = r * 10 + 2;\n"
+      "        throw 3;\n"
+      "    } catch (int e) { r = r + 0; }\n"
+      "    return r;\n"
+      "}\n") == 21);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    try {\n"
+      "        if (false) { defer r = 99; }\n"
+      "        defer r = 5;\n"
+      "        throw 3;\n"
+      "    } catch (int e) { r = r + e; }\n"
+      "    return r;\n"
+      "}\n") == 8);
+}
+
+TEST_CASE("Integration: block-scoped defer", "[integration][defer]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    {\n"
+      "        defer r = r + 1;\n"
+      "        r = 10;\n"
+      "    }\n"
+      "    if (r == 11) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    foreach (var i : 0..3) {\n"
+      "        defer r = r + 1;\n"
+      "    }\n"
+      "    return r + 39;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    foreach (var i : 0..10) {\n"
+      "        defer r = r + 1;\n"
+      "        if (i == 2) { break; }\n"
+      "    }\n"
+      "    return r + 39;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    foreach (var i : 0..3) {\n"
+      "        defer r = r + 1;\n"
+      "        if (i == 1) { continue; }\n"
+      "    }\n"
+      "    return r + 39;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    {\n"
+      "        defer {\n"
+      "            r = r + 1;\n"
+      "            r = r + 10;\n"
+      "        }\n"
+      "        r = 1;\n"
+      "    }\n"
+      "    return r + 30;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    try {\n"
+      "        defer { r = r + 1; r = r + 10; }\n"
+      "        throw 3;\n"
+      "    } catch (int e) { r = r + e; }\n"
+      "    return r + 28;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class Box {\n"
+      "    int value;\n"
+      "    Box(int v) { value = v; }\n"
+      "}\n"
+      "func f(Box^ b) -> int {\n"
+      "    {\n"
+      "        defer b->value = 7;\n"
+      "        return 0;\n"
+      "    }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box(0);\n"
+      "    var x = f(b);\n"
+      "    return b->value + x;\n"
+      "}\n") == 7);
+}
+
+TEST_CASE("Integration: defer unwinds intermediate frames", "[integration][exception][defer]") {
+  REQUIRE(compileAndRun(
+      "class Box {\n"
+      "    int value;\n"
+      "    Box(int v) { value = v; }\n"
+      "}\n"
+      "func deep() -> void { throw 9; }\n"
+      "func middle(Box^ b) -> void {\n"
+      "    defer b->value = 5;\n"
+      "    deep();\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box(0);\n"
+      "    try { middle(b); }\n"
+      "    catch (int e) { return b->value + e; }\n"
+      "    return 0;\n"
+      "}\n") == 14);
+}
+
+TEST_CASE("Integration: generic function monomorphization", "[integration][generics]") {
+  REQUIRE(compileAndRun(
+      "func id<T>(T x) -> T { return x; }\n"
+      "func main() -> int {\n"
+      "    var i = id<int>(42);\n"
+      "    var d = id<double>(3.5);\n"
+      "    if (d > 3.0) { return i; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func max_of<T>(T a, T b) -> T where Comparable<T> {\n"
+      "    if (a > b) { return a; }\n"
+      "    return b;\n"
+      "}\n"
+      "func main() -> int { return max_of<int>(40, 42); }\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func first<T>(T[] xs) -> T { return xs[0]; }\n"
+      "func main() -> int {\n"
+      "    int[3] a = [7, 8, 9];\n"
+      "    return first(a);\n"
+      "}\n") == 7);
+}
+
+TEST_CASE("Integration: generic class monomorphization", "[integration][generics]") {
+  REQUIRE(compileAndRun(
+      "class Box<T> {\n"
+      "    T value;\n"
+      "    Box(T v) { value = v; }\n"
+      "    func get_value() -> T { return value; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box<int>^ b = new Box<int>(42);\n"
+      "    return b->get_value();\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: concept rejection", "[integration][generics]") {
+  REQUIRE(compileAndRun(
+      "concept Addable<T> = requires (T a, T b) {\n"
+      "    { a + b } -> T;\n"
+      "};\n"
+      "func add<T>(T a, T b) -> T where Addable<T> { return a + b; }\n"
+      "func main() -> int { return add<bool>(true, false); }\n") == -2);
+}
+
+TEST_CASE("Integration: generic struct monomorphization", "[integration][generics]") {
+  REQUIRE(compileAndRun(
+      "struct Point<T> {\n"
+      "    T x;\n"
+      "    T y;\n"
+      "    func sum() -> T { return x + y; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Point<int>^ a = new Point<int>();\n"
+      "    Point<double>^ b = new Point<double>();\n"
+      "    a->x = 40;\n"
+      "    a->y = 2;\n"
+      "    b->x = 1.5;\n"
+      "    b->y = 1.0;\n"
+      "    if (b->sum() > 2.0) { return a->sum(); }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: generic class where constraint", "[integration][generics]") {
+  REQUIRE(compileAndRun(
+      "class Box<T> where Comparable<T> {\n"
+      "    T value;\n"
+      "    Box(T v) { value = v; }\n"
+      "    func get_value() -> T { return value; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box<int>^ b = new Box<int>(42);\n"
+      "    return b->get_value();\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class Box<T> where Comparable<T> {\n"
+      "    T value;\n"
+      "    Box(T v) { value = v; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box<bool>^ b = new Box<bool>(true);\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}
+
+TEST_CASE("Integration: struct value constructor", "[integration][generics]") {
+  REQUIRE(compileAndRun(
+      "struct Point<T> {\n"
+      "    T x;\n"
+      "    T y;\n"
+      "    Point(T a, T b) { x = a; y = b; }\n"
+      "    func sum() -> T { return x + y; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Point<int> p = Point<int>(40, 2);\n"
+      "    return p.sum();\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: stdlib modules", "[integration][stdlib]") {
+  const std::string stdlibDir =
+      std::string(C_HAT_SOURCE_DIR) + "/stdlib";
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.math.basic;\n"
+      "func main() -> int { return add(40, 2); }\n",
+      stdlibDir) == 42);
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.math.basic as math;\n"
+      "func main() -> int { return math.multiply(21, 2); }\n",
+      stdlibDir) == 42);
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.core.Types;\n"
+      "func main() -> int { return compare(40, 2) + 41; }\n",
+      stdlibDir) == 42);
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.mem;\n"
+      "func main() -> int {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    zero(a);\n"
+      "    return a[0] + a[1] + a[2] + 42;\n"
+      "}\n",
+      stdlibDir) == 42);
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.string;\n"
+      "func main() -> int {\n"
+      "    if (length(\"hello\") == 5) { return 42; }\n"
+      "    return 0;\n"
+      "}\n",
+      stdlibDir) == 42);
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.core;\n"
+      "func main() -> int { return min(2, 42) + max(40, 0); }\n",
+      stdlibDir) == 42);
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.string;\n"
+      "func main() -> int {\n"
+      "    if (equal(\"abc\", \"abc\") && !equal(\"abc\", \"abd\")) { return 42; }\n"
+      "    return 0;\n"
+      "}\n",
+      stdlibDir) == 42);
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.string;\n"
+      "func main() -> int {\n"
+      "    if (find(\"hello\", \"ll\") != 2) { return 1; }\n"
+      "    if (find(\"hello\", \"x\") != -1) { return 2; }\n"
+      "    if (!starts_with(\"hello\", \"he\")) { return 3; }\n"
+      "    if (!ends_with(\"hello\", \"lo\")) { return 4; }\n"
+      "    return 42;\n"
+      "}\n",
+      stdlibDir) == 42);
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.mem;\n"
+      "func main() -> int {\n"
+      "    int[3] src = [1, 2, 3];\n"
+      "    int[3] dst = [0; 3];\n"
+      "    copy(dst, src);\n"
+      "    return dst[0] + dst[2] + 38;\n"
+      "}\n",
+      stdlibDir) == 42);
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.mem;\n"
+      "func main() -> int {\n"
+      "    int[3] a = [0; 3];\n"
+      "    int[3] b = [7, 7, 7];\n"
+      "    fill(a, 7);\n"
+      "    if (equal(a, b)) { return 42; }\n"
+      "    return 1;\n"
+      "}\n",
+      stdlibDir) == 42);
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.io.Console;\n"
+      "func main() -> int {\n"
+      "    print_int(42);\n"
+      "    return 42;\n"
+      "}\n",
+      stdlibDir) == 42);
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.io.Console;\n"
+      "func main() -> int {\n"
+      "    print_long(42);\n"
+      "    println_double(2.5);\n"
+      "    return 42;\n"
+      "}\n",
+      stdlibDir) == 42);
+}
+
+TEST_CASE("Integration: module imports", "[integration][module]") {
+  namespace fs = std::filesystem;
+  fs::path dir = fs::temp_directory_path() / "c_hat_module_test";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  {
+    std::ofstream a(dir / "A.ch");
+    a << "module A;\npublic func foo() -> int { return 42; }\n"
+         "public class C { public int x; }\n";
+  }
+  {
+    std::ofstream b(dir / "B.ch");
+    b << "module B;\nimport A;\n"
+         "public func bar() -> int { return foo(); }\n";
+  }
+  {
+    std::ofstream c(dir / "C.ch");
+    c << "module C;\npublic func foo() -> int { return 10; }\n"
+         "public class C { public int x; }\n";
+  }
+  {
+    std::ofstream d(dir / "D.ch");
+    d << "module D;\npublic struct P { int x; int y; }\n"
+         "public func make() -> P { return P(40, 2); }\n";
+  }
+  {
+    std::ofstream v(dir / "V.ch");
+    v << "module V;\npublic var g = 40;\n"
+         "public class C {\n"
+         "    public int x;\n"
+         "    public C() { x = 0; }\n"
+         "    public func bump() { g = g + 2; x = g; }\n"
+         "}\n"
+         "public func helper() -> int { return 0; }\n"
+         "public func add(a: int, b: int) -> int {\n"
+         "    return a + b + helper();\n"
+         "}\n"
+         "public func make() -> C { C c = C(); c.x = 40; return c; }\n";
+  }
+  {
+    std::ofstream x(dir / "X.ch");
+    x << "module X;\npublic var g = 0;\n"
+         "public class C {\n"
+         "    public int x;\n"
+         "    public C() { x = 0; }\n"
+         "}\n"
+         "public func helper() -> int { return 0; }\n"
+         "public func add(a: int, b: int) -> int {\n"
+         "    return a + b + helper();\n"
+         "}\n"
+         "public func make() -> C { C c = C(); c.x = 0; return c; }\n";
+  }
+  {
+    std::ofstream i(dir / "I.ch");
+    i << "module I;\n"
+         "public interface Drawable {\n"
+         "    func draw() -> int;\n"
+         "    func twice() -> int { return self.draw(); }\n"
+         "}\n"
+         "public class Circle : Drawable {\n"
+         "    public func draw() -> int { return 40; }\n"
+         "}\n"
+         "public func test() -> int {\n"
+         "    Drawable^ d = new Circle();\n"
+         "    return d->draw() + 2;\n"
+         "}\n";
+  }
+  {
+    std::ofstream e(dir / "E.ch");
+    e << "module E;\n"
+         "public enum Color { Red, Green }\n"
+         "public func pick() -> int {\n"
+         "    Color c = Color.Green;\n"
+         "    if (c == Color.Green) { return 20; }\n"
+         "    return 0;\n"
+         "}\n";
+  }
+  {
+    std::ofstream f(dir / "F.ch");
+    f << "module F;\n"
+         "public enum Color { Blue, Red }\n"
+         "public func other() -> int { return 22; }\n";
+  }
+  {
+    std::ofstream m(dir / "M.ch");
+    m << "module M;\n"
+         "public class C { public int x; public C(int v) { x = v; } }\n"
+         "public using Alias = C;\n"
+         "public func make() -> Alias { return C(40); }\n";
+  }
+  {
+    std::ofstream n(dir / "N.ch");
+    n << "module N;\n"
+         "public class C { public int x; public C(int v) { x = v; } }\n"
+         "public using Alias = C;\n"
+         "public func make() -> Alias { return C(2); }\n";
+  }
+  int result = compileAndRunWithModules(
+      "import B;\nfunc main() -> int { return bar(); }\n", dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import A;\nfunc main() -> int { return A.foo(); }\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import A as X;\nfunc main() -> int { return X.foo(); }\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import A;\nimport C;\n"
+      "func main() -> int { return A.foo() + C.foo() - 10; }\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import D;\n"
+      "func main() -> int { P p = D.make(); return p.x + p.y; }\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import A;\nimport C;\n"
+      "func main() -> int {\n"
+      "    A.C^ a = new A.C();\n"
+      "    C.C^ c = new C.C();\n"
+      "    a->x = 40;\n"
+      "    c->x = 2;\n"
+      "    return a->x + c->x;\n"
+      "}\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import V;\n"
+      "func main() -> int {\n"
+      "    g = g + 2;\n"
+      "    return g;\n"
+      "}\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import V;\nimport X;\n"
+      "func main() -> int {\n"
+      "    V.g = V.g + 2;\n"
+      "    return V.g + X.g;\n"
+      "}\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import V;\nimport X;\n"
+      "func main() -> int {\n"
+      "    V.C c = V.make();\n"
+      "    c.bump();\n"
+      "    return V.g + X.g + V.add(0, 0) + X.add(0, 0);\n"
+      "}\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import I;\n"
+      "func main() -> int {\n"
+      "    I.Drawable^ d = new I.Circle();\n"
+      "    return d->draw() + 2;\n"
+      "}\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import I;\n"
+      "func main() -> int { return test(); }\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import I;\n"
+      "func main() -> int {\n"
+      "    I.Drawable^ d = new I.Circle();\n"
+      "    return d->twice() + 2;\n"
+      "}\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import I;\n"
+      "func main() -> int {\n"
+      "    I.Drawable d = new I.Circle();\n"
+      "    return d.draw() + 2;\n"
+      "}\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import E;\nimport F;\n"
+      "func main() -> int {\n"
+      "    E.Color c = E.Color.Green;\n"
+      "    F.Color f = F.Color.Red;\n"
+      "    if (c == E.Color.Green && f == F.Color.Red) {\n"
+      "        return pick() + other();\n"
+      "    }\n"
+      "    return 1;\n"
+      "}\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import E;\n"
+      "func main() -> int {\n"
+      "    E.Color c = E.Color.Green;\n"
+      "    match (c) {\n"
+      "        E.Color.Red => { return 1; }\n"
+      "        E.Color.Green => { return 42; }\n"
+      "    }\n"
+      "}\n",
+      dir.string());
+  REQUIRE(result == 42);
+
+  result = compileAndRunWithModules(
+      "import M;\nimport N;\n"
+      "func main() -> int {\n"
+      "    M.Alias a = M.make();\n"
+      "    N.Alias b = N.make();\n"
+      "    return a.x + b.x;\n"
+      "}\n",
+      dir.string());
+  fs::remove_all(dir);
+  REQUIRE(result == 42);
+}
+
+#ifndef _WIN32
+static void expectAbort(const std::string &source) {
+  pid_t pid = fork();
+  REQUIRE(pid >= 0);
+  if (pid == 0) {
+    std::signal(SIGABRT, SIG_DFL);
+    int result = compileAndRun(source);
+    _exit(result);
+  }
+  int status = 0;
+  REQUIRE(waitpid(pid, &status, 0) == pid);
+  REQUIRE(WIFSIGNALED(status));
+  REQUIRE(WTERMSIG(status) == SIGABRT);
+}
+
+TEST_CASE("Integration: runtime bounds abort", "[integration][bounds]") {
+  expectAbort(
+      "func main() -> int {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    var i = 3;\n"
+      "    return a[i];\n"
+      "}\n");
+
+  expectAbort(
+      "func main() -> int {\n"
+      "    int[4] a = [1, 2, 3, 4];\n"
+      "    var e = 5;\n"
+      "    int[] s = a[1..e];\n"
+      "    return s[0];\n"
+      "}\n");
+}
+#endif

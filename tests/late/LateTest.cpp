@@ -22,15 +22,54 @@ bool analyzeSource(const std::string &source) {
 
 TEST_CASE("Late: Basic late declaration", "[late][basic]") {
   SECTION("Late with explicit type") {
-    REQUIRE(analyzeSource("late int x;") == true);
+    REQUIRE(analyzeSource("func test() { late int x; }") == true);
   }
 
-  SECTION("Late with var") {
-    REQUIRE(analyzeSource("late var x;") == true);
+  SECTION("Late with var is invalid") {
+    REQUIRE(analyzeSource("func test() { late var x; }") == false);
   }
 
   SECTION("Late with class type") {
-    REQUIRE(analyzeSource("class Person { } late Person p;") == true);
+    REQUIRE(analyzeSource("class Person { } func test() { late Person p; }") == true);
+  }
+
+  SECTION("Late at global scope is invalid") {
+    REQUIRE(analyzeSource("late int x;") == false);
+  }
+
+  SECTION("Late with initializer is invalid") {
+    REQUIRE(analyzeSource("func test() { late int x = 1; }") == false);
+  }
+
+  SECTION("Non-late local without initializer is invalid") {
+    REQUIRE(analyzeSource("func test() { int x; }") == false);
+  }
+
+  SECTION("Non-late var without initializer is invalid") {
+    REQUIRE(analyzeSource("func test() { var x; }") == false);
+  }
+}
+
+TEST_CASE("Late: let with explicit type", "[late][let]") {
+  SECTION("late let with explicit type is valid") {
+    REQUIRE(analyzeSource("func test() { late let int x; }") == true);
+  }
+}
+
+TEST_CASE("Late: arrays require whole-value initialization", "[late][array]") {
+  SECTION("Whole array assignment initializes") {
+    REQUIRE(analyzeSource(
+        "func test() -> int { late int[5] a; a = [1, 2, 3, 4, 5]; return a[0]; }") == true);
+  }
+
+  SECTION("Element writes do not initialize whole array") {
+    REQUIRE(analyzeSource(
+        "func test() -> int { late int[5] a; a[0] = 1; return a[0]; }") == false);
+  }
+
+  SECTION("Repeat initializer assigns whole array") {
+    REQUIRE(analyzeSource(
+        "func test() -> int { int[5] a = [0; 5]; return a[0]; }") == true);
   }
 }
 

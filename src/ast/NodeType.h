@@ -14,9 +14,8 @@ enum class NodeType {
   CallExpr,
   MemberExpr,
   SubscriptExpr,
-  ThisExpr,
   SelfExpr,
-  SuperExpr,
+  BaseExpr,
   NewExpr,
   DeleteExpr,
   FoldExpr,
@@ -30,6 +29,7 @@ enum class NodeType {
   ConditionalExpr,
   TypeIsExpr,
   TypeofExpr,
+  SizeofExpr,
   MetaFieldAccessExpr,
 
   // 声明

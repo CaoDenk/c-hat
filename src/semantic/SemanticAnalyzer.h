@@ -1,14 +1,19 @@
 #pragma once
 
 #include "../ast/AstNodes.h"
+#include "../ast/AstClone.h"
 #include "../types/Type.h"
 #include "ExtensionRegistry.h"
 #include "ModuleLoader.h"
+#include "SemanticModel.h"
+#include "ModuleLoader.h"
 #include "SymbolTable.h"
+#include "TypeMetadata.h"
 #include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace c_hat {
@@ -35,15 +40,35 @@ public:
   // 分析单个声明（用于单元测试）
   void analyzeDeclarationOnly(ast::Declaration *declaration);
 
+  void setModuleFunctionAliases(
+      const std::vector<ModuleFunctionAlias> &aliases) {
+    moduleFunctionAliases_ = aliases;
+  }
+
+  void setModuleTypeAliases(const std::vector<ModuleTypeAlias> &aliases) {
+    moduleTypeAliases_ = aliases;
+  }
+
+  void setModuleVariableAliases(
+      const std::vector<ModuleVariableAlias> &aliases) {
+    moduleVariableAliases_ = aliases;
+  }
+
   // 获取符号表
   SymbolTable &getSymbolTable() { return symbolTable; }
 
   // 检查是否有错误
   bool hasError() const { return hasError_; }
 
+  // 语义模型
+  const SemanticModel &getSemanticModel() const { return model_; }
+
 private:
   // 符号表
   SymbolTable symbolTable;
+
+  // 语义模型：表达式/声明的权威类型
+  SemanticModel model_;
 
   // 模块加载器
   std::unique_ptr<ModuleLoader> moduleLoader_;
@@ -53,6 +78,40 @@ private:
 
   // 当前分析的程序
   ast::Program *currentProgram_ = nullptr;
+
+  // 泛型单态化
+  std::unordered_map<std::string, ast::FunctionDecl *> genericFunctions_;
+
+  // 接口默认实现：接口名 -> 方法名 -> 默认方法声明。
+  std::unordered_map<std::string,
+                     std::unordered_map<std::string, ast::FunctionDecl *>>
+      interfaceDefaultMethods_;
+  std::unordered_map<std::string, ast::ClassDecl *> genericClasses_;
+  std::unordered_map<std::string, ast::StructDecl *> genericStructs_;
+  std::unordered_set<std::string> structTypeNames_;
+  std::unordered_map<std::string, ast::ConceptDecl *> concepts_;
+  std::vector<std::unique_ptr<ast::FunctionDecl>> functionSpecializations_;
+  std::vector<std::unique_ptr<ast::ClassDecl>> classSpecializations_;
+  std::vector<std::unique_ptr<ast::StructDecl>> structSpecializations_;
+  std::unordered_set<std::string> instantiatedFunctions_;
+  std::unordered_map<std::string, ast::FunctionDecl *> specializedFunctionDecls_;
+  std::unordered_map<std::string, ast::ClassDecl *> specializedClassDecls_;
+  std::unordered_map<std::string, ast::StructDecl *> specializedStructDecls_;
+  std::unordered_set<std::string> instantiatedClasses_;
+
+  // 构造一个单态化函数；找不到时返回 nullptr。
+  ast::FunctionDecl *instantiateGenericFunction(
+      const std::string &name,
+      const std::vector<ast::Type *> &typeArgs);
+  std::shared_ptr<types::Type>
+  instantiateGenericClass(const std::string &name,
+                          const std::vector<ast::Type *> &typeArgs);
+  std::shared_ptr<types::Type>
+  instantiateGenericStruct(const std::string &name,
+                           const std::vector<ast::Type *> &typeArgs);
+  bool checkConceptConstraint(const std::string &conceptName,
+                              const std::shared_ptr<types::Type> &actualType);
+  std::string specializeTypeName(const std::vector<ast::Type *> &typeArgs);
 
   // 隐式转换运算符：源类型名称 -> 目标类型名称 -> 函数符号
   std::unordered_map<
@@ -183,6 +242,8 @@ private:
 
   // 分析表达式
   std::shared_ptr<types::Type> analyzeExpression(ast::Expression *expression);
+  std::shared_ptr<types::Type>
+  analyzeExpressionImpl(ast::Expression *expression);
 
   // 分析二元表达式
   std::shared_ptr<types::Type> analyzeBinaryExpr(ast::BinaryExpr *binaryExpr);
@@ -213,11 +274,9 @@ private:
   // 分析delete表达式
   std::shared_ptr<types::Type> analyzeDeleteExpr(ast::DeleteExpr *deleteExpr);
 
-  // 分析this表达式
-  std::shared_ptr<types::Type> analyzeThisExpr(ast::ThisExpr *thisExpr);
-
-  // 分析super表达式
-  std::shared_ptr<types::Type> analyzeSuperExpr(ast::SuperExpr *superExpr);
+  // 分析 base 表达式（仅允许作为成员访问的对象）
+  std::shared_ptr<types::Type> analyzeBaseExpr(ast::BaseExpr *baseExpr);
+  std::shared_ptr<types::Type> analyzeBaseType(ast::BaseExpr *baseExpr);
 
   // 分析self表达式
   std::shared_ptr<types::Type> analyzeSelfExpr(ast::SelfExpr *selfExpr);
@@ -258,6 +317,8 @@ private:
   // 分析 typeof 表达式
   std::shared_ptr<types::Type>
   analyzeTypeofExpr(ast::TypeofExpr *typeofExpr);
+  std::shared_ptr<types::Type>
+  analyzeSizeofExpr(ast::SizeofExpr *sizeofExpr);
 
   // 分析编译期字段访问表达式
   std::shared_ptr<types::Type>
@@ -269,9 +330,11 @@ private:
 
   // 分析类型
   std::shared_ptr<types::Type> analyzeType(const ast::Type *type);
+  std::shared_ptr<types::Type> analyzeTypeImpl(const ast::Type *type);
 
   // 根据类型名称分析类型
   std::shared_ptr<types::Type> analyzeTypeByName(const std::string &typeName);
+  const TypeMetadata *resolveEnumMetadata(std::string &typeName) const;
 
   // 分析基本类型
   std::shared_ptr<types::Type>
@@ -380,6 +443,9 @@ private:
   // 当前模块路径
   std::vector<std::string> currentModulePath_;
 
+  // 当前声明的模块前缀（导入模块为 A__），用于模块内非限定名解析。
+  std::string currentModulePrefix_;
+
   // 已加载的模块符号表（模块路径 -> 符号表）
   std::unordered_map<std::string, std::unique_ptr<SymbolTable>>
       loadedModuleSymbols_;
@@ -389,6 +455,8 @@ private:
 
   // 当前类名
   std::string currentClassName_;
+  // 当前类类型（避免构造函数同名符号遮蔽类符号）
+  std::shared_ptr<types::ClassType> currentClassType_;
 
   // 当前方法是否为 static（用于检查静态方法体内非法访问非静态成员）
   bool currentFuncIsStatic_ = false;
@@ -404,6 +472,7 @@ private:
 
   // 检测语句中是否包含 await 或 yield
   bool containsAwaitOrYield(ast::Statement *stmt);
+  bool containsDeferControlFlow(ast::Statement *stmt);
   bool containsAwaitOrYield(ast::Expression *expr);
 
   // 检查类型是否符合 CoroutineHandle 接口
@@ -418,6 +487,13 @@ private:
     const ast::VariableDecl *decl;
   };
   std::unordered_map<std::string, LateVariableStatus> lateVariables_;
+  std::vector<std::string> currentOutParams_;
+  std::vector<ModuleFunctionAlias> moduleFunctionAliases_;
+  std::vector<ModuleTypeAlias> moduleTypeAliases_;
+  std::vector<ModuleVariableAlias> moduleVariableAliases_;
+  void applyOutArguments(const std::shared_ptr<FunctionSymbol> &func,
+                         ast::CallExpr *callExpr,
+                         const std::vector<bool> &uninitializedRefArgs);
   using LateVariablesSnapshot =
       std::unordered_map<std::string, LateVariableStatus>;
 

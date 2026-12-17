@@ -167,7 +167,7 @@ TEST_CASE("Class: Multiple inheritance", "[class][inheritance][multiple]") {
 TEST_CASE("Class: Polymorphism", "[class][polymorphism]") {
   SECTION("Base class pointer can point to derived class") {
     REQUIRE(analyzeSource("class Animal { } class Dog : Animal { } func test() "
-                          "{ Dog dog; Animal^ animal = ^dog; }") == true);
+                          "{ Animal^ animal = new Dog(); }") == true);
   }
 
   SECTION("Virtual method dispatch") {
@@ -189,10 +189,10 @@ TEST_CASE("Class: Polymorphism", "[class][polymorphism]") {
   }
 }
 
-TEST_CASE("Class: super keyword", "[class][inheritance][super]") {
+TEST_CASE("Class: base keyword", "[class][inheritance][base]") {
   SECTION("Call base class constructor") {
     REQUIRE(analyzeSource("class Animal { public Animal(int age) { } } class "
-                          "Dog : Animal { public Dog() : super(0) { } }") ==
+                          "Dog : Animal { public Dog() : base(0) { } }") ==
             true);
   }
 
@@ -233,7 +233,7 @@ TEST_CASE("Class: Complex inheritance scenarios",
 
   SECTION("Deep inheritance chain") {
     REQUIRE(analyzeSource("class A { } class B : A { } class C : B { } class D "
-                          ": C { } func test() { D d; }") == true);
+                          ": C { } func test() { late D d; }") == true);
   }
 
   SECTION("Inheritance with property override") {

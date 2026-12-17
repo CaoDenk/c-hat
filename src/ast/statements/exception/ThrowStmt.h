@@ -17,8 +17,11 @@ public:
   std::string toString() const override;
 
   std::unique_ptr<Expression> expr;
-  // 语义分析阶段填入抛出表达式的类型名（供 catch 类型匹配使用）
-  std::string thrownTypeName;
+  // 语义层填写的异常类型标签；0 表示未知。
+  int exceptionTag = 0;
+  // 类/接口指针异常的静态类型名，用于运行时 vtable 类型识别。
+  std::string exceptionTypeName;
+  bool exceptionTypeIsPointer = false;
 };
 
 } // namespace ast

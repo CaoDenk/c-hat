@@ -1,14 +1,27 @@
 #include "SemanticAnalyzer.h"
+#include "../Diagnostics.h"
+#include "../ast/AstClone.h"
 #include "../ast/AstNodes.h"
 #include "../types/ClassType.h"
 #include "../types/InterfaceType.h"
 #include "../types/TypeFactory.h"
+#include "../types/ArrayType.h"
+#include "../types/FunctionType.h"
+#include "../types/LiteralViewType.h"
+#include "../types/NullableType.h"
+#include "../types/ReadonlyType.h"
+#include "../types/SliceType.h"
+#include "../types/TupleType.h"
+#include "../types/UnionType.h"
 #include "../types/PointerType.h"
 #include "../types/ReferenceType.h"
 #include "ModuleSymbol.h"
 #include "ClassSymbol.h"
 #include "ConceptSymbol.h"
 #include "TypeMetadata.h"
+#include <cstdint>
+#include <functional>
+#include <optional>
 #include <iostream>
 #include <map>
 #include <set>
@@ -16,6 +29,25 @@
 
 namespace c_hat {
 namespace semantic {
+
+namespace {
+
+class ModulePrefixGuard {
+public:
+  ModulePrefixGuard(std::string &slot, const std::string &prefix)
+      : slot_(slot), saved_(slot) {
+    if (!prefix.empty()) {
+      slot_ = prefix;
+    }
+  }
+  ~ModulePrefixGuard() { slot_ = saved_; }
+
+private:
+  std::string &slot_;
+  std::string saved_;
+};
+
+} // namespace
 
 SemanticAnalyzer::SemanticAnalyzer(const std::string &stdlibPath,
                                    bool requireMainFunction) {
@@ -38,6 +70,14 @@ SemanticAnalyzer::SemanticAnalyzer(const std::vector<std::string> &modulePaths,
 void SemanticAnalyzer::analyze(ast::Program &program) {
   currentProgram_ = &program;
 
+  // 预注册 import 模块符号，确保导入模块内部代码在后续遍历中
+  // 可以使用模块限定名（如 V.g）。
+  for (auto &decl : program.declarations) {
+    if (auto *importDecl = dynamic_cast<ast::ImportDecl *>(decl.get())) {
+      analyzeImportDecl(importDecl);
+    }
+  }
+
   // 第一遍：收集所有顶级声明，创建它们的符号并添加到全局符号表中
   for (auto &decl : program.declarations) {
     if (auto *classDecl = dynamic_cast<ast::ClassDecl *>(decl.get())) {
@@ -57,6 +97,11 @@ void SemanticAnalyzer::analyze(ast::Program &program) {
       symbolTable.addSymbol(classSymbol);
     } else if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(decl.get())) {
       // 第一遍只注册顶层函数签名，函数体放到类成员注册完成后再分析
+      if (!funcDecl->templateParams.empty()) {
+        genericFunctions_[funcDecl->name] = funcDecl;
+        // 泛型声明本身不生成代码；签名会在调用点单态化时分析。
+        continue;
+      }
       analyzeFunctionDecl(funcDecl, nullptr, false);
     } else if (auto *varDecl = dynamic_cast<ast::VariableDecl *>(decl.get())) {
       // 分析顶级变量声明（包括 static 变量）
@@ -66,8 +111,16 @@ void SemanticAnalyzer::analyze(ast::Program &program) {
       analyzeInterfaceDecl(interfaceDecl);
     } else if (auto *conceptDecl =
                    dynamic_cast<ast::ConceptDecl *>(decl.get())) {
+      concepts_[conceptDecl->name] = conceptDecl;
       analyzeConceptDecl(conceptDecl);
     } else if (auto *structDecl = dynamic_cast<ast::StructDecl *>(decl.get())) {
+      if (!structDecl->templateParams.empty()) {
+        genericStructs_[structDecl->name] = structDecl;
+        auto placeholder = std::make_shared<types::ClassType>(structDecl->name);
+        symbolTable.addSymbol(
+            std::make_shared<ClassSymbol>(structDecl->name, placeholder));
+        continue;
+      }
       analyzeStructDecl(structDecl);
     } else if (auto *enumDecl = dynamic_cast<ast::EnumDecl *>(decl.get())) {
       analyzeEnumDecl(enumDecl);
@@ -83,9 +136,33 @@ void SemanticAnalyzer::analyze(ast::Program &program) {
     }
   }
 
+  // 注册模块函数短名别名；别名只在链接名上指向模块前缀函数。
+  for (const auto &alias : moduleFunctionAliases_) {
+    if (!symbolTable.lookupFunctionSymbols(alias.name).empty()) {
+      continue;
+    }
+    auto targets = symbolTable.lookupFunctionSymbols(alias.linkName);
+    for (const auto &target : targets) {
+      auto clone = std::make_shared<FunctionSymbol>(
+          alias.name, target->getType(), target->getVisibility(),
+          target->isImmutableMethod(), target->isVariadicFunction());
+      clone->setLinkName(alias.linkName);
+      clone->setOutParams(target->getOutParams());
+      if (target->isExternFunction()) {
+        clone->setExtern(true);
+        clone->setAbi(target->getAbi());
+      }
+      symbolTable.addSymbol(clone);
+    }
+  }
+
   // 第二遍：分析类成员（使用 analyzeClassDecl 方法）
   for (auto &decl : program.declarations) {
     if (auto *classDecl = dynamic_cast<ast::ClassDecl *>(decl.get())) {
+      if (!classDecl->templateParams.empty()) {
+        genericClasses_[classDecl->name] = classDecl;
+        continue;
+      }
       // 分析类声明，包括类成员
       analyzeClassDecl(classDecl);
     }
@@ -94,11 +171,30 @@ void SemanticAnalyzer::analyze(ast::Program &program) {
   // 第三遍：分析顶层函数体
   for (auto &decl : program.declarations) {
     if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(decl.get())) {
+      if (!funcDecl->templateParams.empty()) {
+        continue;
+      }
       analyzeFunctionDecl(funcDecl);
     }
   }
 
   // 第四遍：类的方法体和属性方法体已经在 analyzeClassDecl 中分析过
+
+  // 把单态化产生的具体声明追加到程序里，供 codegen 生成。
+  for (auto &spec : functionSpecializations_) {
+    program.declarations.push_back(std::move(spec));
+  }
+  functionSpecializations_.clear();
+  // 结构体先于类追加：泛型类字段可能引用泛型结构体，codegen 需要先
+  // 注册结构体布局，才能正确生成类的字段类型。
+  for (auto &spec : structSpecializations_) {
+    program.declarations.push_back(std::move(spec));
+  }
+  structSpecializations_.clear();
+  for (auto &spec : classSpecializations_) {
+    program.declarations.push_back(std::move(spec));
+  }
+  classSpecializations_.clear();
 
   // 检查是否存在 main 函数（可选：在某些测试场景下禁用）
   bool hasMainFunction = false;
@@ -127,6 +223,116 @@ SemanticAnalyzer::analyzeStatementOnly(ast::Statement *statement) {
 void SemanticAnalyzer::analyzeDeclarationOnly(ast::Declaration *declaration) {
   analyzeDeclaration(declaration);
 }
+
+namespace {
+
+// 异常类型标签。throw 和 catch 在语义阶段写入同一套标签，codegen 只比较
+// 整数即可；类/接口使用稳定 FNV-1a 哈希，避免所有聚合类型都退化成同一个
+// 标签。标签 0 保留给 catch(...) 或无法确定的类型。
+int exceptionTagForType(const std::shared_ptr<types::Type> &type) {
+  if (!type) {
+    return 0;
+  }
+
+  std::shared_ptr<types::Type> base = type;
+  while (auto readonlyType =
+             std::dynamic_pointer_cast<types::ReadonlyType>(base)) {
+    base = readonlyType->getBaseType();
+  }
+  while (auto nullableType =
+             std::dynamic_pointer_cast<types::NullableType>(base)) {
+    base = nullableType->getBaseType();
+  }
+
+  if (auto primitive = std::dynamic_pointer_cast<types::PrimitiveType>(base)) {
+    switch (primitive->getKind()) {
+    case types::PrimitiveType::Kind::Bool:
+      return 1;
+    case types::PrimitiveType::Kind::Byte:
+      return 2;
+    case types::PrimitiveType::Kind::SByte:
+      return 3;
+    case types::PrimitiveType::Kind::Short:
+      return 4;
+    case types::PrimitiveType::Kind::UShort:
+      return 5;
+    case types::PrimitiveType::Kind::Int:
+      return 6;
+    case types::PrimitiveType::Kind::UInt:
+      return 7;
+    case types::PrimitiveType::Kind::Long:
+      return 8;
+    case types::PrimitiveType::Kind::ULong:
+      return 9;
+    case types::PrimitiveType::Kind::Float:
+      return 10;
+    case types::PrimitiveType::Kind::Double:
+      return 11;
+    case types::PrimitiveType::Kind::Fp16:
+      return 12;
+    case types::PrimitiveType::Kind::Bf16:
+      return 13;
+    case types::PrimitiveType::Kind::Char:
+      return 14;
+    case types::PrimitiveType::Kind::Void:
+      return 0;
+    }
+  }
+
+  auto hashTag = [](int kind, int nested) {
+    uint32_t hash = 2166136261u;
+    hash ^= static_cast<uint32_t>(kind);
+    hash *= 16777619u;
+    hash ^= static_cast<uint32_t>(nested);
+    hash *= 16777619u;
+    return static_cast<int>((hash & 0x3fffffffu) | 0x40000000u);
+  };
+
+  if (auto pointer = std::dynamic_pointer_cast<types::PointerType>(base)) {
+    return hashTag(20, exceptionTagForType(pointer->getPointeeType()));
+  }
+  if (auto reference = std::dynamic_pointer_cast<types::ReferenceType>(base)) {
+    return hashTag(21, exceptionTagForType(reference->getBaseType()));
+  }
+  if (std::dynamic_pointer_cast<types::LiteralViewType>(base)) {
+    return 22;
+  }
+  if (auto array = std::dynamic_pointer_cast<types::ArrayType>(base)) {
+    return hashTag(23, exceptionTagForType(array->getElementType()));
+  }
+  if (auto slice = std::dynamic_pointer_cast<types::SliceType>(base)) {
+    return hashTag(24, exceptionTagForType(slice->getElementType()));
+  }
+  if (std::dynamic_pointer_cast<types::FunctionType>(base)) {
+    return 25;
+  }
+  if (std::dynamic_pointer_cast<types::TupleType>(base)) {
+    return 26;
+  }
+  if (std::dynamic_pointer_cast<types::UnionType>(base)) {
+    return 27;
+  }
+
+  std::string name;
+  if (auto classType = std::dynamic_pointer_cast<types::ClassType>(base)) {
+    name = classType->getName();
+  } else if (auto interfaceType =
+                 std::dynamic_pointer_cast<types::InterfaceType>(base)) {
+    name = interfaceType->getName();
+  } else {
+    name = base->toString();
+  }
+
+  uint32_t hash = 2166136261u;
+  for (unsigned char ch : name) {
+    hash ^= ch;
+    hash *= 16777619u;
+  }
+  // 与基本类型/内建标签区分开，同时保持 int 可表示。
+  return static_cast<int>((hash & 0x3fffffffu) | 0x40000000u);
+}
+
+} // namespace
 
 void SemanticAnalyzer::initializeBuiltinSymbols() {
   // 添加基本类型到符号表
@@ -413,6 +619,28 @@ void SemanticAnalyzer::analyzeDeclaration(ast::Declaration *declaration) {
 }
 
 void SemanticAnalyzer::analyzeVariableDecl(ast::VariableDecl *varDecl) {
+  ModulePrefixGuard moduleGuard(currentModulePrefix_, varDecl->modulePrefix);
+  const bool isLocal = currentFunctionReturnType_ != nullptr;
+
+  if (varDecl->isLate) {
+    // late 是唯一允许未初始化的局部存储；只允许局部、显式类型、无初始化器。
+    if (!isLocal) {
+      error("late is only allowed for local variables: " + varDecl->name,
+            *varDecl);
+    }
+    if (!varDecl->type) {
+      error("late variable requires an explicit type: " + varDecl->name,
+            *varDecl);
+    }
+    if (varDecl->initializer) {
+      error("late variable must not have an initializer: " + varDecl->name,
+            *varDecl);
+    }
+  } else if (isLocal && !varDecl->initializer) {
+    error("Non-late local variable must be initialized: " + varDecl->name,
+          *varDecl);
+  }
+
   // 分析变量类型
   std::shared_ptr<types::Type> varType;
   if (varDecl->type) {
@@ -519,6 +747,7 @@ void SemanticAnalyzer::analyzeVariableDecl(ast::VariableDecl *varDecl) {
   if (varDecl->isLate) {
     lateVariables_[varDecl->name] = {isInitialized, varDecl};
   }
+  model_.setDeclarationType(varDecl, varType);
 }
 void SemanticAnalyzer::analyzeTupleDestructuringDecl(
     ast::TupleDestructuringDecl *decl) {
@@ -568,6 +797,7 @@ void SemanticAnalyzer::analyzeTupleDestructuringDecl(
 void SemanticAnalyzer::analyzeFunctionDecl(
     ast::FunctionDecl *funcDecl,
     std::shared_ptr<types::ClassType> currentClassType, bool analyzeBody) {
+  ModulePrefixGuard moduleGuard(currentModulePrefix_, funcDecl->modulePrefix);
   // 分析模板参数
   std::vector<std::shared_ptr<types::Type>> templateParams;
   if (!funcDecl->templateParams.empty()) {
@@ -586,6 +816,7 @@ void SemanticAnalyzer::analyzeFunctionDecl(
 
   // 分析参数
   std::vector<std::shared_ptr<types::Type>> paramTypes;
+  std::vector<bool> outParams;
   bool foundVariadic = false;
   for (size_t i = 0; i < funcDecl->params.size(); ++i) {
     auto &param = funcDecl->params[i];
@@ -593,6 +824,15 @@ void SemanticAnalyzer::analyzeFunctionDecl(
       // 处理 self 参数：不计入重载签名，但仍会在函数作用域中注入符号
       if (paramNode->isSelf) {
         continue;
+      }
+      if (paramNode->isOut) {
+        auto *refType = dynamic_cast<ast::ReferenceType *>(
+            paramNode->type.get());
+        if (!refType) {
+          error("out parameter requires a reference type: out T&",
+                *paramNode);
+          continue;
+        }
       }
       // 检查变参位置
       if (paramNode->isVariadic) {
@@ -612,6 +852,7 @@ void SemanticAnalyzer::analyzeFunctionDecl(
         auto paramType = analyzeType(typeNode);
         if (paramType) {
           paramTypes.push_back(paramType);
+          outParams.push_back(paramNode->isOut);
         }
       }
     }
@@ -631,6 +872,8 @@ void SemanticAnalyzer::analyzeFunctionDecl(
 
   // 创建函数类型
   auto funcType = std::make_shared<types::FunctionType>(returnType, paramTypes);
+  model_.setFunctionMangledName(
+      funcDecl, getMangledFuncName(funcDecl->name, paramTypes));
 
   // 注册阶段才添加函数符号，避免顶层函数在第三遍分析函数体时重复注册
   if (!analyzeBody || currentClassType != nullptr) {
@@ -677,6 +920,7 @@ void SemanticAnalyzer::analyzeFunctionDecl(
 
       auto funcSymbol = std::make_shared<FunctionSymbol>(
           funcDecl->name, funcType, vis, funcDecl->isImmutable);
+      funcSymbol->setOutParams(outParams);
       // 标记是否为泛型函数
       if (!funcDecl->templateParams.empty()) {
         funcSymbol->setTemplate(true);
@@ -730,10 +974,16 @@ void SemanticAnalyzer::analyzeFunctionDecl(
           auto paramSymbol =
               std::make_shared<VariableSymbol>(paramNode->name, paramType);
           symbolTable.addSymbol(paramSymbol);
+          if (paramNode->isOut) {
+            lateVariables_[paramNode->name] = {false, nullptr};
+            currentOutParams_.push_back(paramNode->name);
+          }
         }
       }
     }
   }
+
+  auto previousOutParams = currentOutParams_;
 
   // 处理 where 子句
   if (funcDecl->whereClause) {
@@ -791,6 +1041,21 @@ void SemanticAnalyzer::analyzeFunctionDecl(
       error("Label '" + *it + "' used but not defined", *funcDecl);
     }
   }
+
+  // 检查 out 参数是否在函数正常结束时完成整体初始化。
+  if (analyzeBody) {
+    for (const auto &outName : currentOutParams_) {
+      auto lateIt = lateVariables_.find(outName);
+      if (lateIt != lateVariables_.end() && !lateIt->second.isInitialized) {
+        error("out parameter must be initialized before return: " + outName,
+              *funcDecl);
+      }
+    }
+  }
+  for (const auto &outName : currentOutParams_) {
+    lateVariables_.erase(outName);
+  }
+  currentOutParams_ = previousOutParams;
 
   // 清理当前函数的标签信息
   currentFunctionLabels_.clear();
@@ -904,8 +1169,10 @@ bool SemanticAnalyzer::isAwaitableType(
 }
 
 void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
+  ModulePrefixGuard moduleGuard(currentModulePrefix_, classDecl->modulePrefix);
   // 保存当前的类名
   std::string oldClassName = currentClassName_;
+  auto oldClassType = currentClassType_;
   currentClassName_ = classDecl->name;
 
   // 分析模板参数
@@ -938,6 +1205,7 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
     error("Class type not found: " + classDecl->name, *classDecl);
     return;
   }
+  currentClassType_ = classType;
 
   // 设置泛型参数
   if (!typeParameters.empty()) {
@@ -951,11 +1219,11 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
 
   // 处理基类（单继承和多继承）
   if (!classDecl->baseClass.empty()) {
-    std::cerr << "Debug: Processing base class: " << classDecl->baseClass
+    c_hat::debugStream() << "Debug: Processing base class: " << classDecl->baseClass
               << std::endl;
     auto baseType = analyzeTypeByName(classDecl->baseClass);
     if (baseType) {
-      std::cerr << "Debug: baseType found, isClass: " << baseType->isClass()
+      c_hat::debugStream() << "Debug: baseType found, isClass: " << baseType->isClass()
                 << std::endl;
       if (baseType->isClass()) {
         auto baseClassType =
@@ -968,7 +1236,7 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
                 *classDecl);
         } else {
           classType->addBaseClass(baseClassType);
-          std::cerr << "Debug: Added base class: " << classDecl->baseClass
+          c_hat::debugStream() << "Debug: Added base class: " << classDecl->baseClass
                     << std::endl;
         }
       } else if (baseType->isInterface()) {
@@ -981,7 +1249,7 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
               *classDecl);
       }
     } else {
-      std::cerr << "Debug: baseType is null" << std::endl;
+      c_hat::debugStream() << "Debug: baseType is null" << std::endl;
       error("Base class or interface not found: " + classDecl->baseClass,
             *classDecl);
     }
@@ -1145,7 +1413,7 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
       types::ClassMethod method(funcDecl->name, returnType, paramTypes,
                                 isVirtual, isOverride, access, isMethodStatic);
       classType->addMethod(method);
-      std::cerr << "Debug: Added method " << funcDecl->name << " to class "
+      c_hat::debugStream() << "Debug: Added method " << funcDecl->name << " to class "
                 << classDecl->name << std::endl;
     } else if (auto *varDecl =
                    dynamic_cast<ast::VariableDecl *>(member.get())) {
@@ -1163,7 +1431,7 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
       bool isFieldStatic = varDecl->isStatic;
       types::ClassField field(varDecl->name, fieldType, access, isFieldStatic);
       classType->addField(field);
-      std::cerr << "Debug: Added field " << varDecl->name << " to class "
+      c_hat::debugStream() << "Debug: Added field " << varDecl->name << " to class "
                 << classDecl->name << " with access "
                 << static_cast<int>(access) << std::endl;
     } else if (auto *getterDecl =
@@ -1261,7 +1529,13 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
         classType->addProperty(property);
       }
 
-      // 分析 setter 方法体
+      // 分析 setter 方法体；参数只在 setter 作用域内可见。
+      symbolTable.enterScope();
+      if (auto *paramNode =
+              dynamic_cast<ast::Parameter *>(setterDecl->param.get())) {
+        symbolTable.addSymbol(std::make_shared<VariableSymbol>(
+            paramNode->name, propertyType));
+      }
       if (setterDecl->body) {
         if (auto *compoundStmt =
                 dynamic_cast<ast::CompoundStmt *>(setterDecl->body.get())) {
@@ -1273,11 +1547,192 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
       if (setterDecl->arrowExpr) {
         analyzeExpression(setterDecl->arrowExpr.get());
       }
+      symbolTable.exitScope();
     } else if (auto *decl = dynamic_cast<ast::Declaration *>(member.get())) {
       analyzeDeclaration(decl);
     } else if (auto *stmt = dynamic_cast<ast::Statement *>(member.get())) {
       analyzeStatement(stmt);
     }
+  }
+
+  // 字段或基类需要默认构造但类没有显式构造函数时，合成一个空构造函数。
+  if (!classType->hasMethod(classDecl->name)) {
+    auto hasDefaultConstructor = [](const std::shared_ptr<types::ClassType> &type) {
+      if (!type) {
+        return false;
+      }
+      const auto *constructor = type->getMethod(type->getName());
+      return constructor && constructor->paramTypes.empty();
+    };
+
+    bool needsConstructor = false;
+    for (auto &member : classDecl->members) {
+      if (auto *fieldDecl = dynamic_cast<ast::VariableDecl *>(member.get())) {
+        if (fieldDecl->initializer &&
+            fieldDecl->specifiers.find("static") == std::string::npos) {
+          needsConstructor = true;
+          break;
+        }
+      }
+    }
+    for (const auto &[fieldName, field] : classType->getFields()) {
+      if (needsConstructor) {
+        break;
+      }
+      (void)fieldName;
+      auto fieldType = field.type;
+      if (auto fieldClass =
+              std::dynamic_pointer_cast<types::ClassType>(fieldType)) {
+        if (hasDefaultConstructor(fieldClass)) {
+          needsConstructor = true;
+          break;
+        }
+      } else if (std::dynamic_pointer_cast<types::ArrayType>(fieldType)) {
+        while (auto fieldArray =
+                   std::dynamic_pointer_cast<types::ArrayType>(fieldType)) {
+          fieldType = fieldArray->getElementType();
+        }
+        auto elementClass =
+            std::dynamic_pointer_cast<types::ClassType>(fieldType);
+        if (hasDefaultConstructor(elementClass)) {
+          needsConstructor = true;
+          break;
+        }
+      }
+    }
+    if (!needsConstructor) {
+      for (const auto &base : classType->getBaseClasses()) {
+        if (hasDefaultConstructor(base)) {
+          needsConstructor = true;
+          break;
+        }
+      }
+    }
+
+    if (needsConstructor) {
+      auto constructorDecl = std::make_unique<ast::FunctionDecl>(
+          "public", classDecl->name,
+          std::vector<std::unique_ptr<ast::Node>>(),
+          std::vector<std::unique_ptr<ast::Node>>(), nullptr, nullptr, nullptr,
+          std::make_unique<ast::CompoundStmt>());
+      constructorDecl->modulePrefix = classDecl->modulePrefix;
+      auto *constructorPtr = constructorDecl.get();
+      classDecl->members.push_back(std::move(constructorDecl));
+      analyzeFunctionDecl(constructorPtr, classType);
+      classType->addMethod(types::ClassMethod(
+          classDecl->name,
+          types::TypeFactory::getPrimitiveType(
+              types::PrimitiveType::Kind::Void),
+          {}, false, false, types::AccessModifier::Public, false));
+    }
+  }
+
+  // 字段或基类需要析构但类没有显式析构函数时，合成一个空析构函数，
+  // 让 codegen 的字段/基类析构链有入口。
+  if (!classType->hasMethod("~" + classDecl->name)) {
+    bool needsDestructor = false;
+    for (const auto &[fieldName, field] : classType->getFields()) {
+      (void)fieldName;
+      if (auto fieldClass =
+              std::dynamic_pointer_cast<types::ClassType>(field.type)) {
+        if (fieldClass->hasDestructor()) {
+          needsDestructor = true;
+          break;
+        }
+      } else if (std::dynamic_pointer_cast<types::ArrayType>(field.type)) {
+        auto elementType = field.type;
+        while (auto fieldArray =
+                   std::dynamic_pointer_cast<types::ArrayType>(elementType)) {
+          elementType = fieldArray->getElementType();
+        }
+        auto elementClass =
+            std::dynamic_pointer_cast<types::ClassType>(elementType);
+        if (elementClass && elementClass->hasDestructor()) {
+          needsDestructor = true;
+          break;
+        }
+      }
+    }
+    if (!needsDestructor) {
+      for (const auto &base : classType->getBaseClasses()) {
+        if (base && base->hasDestructor()) {
+          needsDestructor = true;
+          break;
+        }
+      }
+    }
+    if (needsDestructor) {
+      auto destructorDecl = std::make_unique<ast::FunctionDecl>(
+          "public", "~" + classDecl->name,
+          std::vector<std::unique_ptr<ast::Node>>(),
+          std::vector<std::unique_ptr<ast::Node>>(), nullptr, nullptr, nullptr,
+          std::make_unique<ast::CompoundStmt>());
+      destructorDecl->modulePrefix = classDecl->modulePrefix;
+      auto *destructorPtr = destructorDecl.get();
+      classDecl->members.push_back(std::move(destructorDecl));
+      analyzeFunctionDecl(destructorPtr, classType);
+      classType->addMethod(types::ClassMethod(
+          "~" + classDecl->name,
+          types::TypeFactory::getPrimitiveType(
+              types::PrimitiveType::Kind::Void),
+          {}, false, false, types::AccessModifier::Public, false));
+    }
+  }
+
+  // 未实现的接口方法若有默认实现，生成类内具体方法。
+  // 先注册所有默认方法签名，再分析方法体，允许默认方法互相调用。
+  std::vector<ast::FunctionDecl *> defaultMethodClones;
+  for (const auto &interface : classType->getInterfaces()) {
+    for (const auto &[methodName, interfaceMethod] :
+         interface->getMethods()) {
+      if (!interfaceMethod.hasDefaultImplementation ||
+          classType->hasMethod(methodName)) {
+        continue;
+      }
+      auto defaultsIt = interfaceDefaultMethods_.find(interface->getName());
+      if (defaultsIt == interfaceDefaultMethods_.end()) {
+        continue;
+      }
+      auto defaultIt = defaultsIt->second.find(methodName);
+      if (defaultIt == defaultsIt->second.end()) {
+        continue;
+      }
+      auto clone = ast::cloneFunctionWithSubst(defaultIt->second, {},
+                                               methodName);
+      if (!clone) {
+        continue;
+      }
+      clone->specifiers = "public";
+      auto *clonePtr = clone.get();
+      classDecl->members.push_back(std::move(clone));
+      defaultMethodClones.push_back(clonePtr);
+
+      std::vector<std::shared_ptr<types::Type>> paramTypes;
+      for (const auto &param : clonePtr->params) {
+        if (auto *paramNode = dynamic_cast<ast::Parameter *>(param.get())) {
+          if (auto *typeNode =
+                  dynamic_cast<ast::Type *>(paramNode->type.get())) {
+            paramTypes.push_back(analyzeType(typeNode));
+          }
+        }
+      }
+      std::shared_ptr<types::Type> returnType;
+      if (clonePtr->returnType) {
+        if (auto *typeNode =
+                dynamic_cast<ast::Type *>(clonePtr->returnType.get())) {
+          returnType = analyzeType(typeNode);
+        }
+      } else {
+        returnType = types::TypeFactory::getPrimitiveType(
+            types::PrimitiveType::Kind::Void);
+      }
+      classType->addMethod(types::ClassMethod(
+          methodName, returnType, paramTypes, false, false,
+          types::AccessModifier::Public, false));
+    }
+  }
+  for (auto *clone : defaultMethodClones) {
+    analyzeFunctionDecl(clone, classType);
   }
 
   // 检查类是否实现了所有接口方法
@@ -1337,9 +1792,11 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
 
   // 恢复当前的类名
   currentClassName_ = oldClassName;
+  currentClassType_ = oldClassType;
 }
 
 void SemanticAnalyzer::analyzeInterfaceDecl(ast::InterfaceDecl *interfaceDecl) {
+  ModulePrefixGuard moduleGuard(currentModulePrefix_, interfaceDecl->modulePrefix);
   auto interfaceType =
       std::make_shared<types::InterfaceType>(interfaceDecl->name);
 
@@ -1374,8 +1831,8 @@ void SemanticAnalyzer::analyzeInterfaceDecl(ast::InterfaceDecl *interfaceDecl) {
   // 分析接口成员
   for (auto &member : interfaceDecl->members) {
     if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(member.get())) {
-      // 分析方法声明
-      analyzeFunctionDecl(funcDecl);
+      // 接口方法只分析签名；默认实现的方法体在实现类中展开。
+      analyzeFunctionDecl(funcDecl, nullptr, false);
 
       // 将方法添加到接口类型
       std::vector<std::shared_ptr<types::Type>> paramTypes;
@@ -1410,6 +1867,10 @@ void SemanticAnalyzer::analyzeInterfaceDecl(ast::InterfaceDecl *interfaceDecl) {
       types::InterfaceMethod method(funcDecl->name, returnType, paramTypes,
                                     hasDefaultImpl, access);
       interfaceType->addMethod(method);
+      if (hasDefaultImpl) {
+        interfaceDefaultMethods_[interfaceDecl->name][funcDecl->name] =
+            funcDecl;
+      }
     } else if (auto *decl = dynamic_cast<ast::Declaration *>(member.get())) {
       analyzeDeclaration(decl);
     } else if (auto *stmt = dynamic_cast<ast::Statement *>(member.get())) {
@@ -1437,6 +1898,534 @@ void SemanticAnalyzer::analyzeConceptDecl(ast::ConceptDecl *conceptDecl) {
   symbolTable.addSymbol(conceptSym);
 }
 
+namespace {
+std::string sanitizeTypeName(const std::string &name) {
+  std::string out;
+  for (char c : name) {
+    out += (std::isalnum(static_cast<unsigned char>(c)) ? c : '_');
+  }
+  return out;
+}
+
+std::unique_ptr<ast::Type>
+astTypeFromSemanticType(const std::shared_ptr<types::Type> &type) {
+  if (!type) {
+    return nullptr;
+  }
+  if (auto prim = std::dynamic_pointer_cast<types::PrimitiveType>(type)) {
+    ast::PrimitiveType::Kind astKind = ast::PrimitiveType::Kind::Int;
+    switch (prim->getKind()) {
+    case types::PrimitiveType::Kind::Void:
+      astKind = ast::PrimitiveType::Kind::Void;
+      break;
+    case types::PrimitiveType::Kind::Bool:
+      astKind = ast::PrimitiveType::Kind::Bool;
+      break;
+    case types::PrimitiveType::Kind::Byte:
+      astKind = ast::PrimitiveType::Kind::Byte;
+      break;
+    case types::PrimitiveType::Kind::SByte:
+      astKind = ast::PrimitiveType::Kind::SByte;
+      break;
+    case types::PrimitiveType::Kind::Short:
+      astKind = ast::PrimitiveType::Kind::Short;
+      break;
+    case types::PrimitiveType::Kind::UShort:
+      astKind = ast::PrimitiveType::Kind::UShort;
+      break;
+    case types::PrimitiveType::Kind::UInt:
+      astKind = ast::PrimitiveType::Kind::UInt;
+      break;
+    case types::PrimitiveType::Kind::Long:
+      astKind = ast::PrimitiveType::Kind::Long;
+      break;
+    case types::PrimitiveType::Kind::ULong:
+      astKind = ast::PrimitiveType::Kind::ULong;
+      break;
+    case types::PrimitiveType::Kind::Float:
+      astKind = ast::PrimitiveType::Kind::Float;
+      break;
+    case types::PrimitiveType::Kind::Double:
+      astKind = ast::PrimitiveType::Kind::Double;
+      break;
+    case types::PrimitiveType::Kind::Fp16:
+      astKind = ast::PrimitiveType::Kind::Fp16;
+      break;
+    case types::PrimitiveType::Kind::Bf16:
+      astKind = ast::PrimitiveType::Kind::Bf16;
+      break;
+    case types::PrimitiveType::Kind::Char:
+      astKind = ast::PrimitiveType::Kind::Char;
+      break;
+    default:
+      astKind = ast::PrimitiveType::Kind::Int;
+      break;
+    }
+    return std::make_unique<ast::PrimitiveType>(astKind);
+  }
+  if (auto cls = std::dynamic_pointer_cast<types::ClassType>(type)) {
+    return std::make_unique<ast::NamedType>(cls->getName());
+  }
+  if (auto ptr = std::dynamic_pointer_cast<types::PointerType>(type)) {
+    return std::make_unique<ast::PointerType>(
+        astTypeFromSemanticType(ptr->getPointeeType()));
+  }
+  if (auto ref = std::dynamic_pointer_cast<types::ReferenceType>(type)) {
+    return std::make_unique<ast::ReferenceType>(
+        astTypeFromSemanticType(ref->getBaseType()));
+  }
+  if (auto slice = std::dynamic_pointer_cast<types::SliceType>(type)) {
+    return std::make_unique<ast::SliceType>(
+        astTypeFromSemanticType(slice->getElementType()));
+  }
+  if (auto ro = std::dynamic_pointer_cast<types::ReadonlyType>(type)) {
+    return std::make_unique<ast::ReadonlyType>(
+        astTypeFromSemanticType(ro->getBaseType()));
+  }
+  if (auto nullable = std::dynamic_pointer_cast<types::NullableType>(type)) {
+    return std::make_unique<ast::NullableType>(
+        astTypeFromSemanticType(nullable->getBaseType()));
+  }
+  return nullptr;
+}
+
+bool isNumericType(const std::shared_ptr<types::Type> &type) {
+  if (!type || !type->isPrimitive()) {
+    return false;
+  }
+  auto prim = std::dynamic_pointer_cast<types::PrimitiveType>(type);
+  if (!prim) {
+    return false;
+  }
+  switch (prim->getKind()) {
+  case types::PrimitiveType::Kind::Byte:
+  case types::PrimitiveType::Kind::SByte:
+  case types::PrimitiveType::Kind::Short:
+  case types::PrimitiveType::Kind::UShort:
+  case types::PrimitiveType::Kind::Int:
+  case types::PrimitiveType::Kind::UInt:
+  case types::PrimitiveType::Kind::Long:
+  case types::PrimitiveType::Kind::ULong:
+  case types::PrimitiveType::Kind::Float:
+  case types::PrimitiveType::Kind::Double:
+  case types::PrimitiveType::Kind::Fp16:
+  case types::PrimitiveType::Kind::Bf16:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool hasOperatorMethod(const std::shared_ptr<types::Type> &type,
+                       const std::string &name) {
+  if (!type || !type->isClass()) {
+    return false;
+  }
+  auto cls = std::dynamic_pointer_cast<types::ClassType>(type);
+  return cls && cls->hasMethod(name);
+}
+} // namespace
+
+std::string SemanticAnalyzer::specializeTypeName(
+    const std::vector<ast::Type *> &typeArgs) {
+  std::string result;
+  for (size_t i = 0; i < typeArgs.size(); ++i) {
+    if (i > 0) {
+      result += "_";
+    }
+    result += typeArgs[i] ? sanitizeTypeName(typeArgs[i]->toString()) : "unknown";
+  }
+  return result;
+}
+
+bool SemanticAnalyzer::checkConceptConstraint(
+    const std::string &conceptName,
+    const std::shared_ptr<types::Type> &actualType) {
+  if (!actualType) {
+    return false;
+  }
+
+  // 内置常用概念：直接检查类型能力。
+  if (conceptName == "Numeric" || conceptName == "Integral") {
+    return isNumericType(actualType);
+  }
+  if (conceptName == "Addable") {
+    return isNumericType(actualType) ||
+           hasOperatorMethod(actualType, "operator+");
+  }
+  if (conceptName == "Subtractable") {
+    return isNumericType(actualType) ||
+           hasOperatorMethod(actualType, "operator-");
+  }
+  if (conceptName == "Multipliable") {
+    return isNumericType(actualType) ||
+           hasOperatorMethod(actualType, "operator*");
+  }
+  if (conceptName == "Divisible") {
+    return isNumericType(actualType) ||
+           hasOperatorMethod(actualType, "operator/");
+  }
+  if (conceptName == "Comparable") {
+    return isNumericType(actualType) ||
+           hasOperatorMethod(actualType, "operator<");
+  }
+  if (conceptName == "EqualityComparable") {
+    return isNumericType(actualType) ||
+           hasOperatorMethod(actualType, "operator==");
+  }
+  if (conceptName == "Boolean") {
+    return (actualType->isPrimitive() &&
+            std::dynamic_pointer_cast<types::PrimitiveType>(actualType)
+                    ->getKind() == types::PrimitiveType::Kind::Bool) ||
+           hasOperatorMethod(actualType, "operator bool");
+  }
+  if (conceptName == "Copyable" || conceptName == "Movable" ||
+      conceptName == "Destructible") {
+    return true;
+  }
+  if (conceptName == "DefaultConstructible") {
+    if (!actualType->isClass()) {
+      return true;
+    }
+    auto cls = std::dynamic_pointer_cast<types::ClassType>(actualType);
+    if (!cls) {
+      return false;
+    }
+    for (const auto &[name, method] : cls->getMethods()) {
+      if (name == cls->getName() && method.paramTypes.empty()) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (conceptName == "Container" || conceptName == "Iterable") {
+    return hasOperatorMethod(actualType, "begin") ||
+           hasOperatorMethod(actualType, "next") ||
+           hasOperatorMethod(actualType, "length") ||
+           actualType->isArray() || actualType->isSlice();
+  }
+
+  // 用户自定义 concept：按 requires 体做基础能力检查。
+  auto conceptIt = concepts_.find(conceptName);
+  if (conceptIt == concepts_.end()) {
+    return true; // 未知概念暂不拒绝，避免误报
+  }
+
+  for (const auto &constraint : conceptIt->second->constraints) {
+    auto *requiresExpr =
+        dynamic_cast<ast::RequiresExpression *>(constraint.get());
+    if (!requiresExpr) {
+      continue;
+    }
+    for (const auto &requirement : requiresExpr->requirements) {
+      if (!requirement || !requirement->expr) {
+        continue;
+      }
+      auto *binary =
+          dynamic_cast<ast::BinaryExpr *>(requirement->expr.get());
+      if (binary) {
+        switch (binary->op) {
+        case ast::BinaryExpr::Op::Add:
+          if (!isNumericType(actualType) &&
+              !hasOperatorMethod(actualType, "operator+")) {
+            return false;
+          }
+          break;
+        case ast::BinaryExpr::Op::Sub:
+          if (!isNumericType(actualType) &&
+              !hasOperatorMethod(actualType, "operator-")) {
+            return false;
+          }
+          break;
+        case ast::BinaryExpr::Op::Mul:
+          if (!isNumericType(actualType) &&
+              !hasOperatorMethod(actualType, "operator*")) {
+            return false;
+          }
+          break;
+        case ast::BinaryExpr::Op::Div:
+          if (!isNumericType(actualType) &&
+              !hasOperatorMethod(actualType, "operator/")) {
+            return false;
+          }
+          break;
+        case ast::BinaryExpr::Op::Lt:
+        case ast::BinaryExpr::Op::Le:
+        case ast::BinaryExpr::Op::Gt:
+        case ast::BinaryExpr::Op::Ge:
+          if (!isNumericType(actualType) &&
+              !hasOperatorMethod(actualType, "operator<")) {
+            return false;
+          }
+          break;
+        case ast::BinaryExpr::Op::Eq:
+        case ast::BinaryExpr::Op::Ne:
+          if (!isNumericType(actualType) &&
+              !hasOperatorMethod(actualType, "operator==")) {
+            return false;
+          }
+          break;
+        default:
+          break;
+        }
+        continue;
+      }
+
+      auto *call = dynamic_cast<ast::CallExpr *>(requirement->expr.get());
+      if (call) {
+        if (auto *member =
+                dynamic_cast<ast::MemberExpr *>(call->callee.get())) {
+          if (!hasOperatorMethod(actualType, member->member)) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+ast::FunctionDecl *SemanticAnalyzer::instantiateGenericFunction(
+    const std::string &name, const std::vector<ast::Type *> &typeArgs) {
+  auto it = genericFunctions_.find(name);
+  if (it == genericFunctions_.end()) {
+    return nullptr;
+  }
+  ast::FunctionDecl *generic = it->second;
+
+  std::vector<ast::TemplateParameter *> templateParams;
+  for (const auto &param : generic->templateParams) {
+    if (auto *tp = dynamic_cast<ast::TemplateParameter *>(param.get())) {
+      templateParams.push_back(tp);
+    }
+  }
+  if (templateParams.size() != typeArgs.size()) {
+    error("Generic function '" + name + "' expects " +
+          std::to_string(templateParams.size()) + " type argument(s), got " +
+          std::to_string(typeArgs.size()));
+    return nullptr;
+  }
+
+  ast::TypeSubst subst;
+  std::vector<std::shared_ptr<types::Type>> semanticArgs;
+  for (size_t i = 0; i < templateParams.size(); ++i) {
+    subst[templateParams[i]->name] = typeArgs[i];
+    semanticArgs.push_back(typeArgs[i] ? analyzeType(typeArgs[i]) : nullptr);
+  }
+
+  // where 约束：用实际类型检查概念。
+  if (generic->whereClause) {
+    for (const auto &constraint : generic->whereClause->constraints) {
+      std::string conceptName;
+      std::vector<std::shared_ptr<types::Type>> constraintArgs;
+      if (auto *genericConstraint =
+              dynamic_cast<ast::GenericType *>(constraint.constraint.get())) {
+        conceptName = genericConstraint->name;
+        for (const auto &arg : genericConstraint->arguments) {
+          if (auto *argType = dynamic_cast<ast::Type *>(arg.get())) {
+            auto cloned = ast::cloneTypeWithSubst(argType, subst);
+            constraintArgs.push_back(analyzeType(cloned.get()));
+          }
+        }
+      } else if (auto *named =
+                     dynamic_cast<ast::NamedType *>(constraint.constraint.get())) {
+        conceptName = named->name;
+      }
+      if (conceptName.empty()) {
+        continue;
+      }
+      if (conceptName == "SameType") {
+        if (constraintArgs.size() < 2 ||
+            constraintArgs[0]->toString() != constraintArgs[1]->toString()) {
+          error("Type does not satisfy SameType constraint on '" + name + "'");
+          return nullptr;
+        }
+      } else if (conceptName == "Convertible") {
+        if (constraintArgs.size() < 2 ||
+            !isTypeCompatible(constraintArgs[1], constraintArgs[0])) {
+          error("Type does not satisfy Convertible constraint on '" + name +
+                "'");
+          return nullptr;
+        }
+      } else {
+        const auto &actual = constraintArgs.empty()
+                                 ? (semanticArgs.empty() ? nullptr
+                                                         : semanticArgs[0])
+                                 : constraintArgs[0];
+        if (!checkConceptConstraint(conceptName, actual)) {
+          error("Type '" + (actual ? actual->toString() : std::string("?")) +
+                "' does not satisfy concept '" + conceptName + "' for '" +
+                name + "'");
+          return nullptr;
+        }
+      }
+    }
+  }
+
+  std::string specializedName = name + "__" + specializeTypeName(typeArgs);
+  auto existing = specializedFunctionDecls_.find(specializedName);
+  if (existing != specializedFunctionDecls_.end()) {
+    return existing->second;
+  }
+
+  auto cloned = ast::cloneFunctionWithSubst(generic, subst, specializedName);
+  ast::FunctionDecl *raw = cloned.get();
+  specializedFunctionDecls_[specializedName] = raw;
+  instantiatedFunctions_.insert(specializedName);
+  functionSpecializations_.push_back(std::move(cloned));
+
+  // 先注册具体化后的签名，再分析函数体。
+  analyzeFunctionDecl(raw, nullptr, false);
+  analyzeFunctionDecl(raw, nullptr, true);
+  return raw;
+}
+
+std::shared_ptr<types::Type> SemanticAnalyzer::instantiateGenericStruct(
+    const std::string &name, const std::vector<ast::Type *> &typeArgs) {
+  auto it = genericStructs_.find(name);
+  if (it == genericStructs_.end()) {
+    return nullptr;
+  }
+  ast::StructDecl *generic = it->second;
+
+  std::vector<ast::TemplateParameter *> templateParams;
+  for (const auto &param : generic->templateParams) {
+    if (auto *tp = dynamic_cast<ast::TemplateParameter *>(param.get())) {
+      templateParams.push_back(tp);
+    }
+  }
+  if (templateParams.size() != typeArgs.size()) {
+    error("Generic struct '" + name + "' expects " +
+          std::to_string(templateParams.size()) + " type argument(s), got " +
+          std::to_string(typeArgs.size()));
+    return nullptr;
+  }
+
+  ast::TypeSubst subst;
+  for (size_t i = 0; i < templateParams.size(); ++i) {
+    subst[templateParams[i]->name] = typeArgs[i];
+  }
+
+  std::string specializedName = name + "__" + specializeTypeName(typeArgs);
+  if (auto existing = specializedStructDecls_.find(specializedName);
+      existing != specializedStructDecls_.end()) {
+    auto sym = std::dynamic_pointer_cast<ClassSymbol>(
+        symbolTable.lookupSymbol(specializedName));
+    return sym ? sym->getType() : nullptr;
+  }
+
+  auto cloned = ast::cloneStructWithSubst(generic, subst, specializedName);
+  ast::StructDecl *raw = cloned.get();
+  specializedStructDecls_[specializedName] = raw;
+  structSpecializations_.push_back(std::move(cloned));
+
+  analyzeStructDecl(raw);
+  auto sym = std::dynamic_pointer_cast<ClassSymbol>(
+      symbolTable.lookupSymbol(specializedName));
+  return sym ? sym->getType() : nullptr;
+}
+
+std::shared_ptr<types::Type> SemanticAnalyzer::instantiateGenericClass(
+    const std::string &name, const std::vector<ast::Type *> &typeArgs) {
+  auto it = genericClasses_.find(name);
+  if (it == genericClasses_.end()) {
+    return nullptr;
+  }
+  ast::ClassDecl *generic = it->second;
+
+  std::vector<ast::TemplateParameter *> templateParams;
+  for (const auto &param : generic->templateParams) {
+    if (auto *tp = dynamic_cast<ast::TemplateParameter *>(param.get())) {
+      templateParams.push_back(tp);
+    }
+  }
+  if (templateParams.size() != typeArgs.size()) {
+    error("Generic class '" + name + "' expects " +
+          std::to_string(templateParams.size()) + " type argument(s), got " +
+          std::to_string(typeArgs.size()));
+    return nullptr;
+  }
+
+  ast::TypeSubst subst;
+  std::vector<std::shared_ptr<types::Type>> semanticArgs;
+  for (size_t i = 0; i < templateParams.size(); ++i) {
+    subst[templateParams[i]->name] = typeArgs[i];
+    semanticArgs.push_back(typeArgs[i] ? analyzeType(typeArgs[i]) : nullptr);
+  }
+
+  // 类级 where 约束：用实际类型参数检查。
+  if (generic->whereClause) {
+    for (const auto &constraint : generic->whereClause->constraints) {
+      std::string conceptName;
+      std::vector<std::shared_ptr<types::Type>> constraintArgs;
+      if (auto *genericConstraint =
+              dynamic_cast<ast::GenericType *>(constraint.constraint.get())) {
+        conceptName = genericConstraint->name;
+        for (const auto &arg : genericConstraint->arguments) {
+          if (auto *argType = dynamic_cast<ast::Type *>(arg.get())) {
+            auto cloned = ast::cloneTypeWithSubst(argType, subst);
+            constraintArgs.push_back(analyzeType(cloned.get()));
+          }
+        }
+      } else if (auto *named =
+                     dynamic_cast<ast::NamedType *>(constraint.constraint.get())) {
+        conceptName = named->name;
+      }
+      if (conceptName.empty()) {
+        continue;
+      }
+      if (conceptName == "SameType") {
+        if (constraintArgs.size() < 2 ||
+            constraintArgs[0]->toString() != constraintArgs[1]->toString()) {
+          error("Type does not satisfy SameType constraint on class '" +
+                name + "'");
+          return nullptr;
+        }
+      } else if (conceptName == "Convertible") {
+        if (constraintArgs.size() < 2 ||
+            !isTypeCompatible(constraintArgs[1], constraintArgs[0])) {
+          error("Type does not satisfy Convertible constraint on class '" +
+                name + "'");
+          return nullptr;
+        }
+      } else {
+        const auto &actual = constraintArgs.empty()
+                                 ? (semanticArgs.empty() ? nullptr
+                                                         : semanticArgs[0])
+                                 : constraintArgs[0];
+        if (!checkConceptConstraint(conceptName, actual)) {
+          error("Type '" + (actual ? actual->toString() : std::string("?")) +
+                "' does not satisfy concept '" + conceptName +
+                "' for class '" + name + "'");
+          return nullptr;
+        }
+      }
+    }
+  }
+
+  std::string specializedName = name + "__" + specializeTypeName(typeArgs);
+  if (auto existing = specializedClassDecls_.find(specializedName);
+      existing != specializedClassDecls_.end()) {
+    auto sym = std::dynamic_pointer_cast<ClassSymbol>(
+        symbolTable.lookupSymbol(specializedName));
+    return sym ? sym->getType() : nullptr;
+  }
+
+  auto cloned = ast::cloneClassWithSubst(generic, subst, specializedName);
+  ast::ClassDecl *raw = cloned.get();
+  specializedClassDecls_[specializedName] = raw;
+  classSpecializations_.push_back(std::move(cloned));
+
+  // analyzeClassDecl 需要先有类符号。
+  auto specializedType = std::make_shared<types::ClassType>(specializedName);
+  symbolTable.addSymbol(
+      std::make_shared<ClassSymbol>(specializedName, specializedType));
+  analyzeClassDecl(raw);
+  auto sym = std::dynamic_pointer_cast<ClassSymbol>(
+      symbolTable.lookupSymbol(specializedName));
+  return sym ? sym->getType() : nullptr;
+}
+
 void SemanticAnalyzer::analyzeAttributeDecl(ast::AttributeDecl *attributeDecl) {
   auto attrType = std::make_shared<types::ClassType>(attributeDecl->name);
 
@@ -1458,6 +2447,8 @@ void SemanticAnalyzer::analyzeAttributeDecl(ast::AttributeDecl *attributeDecl) {
 }
 
 void SemanticAnalyzer::analyzeStructDecl(ast::StructDecl *structDecl) {
+  ModulePrefixGuard moduleGuard(currentModulePrefix_, structDecl->modulePrefix);
+  structTypeNames_.insert(structDecl->name);
   // 创建结构体类型（值类型，复用 ClassType 基础设施）
   auto structType = std::make_shared<types::ClassType>(structDecl->name);
   auto structSymbol = std::make_shared<ClassSymbol>(structDecl->name, structType);
@@ -1505,6 +2496,36 @@ void SemanticAnalyzer::analyzeStructDecl(ast::StructDecl *structDecl) {
     } else if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(member.get())) {
       analyzeFunctionDecl(funcDecl, structType);
 
+      // 把方法登记到结构体类型，供成员调用解析。
+      auto visibility = parseVisibility({funcDecl->specifiers});
+      auto access = visibilityToAccessModifier(visibility);
+      std::vector<std::shared_ptr<types::Type>> paramTypes;
+      for (const auto &param : funcDecl->params) {
+        if (auto *paramNode = dynamic_cast<ast::Parameter *>(param.get())) {
+          if (auto *typeNode =
+                  dynamic_cast<ast::Type *>(paramNode->type.get())) {
+            paramTypes.push_back(analyzeType(typeNode));
+          }
+        }
+      }
+      std::shared_ptr<types::Type> returnType;
+      if (funcDecl->returnType) {
+        if (auto *typeNode =
+                dynamic_cast<ast::Type *>(funcDecl->returnType.get())) {
+          returnType = analyzeType(typeNode);
+        }
+      } else {
+        returnType = types::TypeFactory::getPrimitiveType(
+            types::PrimitiveType::Kind::Void);
+      }
+      bool isVirtual =
+          (funcDecl->specifiers.find("virtual") != std::string::npos);
+      bool isOverride =
+          (funcDecl->specifiers.find("override") != std::string::npos);
+      structType->addMethod(types::ClassMethod(
+          funcDecl->name, returnType, paramTypes, isVirtual, isOverride,
+          access, funcDecl->isStatic));
+
       // 收集方法元数据
       MethodMetadata methodMeta;
       methodMeta.name = funcDecl->name;
@@ -1524,6 +2545,7 @@ void SemanticAnalyzer::analyzeStructDecl(ast::StructDecl *structDecl) {
 }
 
 void SemanticAnalyzer::analyzeEnumDecl(ast::EnumDecl *enumDecl) {
+  ModulePrefixGuard moduleGuard(currentModulePrefix_, enumDecl->modulePrefix);
   // 枚举底层使用 int 类型
   auto intType = types::TypeFactory::getPrimitiveType(types::PrimitiveType::Kind::Int);
   auto enumType = std::make_shared<types::ClassType>(enumDecl->name);
@@ -1541,7 +2563,8 @@ void SemanticAnalyzer::analyzeEnumDecl(ast::EnumDecl *enumDecl) {
         }
       }
       auto constSymbol = std::make_shared<VariableSymbol>(
-          enumMember->name, intType, ast::VariableKind::Let, true);
+          enumDecl->name + "_" + enumMember->name, intType,
+          ast::VariableKind::Let, true);
       symbolTable.addSymbol(constSymbol);
       currentValue++;
     }
@@ -1572,6 +2595,7 @@ void SemanticAnalyzer::analyzeEnumDecl(ast::EnumDecl *enumDecl) {
   MetadataRegistry::instance().registerType(enumDecl->name, std::move(metadata));
 }
 void SemanticAnalyzer::analyzeTypeAliasDecl(ast::TypeAliasDecl *typeAliasDecl) {
+  ModulePrefixGuard moduleGuard(currentModulePrefix_, typeAliasDecl->modulePrefix);
   if (typeAliasDecl->types.empty()) return;
 
   if (typeAliasDecl->isTypeSet) {
@@ -1634,42 +2658,10 @@ void SemanticAnalyzer::analyzeImportDecl(ast::ImportDecl *importDecl) {
                                             : importDecl->modulePath.back())
           : importDecl->alias;
 
+  // whole-program 模式下，导入模块的声明已经在主程序中合并并分析；
+  // 这里只注册模块符号，避免重复分析导入模块产生重复诊断。
   if (moduleLoader_) {
-    auto loadedProgram = moduleLoader_->loadModule(importDecl->modulePath);
-    if (loadedProgram) {
-      SymbolTable importedSymbolTable;
-      {
-        SemanticAnalyzer importedAnalyzer(
-            moduleLoader_->getLoadedModules().empty() ? "" : "", false);
-        importedAnalyzer.currentModulePath_ = importDecl->modulePath;
-        importedAnalyzer.analyze(*loadedProgram);
-        importedSymbolTable = std::move(importedAnalyzer.symbolTable);
-      }
-
-      auto symbols = importedSymbolTable.getAllSymbols();
-      for (const auto &[name, symbol] : symbols) {
-        if (symbol->getVisibility() == Visibility::Public) {
-          auto importedSymbol = symbol;
-          if (!importDecl->alias.empty()) {
-            auto aliasModule =
-                std::make_shared<ModuleSymbol>(importDecl->alias);
-            aliasModule->modulePath = importDecl->modulePath;
-            if (isPublic) {
-              aliasModule->setVisibility(Visibility::Public);
-            }
-            symbolTable.addSymbol(aliasModule);
-          } else {
-            auto moduleSym = std::make_shared<ModuleSymbol>(importedName);
-            moduleSym->modulePath = importDecl->modulePath;
-            if (isPublic) {
-              moduleSym->setVisibility(Visibility::Public);
-            }
-            symbolTable.addSymbol(moduleSym);
-          }
-          break;
-        }
-      }
-    }
+    moduleLoader_->loadModule(importDecl->modulePath);
   }
 
   if (!symbolTable.lookupSymbol(importedName)) {
@@ -1793,6 +2785,7 @@ void SemanticAnalyzer::analyzeExternDecl(ast::ExternDecl *externDecl) {
         }
       }
 
+      std::vector<bool> outParams;
       for (auto &param : funcDecl->params) {
         if (auto *paramNode = dynamic_cast<ast::Parameter *>(param.get())) {
           // 跳过可变参数标记
@@ -1801,12 +2794,14 @@ void SemanticAnalyzer::analyzeExternDecl(ast::ExternDecl *externDecl) {
           }
           auto paramType = analyzeType(paramNode->type.get());
           funcType->addParameterType(paramType);
+          outParams.push_back(paramNode->isOut);
         }
       }
 
       auto funcSymbol = std::make_shared<FunctionSymbol>(
           funcDecl->name, funcType, Visibility::Default, funcDecl->isImmutable,
           funcDecl->isVariadic);
+      funcSymbol->setOutParams(outParams);
       funcSymbol->setExtern(true);
       funcSymbol->setAbi(externDecl->abi);
       symbolTable.addSymbol(funcSymbol);
@@ -1841,6 +2836,18 @@ std::shared_ptr<types::Type> SemanticAnalyzer::analyzeStatement(
     return analyzeIfStmt(static_cast<ast::IfStmt *>(stmt));
   case ast::NodeType::WhileStmt:
     return analyzeWhileStmt(static_cast<ast::WhileStmt *>(stmt));
+  case ast::NodeType::DoWhileStmt: {
+    auto *doWhile = static_cast<ast::DoWhileStmt *>(stmt);
+    symbolTable.enterScope();
+    loopDepth_++;
+    analyzeStatement(doWhile->body.get());
+    loopDepth_--;
+    if (doWhile->condition) {
+      analyzeExpression(doWhile->condition.get());
+    }
+    symbolTable.exitScope();
+    return nullptr;
+  }
   case ast::NodeType::ForStmt:
     return analyzeForStmt(static_cast<ast::ForStmt *>(stmt));
   case ast::NodeType::ReturnStmt:
@@ -1908,62 +2915,62 @@ std::shared_ptr<types::Type> SemanticAnalyzer::analyzeCompoundStmt(
 
     // 如果当前在类作用域中，复制基类的成员变量
     if (currentClassType) {
-      std::cerr << "Debug: currentClassType found" << std::endl;
-      std::cerr << "Debug: base class count = "
+      c_hat::debugStream() << "Debug: currentClassType found" << std::endl;
+      c_hat::debugStream() << "Debug: base class count = "
                 << currentClassType->getBaseClasses().size() << std::endl;
       // 获取基类的成员变量
       for (const auto &baseClass : currentClassType->getBaseClasses()) {
-        std::cerr << "Debug: baseClass = " << baseClass->getName() << std::endl;
+        c_hat::debugStream() << "Debug: baseClass = " << baseClass->getName() << std::endl;
         for (const auto &fieldPair : baseClass->getFields()) {
           const auto &field = fieldPair.second;
-          std::cerr << "Debug: field = " << field.name << std::endl;
+          c_hat::debugStream() << "Debug: field = " << field.name << std::endl;
           // 只复制 protected 和 public 的成员变量
           if (field.access == types::AccessModifier::Protected ||
               field.access == types::AccessModifier::Public) {
             auto variableSymbol =
                 std::make_shared<VariableSymbol>(field.name, field.type);
             symbolTable.addSymbol(variableSymbol);
-            std::cerr << "Debug: added variable " << field.name
+            c_hat::debugStream() << "Debug: added variable " << field.name
                       << " to symbol table" << std::endl;
           }
         }
       }
     } else if (!currentClassName_.empty()) {
-      std::cerr << "Debug: currentClassName_ = " << currentClassName_
+      c_hat::debugStream() << "Debug: currentClassName_ = " << currentClassName_
                 << std::endl;
       auto classSymbol = std::dynamic_pointer_cast<ClassSymbol>(
           symbolTable.lookupSymbol(currentClassName_));
       if (classSymbol) {
-        std::cerr << "Debug: classSymbol found" << std::endl;
+        c_hat::debugStream() << "Debug: classSymbol found" << std::endl;
         auto classType =
             std::dynamic_pointer_cast<types::ClassType>(classSymbol->getType());
         if (classType) {
-          std::cerr << "Debug: classType found" << std::endl;
-          std::cerr << "Debug: base class count = "
+          c_hat::debugStream() << "Debug: classType found" << std::endl;
+          c_hat::debugStream() << "Debug: base class count = "
                     << classType->getBaseClasses().size() << std::endl;
           // 获取基类的成员变量
           for (const auto &baseClass : classType->getBaseClasses()) {
-            std::cerr << "Debug: baseClass = " << baseClass->getName()
+            c_hat::debugStream() << "Debug: baseClass = " << baseClass->getName()
                       << std::endl;
             for (const auto &fieldPair : baseClass->getFields()) {
               const auto &field = fieldPair.second;
-              std::cerr << "Debug: field = " << field.name << std::endl;
+              c_hat::debugStream() << "Debug: field = " << field.name << std::endl;
               // 只复制 protected 和 public 的成员变量
               if (field.access == types::AccessModifier::Protected ||
                   field.access == types::AccessModifier::Public) {
                 auto variableSymbol =
                     std::make_shared<VariableSymbol>(field.name, field.type);
                 symbolTable.addSymbol(variableSymbol);
-                std::cerr << "Debug: added variable " << field.name
+                c_hat::debugStream() << "Debug: added variable " << field.name
                           << " to symbol table" << std::endl;
               }
             }
           }
         } else {
-          std::cerr << "Debug: classType is null" << std::endl;
+          c_hat::debugStream() << "Debug: classType is null" << std::endl;
         }
       } else {
-        std::cerr << "Debug: classSymbol is null" << std::endl;
+        c_hat::debugStream() << "Debug: classSymbol is null" << std::endl;
       }
     }
   }
@@ -2001,7 +3008,21 @@ SemanticAnalyzer::analyzeReturnStmt(ast::ReturnStmt *returnStmt) {
       error("Return type mismatch", *returnStmt);
       return nullptr;
     }
+    for (const auto &outName : currentOutParams_) {
+      auto lateIt = lateVariables_.find(outName);
+      if (lateIt != lateVariables_.end() && !lateIt->second.isInitialized) {
+        error("out parameter must be initialized before return: " + outName,
+              *returnStmt);
+      }
+    }
     return returnType;
+  }
+  for (const auto &outName : currentOutParams_) {
+    auto lateIt = lateVariables_.find(outName);
+    if (lateIt != lateVariables_.end() && !lateIt->second.isInitialized) {
+      error("out parameter must be initialized before return: " + outName,
+            *returnStmt);
+    }
   }
   return types::TypeFactory::getPrimitiveType(types::PrimitiveType::Kind::Void);
 }
@@ -2053,6 +3074,14 @@ SemanticAnalyzer::analyzeIfStmt(ast::IfStmt *ifStmt) {
 }
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeWhileStmt(ast::WhileStmt *whileStmt) {
+  symbolTable.enterScope();
+  loopDepth_++;
+  analyzeStatement(whileStmt->body.get());
+  loopDepth_--;
+  if (whileStmt->condition) {
+    analyzeExpression(whileStmt->condition.get());
+  }
+  symbolTable.exitScope();
   return nullptr;
 }
 std::shared_ptr<types::Type>
@@ -2062,23 +3091,37 @@ SemanticAnalyzer::analyzeForStmt(ast::ForStmt *forStmt) {
   if (forStmt->isForeach) {
     auto *iterVar = dynamic_cast<ast::VariableDecl *>(forStmt->init.get());
     auto *indexVar = dynamic_cast<ast::VariableDecl *>(forStmt->indexVar.get());
-    auto collectionType = forStmt->condition
-                              ? analyzeExpression(forStmt->condition.get())
-                              : nullptr;
 
     std::shared_ptr<types::Type> elementType;
-    if (!collectionType) {
-      error("Invalid foreach collection", *forStmt);
-    } else if (collectionType->isArray()) {
-      auto arrayType =
-          std::dynamic_pointer_cast<types::ArrayType>(collectionType);
-      elementType = arrayType ? arrayType->getElementType() : nullptr;
-    } else if (collectionType->isSlice()) {
-      auto sliceType =
-          std::dynamic_pointer_cast<types::SliceType>(collectionType);
-      elementType = sliceType ? sliceType->getElementType() : nullptr;
+    auto *rangeExpr =
+        dynamic_cast<ast::BinaryExpr *>(forStmt->condition.get());
+    if (rangeExpr && (rangeExpr->op == ast::BinaryExpr::Op::Range ||
+                      rangeExpr->op == ast::BinaryExpr::Op::RangeInclusive)) {
+      auto startType = analyzeExpression(rangeExpr->left.get());
+      auto endType = analyzeExpression(rangeExpr->right.get());
+      if (startType && endType && isTypeCompatible(startType, endType)) {
+        elementType = startType;
+      } else {
+        error("Foreach range bounds must have compatible types", *forStmt);
+      }
     } else {
-      error("Foreach can only iterate over arrays or slices", *forStmt);
+      auto collectionType = forStmt->condition
+                                ? analyzeExpression(forStmt->condition.get())
+                                : nullptr;
+      if (!collectionType) {
+        error("Invalid foreach collection", *forStmt);
+      } else if (collectionType->isArray()) {
+        auto arrayType =
+            std::dynamic_pointer_cast<types::ArrayType>(collectionType);
+        elementType = arrayType ? arrayType->getElementType() : nullptr;
+      } else if (collectionType->isSlice()) {
+        auto sliceType =
+            std::dynamic_pointer_cast<types::SliceType>(collectionType);
+        elementType = sliceType ? sliceType->getElementType() : nullptr;
+      } else {
+        error("Foreach can only iterate over arrays, slices or ranges",
+              *forStmt);
+      }
     }
 
     if (indexVar) {
@@ -2144,16 +3187,113 @@ SemanticAnalyzer::analyzeContinueStmt(ast::ContinueStmt *continueStmt) {
 }
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeMatchStmt(ast::MatchStmt *matchStmt) {
-  // 分析 match 的表达式
+  std::shared_ptr<types::Type> matchType;
   if (matchStmt->expr) {
-    analyzeExpression(matchStmt->expr.get());
+    matchType = analyzeExpression(matchStmt->expr.get());
   }
 
-  // 分析每个 match arm
   for (auto &arm : matchStmt->arms) {
-    if (arm) {
-      analyzeStatement(arm->body.get());
+    if (!arm) {
+      continue;
     }
+    symbolTable.enterScope();
+
+    if (arm->pattern && !arm->pattern->isDefault &&
+        arm->pattern->value) {
+      if (auto *ident = dynamic_cast<ast::Identifier *>(
+              arm->pattern->value.get())) {
+        if (matchType) {
+          auto binding = std::make_shared<VariableSymbol>(
+              ident->name, matchType, ast::VariableKind::Let);
+          symbolTable.addSymbol(binding);
+        }
+      } else {
+        auto patternType = analyzeExpression(arm->pattern->value.get());
+        if (matchType && patternType && matchType->isPrimitive() &&
+            !isTypeCompatible(matchType, patternType)) {
+          error("Match pattern type mismatch", *arm->pattern);
+        }
+      }
+    }
+
+    if (arm->guard) {
+      auto guardType = analyzeExpression(arm->guard.get());
+      if (guardType) {
+        auto primitive =
+            std::dynamic_pointer_cast<types::PrimitiveType>(guardType);
+        if (!primitive ||
+            primitive->getKind() != types::PrimitiveType::Kind::Bool) {
+          error("Match guard must be bool", *arm->guard);
+        }
+      }
+    }
+
+    analyzeStatement(arm->body.get());
+    symbolTable.exitScope();
+  }
+
+  // 枚举 match 穷尽性：没有 _ 时必须覆盖所有枚举成员。
+  // 当前枚举表达式在语义模型中可能已退化为 int，因此也根据
+  // `Color.Red` 形式的具体模式反推枚举类型。
+  std::string enumName;
+  if (matchType && matchType->isClass()) {
+    auto classType = std::dynamic_pointer_cast<types::ClassType>(matchType);
+    if (classType) {
+      enumName = classType->getName();
+    }
+  }
+  if (enumName.empty()) {
+    for (const auto &arm : matchStmt->arms) {
+      if (!arm || !arm->pattern || arm->pattern->isDefault) {
+        continue;
+      }
+      if (auto *member =
+              dynamic_cast<ast::MemberExpr *>(arm->pattern->value.get())) {
+        if (auto *object =
+                dynamic_cast<ast::Identifier *>(member->object.get())) {
+          std::string patternEnumName = object->name;
+          const TypeMetadata *patternMetadata =
+              resolveEnumMetadata(patternEnumName);
+          if (patternMetadata && patternMetadata->isEnum) {
+            object->name = patternMetadata->name;
+            enumName = patternMetadata->name;
+            break;
+          }
+        }
+      }
+    }
+  }
+  const TypeMetadata *metadata =
+      enumName.empty() ? nullptr
+                       : MetadataRegistry::instance().getType(enumName);
+  if (metadata && metadata->isEnum) {
+      bool hasDefault = false;
+      std::set<std::string> covered;
+      for (const auto &arm : matchStmt->arms) {
+        if (!arm || !arm->pattern) {
+          continue;
+        }
+        if (arm->pattern->isDefault) {
+          hasDefault = true;
+          continue;
+        }
+        if (auto *member = dynamic_cast<ast::MemberExpr *>(
+                arm->pattern->value.get())) {
+          auto *object = dynamic_cast<ast::Identifier *>(
+              member->object.get());
+          if (object && object->name == metadata->name) {
+            covered.insert(member->member);
+          }
+        }
+      }
+      if (!hasDefault) {
+        for (const auto &field : metadata->fields) {
+          if (!covered.count(field.name)) {
+            error("Non-exhaustive enum match, missing: " + field.name,
+                  *matchStmt);
+          }
+        }
+      }
   }
 
   return nullptr;
@@ -2195,6 +3335,43 @@ SemanticAnalyzer::analyzeTryStmt(ast::TryStmt *tryStmt) {
       if (!catchType) {
         error("Invalid catch parameter type", *catchStmt);
       } else {
+        catchStmt->catchTag = exceptionTagForType(catchType);
+
+        auto matchType = catchType;
+        while (auto readonlyType =
+                   std::dynamic_pointer_cast<types::ReadonlyType>(matchType)) {
+          matchType = readonlyType->getBaseType();
+        }
+        while (auto nullableType =
+                   std::dynamic_pointer_cast<types::NullableType>(matchType)) {
+          matchType = nullableType->getBaseType();
+        }
+        if (matchType && matchType->isPointer()) {
+          catchStmt->exceptionTypeIsPointer = true;
+          auto pointer =
+              std::dynamic_pointer_cast<types::PointerType>(matchType);
+          matchType = pointer ? pointer->getPointeeType() : nullptr;
+          while (auto readonlyType =
+                     std::dynamic_pointer_cast<types::ReadonlyType>(
+                         matchType)) {
+            matchType = readonlyType->getBaseType();
+          }
+        }
+        if (matchType && matchType->isClass()) {
+          auto classType =
+              std::dynamic_pointer_cast<types::ClassType>(matchType);
+          if (classType) {
+            catchStmt->exceptionTypeName = classType->getName();
+          }
+        } else if (matchType && matchType->isInterface()) {
+          auto interfaceType =
+              std::dynamic_pointer_cast<types::InterfaceType>(matchType);
+          if (interfaceType) {
+            catchStmt->exceptionTypeName = interfaceType->getName();
+            catchStmt->exceptionTypeIsInterface = true;
+          }
+        }
+
         auto catchSymbol =
             std::make_shared<VariableSymbol>(catchStmt->param->name, catchType);
         symbolTable.addSymbol(catchSymbol);
@@ -2262,14 +3439,55 @@ SemanticAnalyzer::analyzeThrowStmt(ast::ThrowStmt *throwStmt) {
       error("Invalid throw expression", *throwStmt);
       return nullptr;
     }
-    // 记录抛出类型名，供 catch 子句做类型匹配（codegen 通过 __chx_cur_type 比较）
-    throwStmt->thrownTypeName = throwType->toString();
+    throwStmt->exceptionTag = exceptionTagForType(throwType);
+
+    auto matchType = throwType;
+    while (auto readonlyType =
+               std::dynamic_pointer_cast<types::ReadonlyType>(matchType)) {
+      matchType = readonlyType->getBaseType();
+    }
+    while (auto nullableType =
+               std::dynamic_pointer_cast<types::NullableType>(matchType)) {
+      matchType = nullableType->getBaseType();
+    }
+    if (matchType && matchType->isPointer()) {
+      throwStmt->exceptionTypeIsPointer = true;
+      auto pointer = std::dynamic_pointer_cast<types::PointerType>(matchType);
+      matchType = pointer ? pointer->getPointeeType() : nullptr;
+      while (auto readonlyType =
+                 std::dynamic_pointer_cast<types::ReadonlyType>(matchType)) {
+        matchType = readonlyType->getBaseType();
+      }
+    }
+    if (matchType && matchType->isClass()) {
+      auto classType = std::dynamic_pointer_cast<types::ClassType>(matchType);
+      if (classType) {
+        throwStmt->exceptionTypeName = classType->getName();
+      }
+    } else if (matchType && matchType->isInterface()) {
+      auto interfaceType =
+          std::dynamic_pointer_cast<types::InterfaceType>(matchType);
+      if (interfaceType) {
+        throwStmt->exceptionTypeName = interfaceType->getName();
+      }
+    }
   }
 
   return nullptr;
 }
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeDeferStmt(ast::DeferStmt *deferStmt) {
+  if (deferStmt->body) {
+    if (containsDeferControlFlow(deferStmt->body.get())) {
+      error("defer body cannot contain return/break/continue",
+            *deferStmt);
+    }
+    symbolTable.enterScope();
+    analyzeStatement(deferStmt->body.get());
+    symbolTable.exitScope();
+  } else if (deferStmt->expr) {
+    analyzeExpression(deferStmt->expr.get());
+  }
   return nullptr;
 }
 
@@ -2467,6 +3685,18 @@ bool SemanticAnalyzer::statementDefinitelyReturns(
 
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeExpression(ast::Expression *expression) {
+  auto result = analyzeExpressionImpl(expression);
+  if (result) {
+    model_.setExpressionType(expression, result);
+  }
+  return result;
+}
+
+std::shared_ptr<types::Type>
+SemanticAnalyzer::analyzeExpressionImpl(ast::Expression *expression) {
+  if (!expression) {
+    return nullptr;
+  }
   switch (expression->getType()) {
   case ast::NodeType::BinaryExpr:
     return analyzeBinaryExpr(static_cast<ast::BinaryExpr *>(expression));
@@ -2488,10 +3718,8 @@ SemanticAnalyzer::analyzeExpression(ast::Expression *expression) {
     return analyzeArrayInitExpr(static_cast<ast::ArrayInitExpr *>(expression));
   case ast::NodeType::DeleteExpr:
     return analyzeDeleteExpr(static_cast<ast::DeleteExpr *>(expression));
-  case ast::NodeType::ThisExpr:
-    return analyzeThisExpr(static_cast<ast::ThisExpr *>(expression));
-  case ast::NodeType::SuperExpr:
-    return analyzeSuperExpr(static_cast<ast::SuperExpr *>(expression));
+  case ast::NodeType::BaseExpr:
+    return analyzeBaseExpr(static_cast<ast::BaseExpr *>(expression));
   case ast::NodeType::SelfExpr:
     return analyzeSelfExpr(static_cast<ast::SelfExpr *>(expression));
   case ast::NodeType::ExpansionExpr:
@@ -2517,6 +3745,9 @@ SemanticAnalyzer::analyzeExpression(ast::Expression *expression) {
   case ast::NodeType::TypeofExpr:
     return analyzeTypeofExpr(
         static_cast<ast::TypeofExpr *>(expression));
+  case ast::NodeType::SizeofExpr:
+    return analyzeSizeofExpr(
+        static_cast<ast::SizeofExpr *>(expression));
   case ast::NodeType::MetaFieldAccessExpr:
     return analyzeMetaFieldAccessExpr(
         static_cast<ast::MetaFieldAccessExpr *>(expression));
@@ -2529,6 +3760,19 @@ SemanticAnalyzer::analyzeExpression(ast::Expression *expression) {
   }
 }
 
+namespace {
+std::shared_ptr<types::Type>
+unwrapReferenceType(const std::shared_ptr<types::Type> &type) {
+  if (type && type->isReference()) {
+    auto reference = std::dynamic_pointer_cast<types::ReferenceType>(type);
+    if (reference) {
+      return reference->getBaseType();
+    }
+  }
+  return type;
+}
+} // namespace
+
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
   // 处理赋值操作
@@ -2539,6 +3783,27 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
     if (auto *identifier =
             dynamic_cast<ast::Identifier *>(binaryExpr->left.get())) {
       auto symbol = symbolTable.lookupSymbol(identifier->name);
+      if (!symbol) {
+        for (const auto &alias : moduleVariableAliases_) {
+          if (alias.name == identifier->name) {
+            auto target = symbolTable.lookupSymbol(alias.linkName);
+            if (target) {
+              identifier->name = alias.linkName;
+              symbol = target;
+            }
+            break;
+          }
+        }
+      }
+      if (!symbol && !currentModulePrefix_.empty() &&
+          identifier->name.find('.') == std::string::npos) {
+        auto target = symbolTable.lookupSymbol(currentModulePrefix_ +
+                                                identifier->name);
+        if (std::dynamic_pointer_cast<VariableSymbol>(target)) {
+          identifier->name = currentModulePrefix_ + identifier->name;
+          symbol = target;
+        }
+      }
       if (!symbol) {
         error("Undeclared identifier: " + identifier->name, *identifier);
         return nullptr;
@@ -2553,6 +3818,9 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
       } else if (auto functionSymbol =
                      std::dynamic_pointer_cast<FunctionSymbol>(symbol)) {
         leftType = functionSymbol->getType();
+      }
+      if (leftType) {
+        model_.setExpressionType(binaryExpr->left.get(), leftType);
       }
     } else {
       // 分析左操作数（赋值目标）
@@ -2629,17 +3897,27 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
     // 检查是否是属性赋值
     if (auto *memberExpr =
             dynamic_cast<ast::MemberExpr *>(binaryExpr->left.get())) {
-      auto objectType = analyzeExpression(memberExpr->object.get());
-      if (objectType && objectType->isClass()) {
-        auto classType =
-            std::dynamic_pointer_cast<types::ClassType>(objectType);
+      bool moduleGlobal = false;
+      if (auto *objectIdent =
+              dynamic_cast<ast::Identifier *>(memberExpr->object.get())) {
+        moduleGlobal = std::dynamic_pointer_cast<ModuleSymbol>(
+                           symbolTable.lookupSymbol(objectIdent->name)) !=
+                       nullptr;
+      }
+      if (!moduleGlobal) {
+        auto objectType = analyzeExpression(memberExpr->object.get());
+        if (objectType && objectType->isClass()) {
+          auto classType =
+              std::dynamic_pointer_cast<types::ClassType>(objectType);
 
-        // 检查是否是属性
-        if (classType->hasProperty(memberExpr->member)) {
-          const auto *property = classType->getProperty(memberExpr->member);
-          if (property && !property->hasSetter) {
-            error("Property has no setter: " + memberExpr->member, *binaryExpr);
-            return nullptr;
+          // 检查是否是属性
+          if (classType->hasProperty(memberExpr->member)) {
+            const auto *property = classType->getProperty(memberExpr->member);
+            if (property && !property->hasSetter) {
+              error("Property has no setter: " + memberExpr->member,
+                    *binaryExpr);
+              return nullptr;
+            }
           }
         }
       }
@@ -2670,6 +3948,10 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
   if (!leftType || !rightType) {
     return nullptr;
   }
+
+  // 数组/切片下标返回 ReferenceType；算术/比较应使用元素值类型。
+  auto leftValueType = unwrapReferenceType(leftType);
+  auto rightValueType = unwrapReferenceType(rightType);
 
   std::string operatorName;
   switch (binaryExpr->op) {
@@ -2761,8 +4043,8 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
     break;
   }
 
-  if (!operatorName.empty() && leftType->isClass()) {
-    auto classType = std::dynamic_pointer_cast<types::ClassType>(leftType);
+  if (!operatorName.empty() && leftValueType->isClass()) {
+    auto classType = std::dynamic_pointer_cast<types::ClassType>(leftValueType);
     if (classType && classType->hasMethod(operatorName)) {
       const auto *method = classType->getMethod(operatorName);
       if (method) {
@@ -2771,9 +4053,9 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
     }
   }
 
-  if (!operatorName.empty() && leftType->isPrimitive()) {
+  if (!operatorName.empty() && leftValueType->isPrimitive()) {
     auto *extensionMember =
-        extensionRegistry_.findInstanceMember(leftType, operatorName);
+        extensionRegistry_.findInstanceMember(leftValueType, operatorName);
     if (extensionMember) {
       if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(extensionMember)) {
         if (funcDecl->returnType) {
@@ -2793,12 +4075,12 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
   case ast::BinaryExpr::Op::Mul:
   case ast::BinaryExpr::Op::Div:
   case ast::BinaryExpr::Op::Mod:
-    if (leftType->isPrimitive() && rightType->isPrimitive()) {
-      return leftType;
+    if (leftValueType->isPrimitive() && rightValueType->isPrimitive()) {
+      return leftValueType;
     }
     // 指针减法：int^ - int^ → ptrdiff_t (int)
     if (binaryExpr->op == ast::BinaryExpr::Op::Sub &&
-        leftType->isPointer() && rightType->isPointer()) {
+        leftValueType->isPointer() && rightValueType->isPointer()) {
       return types::TypeFactory::getPrimitiveType(
           types::PrimitiveType::Kind::Int);
     }
@@ -2815,11 +4097,17 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
   case ast::BinaryExpr::Op::LogicOr:
     return types::TypeFactory::getPrimitiveType(
         types::PrimitiveType::Kind::Bool);
+  case ast::BinaryExpr::Op::And:
+  case ast::BinaryExpr::Op::Or:
+  case ast::BinaryExpr::Op::Xor:
+  case ast::BinaryExpr::Op::Shl:
+  case ast::BinaryExpr::Op::Shr:
+    return leftValueType;
   default:
     break;
   }
 
-  return leftType;
+  return leftValueType;
 }
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeUnaryExpr(ast::UnaryExpr *unaryExpr) {
@@ -2947,9 +4235,7 @@ SemanticAnalyzer::analyzeUnaryExpr(ast::UnaryExpr *unaryExpr) {
     return operandType;
   }
   case ast::UnaryExpr::Op::PreIncrement:
-  case ast::UnaryExpr::Op::PreDecrement:
-  case ast::UnaryExpr::Op::PostIncrement:
-  case ast::UnaryExpr::Op::PostDecrement: {
+  case ast::UnaryExpr::Op::PreDecrement: {
     auto operandType = analyzeExpression(unaryExpr->expr.get());
     if (!operandType) {
       return nullptr;
@@ -2980,6 +4266,27 @@ std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeIdentifierExpr(ast::Identifier *identifier) {
   // 在符号表中查找标识符
   auto symbol = symbolTable.lookupSymbol(identifier->name);
+  if (!symbol) {
+    for (const auto &alias : moduleVariableAliases_) {
+      if (alias.name == identifier->name) {
+        auto target = symbolTable.lookupSymbol(alias.linkName);
+        if (target) {
+          identifier->name = alias.linkName;
+          symbol = target;
+        }
+        break;
+      }
+    }
+  }
+  if (!symbol && !currentModulePrefix_.empty() &&
+      identifier->name.find('.') == std::string::npos) {
+    auto target = symbolTable.lookupSymbol(currentModulePrefix_ +
+                                            identifier->name);
+    if (std::dynamic_pointer_cast<VariableSymbol>(target)) {
+      identifier->name = currentModulePrefix_ + identifier->name;
+      symbol = target;
+    }
+  }
   if (symbol) {
     // 检查符号类型
     if (auto variableSymbol =
@@ -3125,32 +4432,278 @@ SemanticAnalyzer::analyzeLiteralExpr(ast::Literal *literal) {
     return nullptr;
   }
 }
+void SemanticAnalyzer::applyOutArguments(
+    const std::shared_ptr<FunctionSymbol> &func, ast::CallExpr *callExpr,
+    const std::vector<bool> &uninitializedRefArgs) {
+  if (!func || !callExpr) {
+    return;
+  }
+  const auto &outParams = func->getOutParams();
+  for (size_t i = 0; i < callExpr->args.size(); ++i) {
+    const bool isOut = i < outParams.size() && outParams[i];
+    const bool uninitialized = i < uninitializedRefArgs.size() &&
+                               uninitializedRefArgs[i];
+    if (isOut) {
+      auto *unary = dynamic_cast<ast::UnaryExpr *>(callExpr->args[i].get());
+      auto *ident = unary && unary->op == ast::UnaryExpr::Op::Ref
+                        ? dynamic_cast<ast::Identifier *>(unary->expr.get())
+                        : nullptr;
+      if (!ident) {
+        error("out argument must be &variable", *callExpr->args[i]);
+        continue;
+      }
+      auto symbol = symbolTable.lookupSymbol(ident->name);
+      auto varSymbol = std::dynamic_pointer_cast<VariableSymbol>(symbol);
+      auto lateIt = lateVariables_.find(ident->name);
+      const bool isLateUninitialized =
+          lateIt != lateVariables_.end() && !lateIt->second.isInitialized;
+      if (varSymbol && varSymbol->isImmutableBinding() &&
+          !isLateUninitialized) {
+        error("out cannot rebind an initialized let variable: " +
+                  ident->name,
+              *callExpr->args[i]);
+        continue;
+      }
+      if (lateIt != lateVariables_.end()) {
+        lateIt->second.isInitialized = true;
+      }
+    } else if (uninitialized) {
+      error("Uninitialized variable passed by reference",
+            *callExpr->args[i]);
+    }
+  }
+}
+
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
-  // 分析参数类型
+  // 模块限定调用：A.foo(...) / alias.foo(...)。当前模块系统是
+  // whole-program 合并，限定名在语义层重写为非限定函数名。
+  if (auto *member =
+          dynamic_cast<ast::MemberExpr *>(callExpr->callee.get())) {
+    if (auto *objectIdent =
+            dynamic_cast<ast::Identifier *>(member->object.get())) {
+      auto objectSymbol = symbolTable.lookupSymbol(objectIdent->name);
+      if (auto moduleSymbol =
+              std::dynamic_pointer_cast<ModuleSymbol>(objectSymbol)) {
+        std::string prefix;
+        for (size_t i = 0; i < moduleSymbol->modulePath.size(); ++i) {
+          if (i > 0) {
+            prefix += "__";
+          }
+          prefix += moduleSymbol->modulePath[i];
+        }
+        if (!prefix.empty()) {
+          prefix += "__";
+        }
+        std::string targetName = prefix + member->member;
+        if (symbolTable.lookupFunctionSymbols(targetName).empty()) {
+          targetName = member->member;
+        }
+        callExpr->callee = std::make_unique<ast::Identifier>(targetName);
+        return analyzeCallExpr(callExpr);
+      }
+    }
+  }
+
+  // 分析参数类型。等待 out 解析的 &late 参数先不触发读取检查。
   std::vector<std::shared_ptr<types::Type>> argTypes;
+  std::vector<bool> uninitializedRefArgs;
   for (auto &arg : callExpr->args) {
+    if (auto *unary = dynamic_cast<ast::UnaryExpr *>(arg.get());
+        unary && unary->op == ast::UnaryExpr::Op::Ref) {
+      if (auto *ident =
+              dynamic_cast<ast::Identifier *>(unary->expr.get())) {
+        auto lateIt = lateVariables_.find(ident->name);
+        if (lateIt != lateVariables_.end() &&
+            !lateIt->second.isInitialized) {
+          auto symbol = symbolTable.lookupSymbol(ident->name);
+          auto var = std::dynamic_pointer_cast<VariableSymbol>(symbol);
+          if (var && var->getType()) {
+            argTypes.push_back(
+                std::make_shared<types::ReferenceType>(var->getType()));
+            uninitializedRefArgs.push_back(true);
+            continue;
+          }
+        }
+      }
+    }
     auto argType = analyzeExpression(arg.get());
     if (!argType) {
       error("Invalid argument type", *arg);
       return nullptr;
     }
     argTypes.push_back(argType);
+    uninitializedRefArgs.push_back(false);
   }
 
   // 处理标识符调用的情况
   if (auto *identifier =
           dynamic_cast<ast::Identifier *>(callExpr->callee.get())) {
+    // 模块内非限定构造：优先当前模块自己的类/结构体。
+    if (!currentModulePrefix_.empty() &&
+        identifier->name.find('.') == std::string::npos) {
+      auto ownTarget =
+          symbolTable.lookupSymbol(currentModulePrefix_ + identifier->name);
+      if (std::dynamic_pointer_cast<ClassSymbol>(ownTarget)) {
+        identifier->name = currentModulePrefix_ + identifier->name;
+      }
+    }
+    // 结构体值构造：Point(...) / Point<int>(...)
+    if (genericStructs_.count(identifier->name) &&
+        !identifier->templateArgs.empty()) {
+      std::vector<ast::Type *> typeArgs;
+      for (const auto &arg : identifier->templateArgs) {
+        if (auto *typeArg = dynamic_cast<ast::Type *>(arg.get())) {
+          typeArgs.push_back(typeArg);
+        }
+      }
+      if (auto specialized =
+              instantiateGenericStruct(identifier->name, typeArgs)) {
+        if (auto classType =
+                std::dynamic_pointer_cast<types::ClassType>(specialized)) {
+          identifier->name = classType->getName();
+          identifier->templateArgs.clear();
+          callExpr->resolvedMangledName =
+              identifier->name + "_" + identifier->name;
+          return specialized;
+        }
+      }
+    }
+    if (structTypeNames_.count(identifier->name)) {
+      auto classSymbol = std::dynamic_pointer_cast<ClassSymbol>(
+          symbolTable.lookupSymbol(identifier->name));
+      if (!classSymbol) {
+        for (const auto &alias : moduleTypeAliases_) {
+          if (alias.name == identifier->name) {
+            classSymbol = std::dynamic_pointer_cast<ClassSymbol>(
+                symbolTable.lookupSymbol(alias.linkName));
+            if (classSymbol) {
+              identifier->name = alias.linkName;
+            }
+            break;
+          }
+        }
+      }
+      if (classSymbol) {
+        callExpr->resolvedMangledName =
+            identifier->name + "_" + identifier->name;
+        return classSymbol->getType();
+      }
+    }
+
+    // 隐式泛型调用：从实参类型推导模板参数（只做简单的一一对应推导）。
+    if (identifier->templateArgs.empty()) {
+      auto genericIt = genericFunctions_.find(identifier->name);
+      if (genericIt != genericFunctions_.end() && !argTypes.empty()) {
+        std::vector<ast::TemplateParameter *> templateParams;
+        for (const auto &param : genericIt->second->templateParams) {
+          if (auto *tp = dynamic_cast<ast::TemplateParameter *>(param.get())) {
+            templateParams.push_back(tp);
+          }
+        }
+        if (!templateParams.empty()) {
+          std::vector<std::unique_ptr<ast::Type>> inferredStorage;
+          std::vector<ast::Type *> inferred;
+          for (size_t i = 0; i < templateParams.size(); ++i) {
+            const auto &source = argTypes[std::min(i, argTypes.size() - 1)];
+            std::shared_ptr<types::Type> sourceForInference = source;
+
+            // T[] 参数：从实参数组/切片推导元素类型。
+            if (i < genericIt->second->params.size()) {
+              if (auto *param = dynamic_cast<ast::Parameter *>(
+                      genericIt->second->params[i].get())) {
+                if (auto *sliceType =
+                        dynamic_cast<ast::SliceType *>(param->type.get())) {
+                  if (auto *elemType =
+                          dynamic_cast<ast::NamedType *>(
+                              sliceType->baseType.get());
+                      elemType && elemType->name == templateParams[i]->name) {
+                    if (source->isArray()) {
+                      sourceForInference =
+                          std::dynamic_pointer_cast<types::ArrayType>(source)
+                              ->getElementType();
+                    } else if (source->isSlice()) {
+                      sourceForInference =
+                          std::dynamic_pointer_cast<types::SliceType>(source)
+                              ->getElementType();
+                    }
+                  }
+                }
+              }
+            }
+
+            auto astType = astTypeFromSemanticType(sourceForInference);
+            if (!astType) {
+              inferred.clear();
+              break;
+            }
+            inferred.push_back(astType.get());
+            inferredStorage.push_back(std::move(astType));
+          }
+          if (!inferred.empty()) {
+            if (auto *specialized =
+                    instantiateGenericFunction(identifier->name, inferred)) {
+              identifier->name = specialized->name;
+            }
+          }
+        }
+      }
+    }
+
+    // 显式泛型调用：先做单态化，把 callee 改写成具体函数名。
+    if (!identifier->templateArgs.empty()) {
+      std::vector<ast::Type *> typeArgs;
+      bool allTypes = true;
+      for (const auto &arg : identifier->templateArgs) {
+        if (auto *typeArg = dynamic_cast<ast::Type *>(arg.get())) {
+          typeArgs.push_back(typeArg);
+        } else {
+          allTypes = false;
+          break;
+        }
+      }
+      if (allTypes) {
+        if (auto *specialized =
+                instantiateGenericFunction(identifier->name, typeArgs)) {
+          identifier->name = specialized->name;
+          identifier->templateArgs.clear();
+        }
+      }
+    }
+
     // 从符号表中查找所有同名函数
     auto functionSymbols = symbolTable.lookupFunctionSymbols(identifier->name);
+    if (functionSymbols.empty() && !currentModulePrefix_.empty() &&
+        identifier->name.find('.') == std::string::npos) {
+      auto prefixedName = currentModulePrefix_ + identifier->name;
+      auto prefixedSymbols = symbolTable.lookupFunctionSymbols(prefixedName);
+      if (!prefixedSymbols.empty()) {
+        identifier->name = prefixedName;
+        functionSymbols = prefixedSymbols;
+      }
+    }
     if (functionSymbols.empty()) {
       // 检查是否是构造函数调用（类名作为函数名）
       auto classSymbol = std::dynamic_pointer_cast<ClassSymbol>(
           symbolTable.lookupSymbol(identifier->name));
+      if (!classSymbol) {
+        for (const auto &alias : moduleTypeAliases_) {
+          if (alias.name == identifier->name) {
+            classSymbol = std::dynamic_pointer_cast<ClassSymbol>(
+                symbolTable.lookupSymbol(alias.linkName));
+            if (classSymbol) {
+              identifier->name = alias.linkName;
+            }
+            break;
+          }
+        }
+      }
       if (classSymbol) {
         auto classType =
             std::dynamic_pointer_cast<types::ClassType>(classSymbol->getType());
         if (classType) {
+          callExpr->resolvedMangledName =
+              identifier->name + "_" + identifier->name;
           // 如果有模板参数，创建实例化类型
           if (!identifier->templateArgs.empty()) {
             std::vector<std::shared_ptr<types::Type>> typeArgs;
@@ -3322,9 +4875,17 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
     if (exactCandidates.size() == 1) {
       // 规则 1：精确匹配优先
       auto selectedFunc = exactCandidates[0];
+      applyOutArguments(selectedFunc, callExpr, uninitializedRefArgs);
       // 设置 mangled name
-      callExpr->resolvedMangledName = getMangledFuncName(
-          identifier->name, selectedFunc->getType()->getParameterTypes());
+      if (selectedFunc->isExternFunction()) {
+        callExpr->resolvedMangledName = identifier->name;
+      } else {
+        const std::string &baseName = selectedFunc->getLinkName().empty()
+                                          ? identifier->name
+                                          : selectedFunc->getLinkName();
+        callExpr->resolvedMangledName = getMangledFuncName(
+            baseName, selectedFunc->getType()->getParameterTypes());
+      }
       if (hasExplicitTemplateArgs && !identifier->templateArgs.empty() &&
           selectedFunc->isTemplate()) {
         // 替换返回类型中的模板参数
@@ -3349,9 +4910,17 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
     } else if (viableCandidates.size() == 1) {
       // 规则 2：单一隐式转换路径
       auto selectedFunc = viableCandidates[0];
+      applyOutArguments(selectedFunc, callExpr, uninitializedRefArgs);
       // 设置 mangled name
-      callExpr->resolvedMangledName = getMangledFuncName(
-          identifier->name, selectedFunc->getType()->getParameterTypes());
+      if (selectedFunc->isExternFunction()) {
+        callExpr->resolvedMangledName = identifier->name;
+      } else {
+        const std::string &baseName = selectedFunc->getLinkName().empty()
+                                          ? identifier->name
+                                          : selectedFunc->getLinkName();
+        callExpr->resolvedMangledName = getMangledFuncName(
+            baseName, selectedFunc->getType()->getParameterTypes());
+      }
       // 如果有显式模板参数，返回替换后的返回类型
       if (hasExplicitTemplateArgs && !identifier->templateArgs.empty() &&
           selectedFunc->isTemplate()) {
@@ -3397,14 +4966,98 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
 }
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
-  // 分析对象表达式
-  auto objectType = analyzeExpression(memberExpr->object.get());
+  // 模块全局变量：A.g
+  if (auto *objectIdent =
+          dynamic_cast<ast::Identifier *>(memberExpr->object.get())) {
+    auto objectSymbol = symbolTable.lookupSymbol(objectIdent->name);
+    if (auto moduleSymbol =
+            std::dynamic_pointer_cast<ModuleSymbol>(objectSymbol)) {
+      std::string prefix;
+      for (size_t i = 0; i < moduleSymbol->modulePath.size(); ++i) {
+        if (i > 0) {
+          prefix += "__";
+        }
+        prefix += moduleSymbol->modulePath[i];
+      }
+      if (!prefix.empty()) {
+        prefix += "__";
+      }
+      std::string linkName = prefix + memberExpr->member;
+      auto target = symbolTable.lookupSymbol(linkName);
+      if (auto varSymbol = std::dynamic_pointer_cast<VariableSymbol>(target)) {
+        memberExpr->resolvedGlobalName = linkName;
+        return varSymbol->getType();
+      }
+    }
+  }
+
+  // 模块限定枚举成员：M.Color.Member -> M__Color.Member
+  if (auto *objectMember =
+          dynamic_cast<ast::MemberExpr *>(memberExpr->object.get())) {
+    if (auto *moduleIdent =
+            dynamic_cast<ast::Identifier *>(objectMember->object.get())) {
+      auto moduleSymbol = symbolTable.lookupSymbol(moduleIdent->name);
+      if (std::dynamic_pointer_cast<ModuleSymbol>(moduleSymbol)) {
+        std::string prefix = moduleIdent->name;
+        for (char &ch : prefix) {
+          if (ch == '.') {
+            ch = '_';
+          }
+        }
+        if (!prefix.empty()) {
+          prefix += "__";
+        }
+        std::string enumName = prefix + objectMember->member;
+        std::string resolvedName = enumName;
+        if (resolveEnumMetadata(resolvedName)) {
+          memberExpr->object =
+              std::make_unique<ast::Identifier>(resolvedName);
+        }
+      }
+    }
+  }
+
+  // 枚举成员访问：Color.Green
+  if (auto *objectIdent =
+          dynamic_cast<ast::Identifier *>(memberExpr->object.get())) {
+    std::string enumName = objectIdent->name;
+    const TypeMetadata *metadata = resolveEnumMetadata(enumName);
+    if (metadata && metadata->isEnum) {
+      objectIdent->name = metadata->name;
+      bool foundMember = false;
+      for (const auto &field : metadata->fields) {
+        if (field.name == memberExpr->member) {
+          foundMember = true;
+          break;
+        }
+      }
+      if (foundMember) {
+        return std::make_shared<types::EnumType>(
+            metadata->name, types::TypeFactory::getPrimitiveType(
+                                types::PrimitiveType::Kind::Int));
+      }
+      error("Unknown enum member: " + objectIdent->name + "." +
+                memberExpr->member,
+            *memberExpr);
+      return nullptr;
+    }
+  }
+
+  // 分析对象表达式；base 只允许作为成员访问的对象。
+  std::shared_ptr<types::Type> objectType;
+  if (auto *baseExpr =
+          dynamic_cast<ast::BaseExpr *>(memberExpr->object.get())) {
+    objectType = analyzeBaseType(baseExpr);
+  } else {
+    objectType = analyzeExpression(memberExpr->object.get());
+  }
   if (!objectType) {
     error("Invalid object type in member expression", *memberExpr);
     return nullptr;
   }
 
   // 如果对象是指针类型，自动解引用
+  bool wasPointer = objectType->isPointer();
   if (objectType->isPointer()) {
     auto ptrType = std::dynamic_pointer_cast<types::PointerType>(objectType);
     if (ptrType) {
@@ -3416,10 +5069,10 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
   if (objectType->isArray()) {
     auto arrayType = std::dynamic_pointer_cast<types::ArrayType>(objectType);
 
-    // 数组的 len 属性
+    // 数组的 len 属性，类型为 long。
     if (memberExpr->member == "len") {
       return types::TypeFactory::getPrimitiveType(
-          types::PrimitiveType::Kind::Int);
+          types::PrimitiveType::Kind::Long);
     }
 
     // 数组的 ptr 属性
@@ -3436,10 +5089,10 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
   if (objectType->isSlice()) {
     auto sliceType = std::dynamic_pointer_cast<types::SliceType>(objectType);
 
-    // 切片的 len 属性
+    // 切片的 len 属性，类型为 long。
     if (memberExpr->member == "len") {
       return types::TypeFactory::getPrimitiveType(
-          types::PrimitiveType::Kind::Int);
+          types::PrimitiveType::Kind::Long);
     }
 
     // 切片的 ptr 属性
@@ -3449,6 +5102,22 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
     }
 
     error("Member not found in slice: " + memberExpr->member, *memberExpr);
+    return nullptr;
+  }
+
+  // 接口方法访问：接口指针指向实现类对象，调用按接口槽位动态派发。
+  if (objectType->isInterface()) {
+    auto interfaceType =
+        std::dynamic_pointer_cast<types::InterfaceType>(objectType);
+    if (interfaceType && interfaceType->hasMethod(memberExpr->member)) {
+      const auto *method = interfaceType->getMethod(memberExpr->member);
+      memberExpr->structName = interfaceType->getName();
+      memberExpr->virtualDispatch = true;
+      memberExpr->interfaceValueDispatch = !wasPointer;
+      return method->returnType;
+    }
+    error("Method not found in interface: " + memberExpr->member,
+          *memberExpr);
     return nullptr;
   }
 
@@ -3505,6 +5174,7 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
             return nullptr;
           }
         }
+        memberExpr->structName = classType->getName();
         return field->type;
       }
     }
@@ -3519,6 +5189,7 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
                 *memberExpr);
           return nullptr;
         }
+        memberExpr->structName = classType->getName();
         return property->type;
       } else if (property && !property->hasGetter) {
         error("Property has no getter: " + memberExpr->member, *memberExpr);
@@ -3554,6 +5225,9 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
           error("Access denied to method: " + memberExpr->member, *memberExpr);
           return nullptr;
         }
+        memberExpr->structName = classType->getName();
+        memberExpr->virtualDispatch =
+            !method->isStatic && (method->isVirtual || method->isOverride);
         return method->returnType;
       }
     }
@@ -3635,6 +5309,39 @@ SemanticAnalyzer::analyzeSubscriptExpr(ast::SubscriptExpr *subscriptExpr) {
     }
   }
 
+  // 切片区间 a[start..end] 返回同元素类型的切片。
+  if (auto *range =
+          dynamic_cast<ast::BinaryExpr *>(subscriptExpr->index.get());
+      range && (range->op == ast::BinaryExpr::Op::Range ||
+                range->op == ast::BinaryExpr::Op::RangeInclusive)) {
+    std::shared_ptr<types::Type> elementType;
+    if (arrayType->isArray()) {
+      elementType =
+          std::dynamic_pointer_cast<types::ArrayType>(arrayType)
+              ->getElementType();
+    } else if (arrayType->isSlice()) {
+      elementType =
+          std::dynamic_pointer_cast<types::SliceType>(arrayType)
+              ->getElementType();
+    } else if (arrayType->isPointer()) {
+      elementType =
+          std::dynamic_pointer_cast<types::PointerType>(arrayType)
+              ->getPointeeType();
+    } else {
+      error("Range subscript requires an array, slice, or pointer",
+            *subscriptExpr);
+      return nullptr;
+    }
+
+    auto startType = analyzeExpression(range->left.get());
+    auto endType = analyzeExpression(range->right.get());
+    if (!startType || !endType) {
+      error("Invalid range bounds in slice expression", *subscriptExpr);
+      return nullptr;
+    }
+    return std::make_shared<types::SliceType>(elementType);
+  }
+
   // 分析下标表达式
   auto indexType = analyzeExpression(subscriptExpr->index.get());
   if (!indexType) {
@@ -3642,9 +5349,38 @@ SemanticAnalyzer::analyzeSubscriptExpr(ast::SubscriptExpr *subscriptExpr) {
     return nullptr;
   }
 
+  std::function<std::optional<long long>(ast::Expression *)> constantIndex =
+      [&](ast::Expression *expr) -> std::optional<long long> {
+    if (auto *literal = dynamic_cast<ast::Literal *>(expr)) {
+      if (literal->type == ast::Literal::Type::Integer) {
+        try {
+          return std::stoll(literal->value);
+        } catch (...) {
+          return std::nullopt;
+        }
+      }
+    }
+    if (auto *unary = dynamic_cast<ast::UnaryExpr *>(expr)) {
+      if (unary->op == ast::UnaryExpr::Op::Minus ||
+          unary->op == ast::UnaryExpr::Op::Plus) {
+        auto value = constantIndex(unary->expr.get());
+        if (value) {
+          return unary->op == ast::UnaryExpr::Op::Minus ? -*value : *value;
+        }
+      }
+    }
+    return std::nullopt;
+      };
+
   // 检查是否是数组类型
   if (arrayType->isArray()) {
     auto array = std::dynamic_pointer_cast<types::ArrayType>(arrayType);
+    if (auto index = constantIndex(subscriptExpr->index.get())) {
+      if (*index < 0 || static_cast<size_t>(*index) >= array->getSize()) {
+        error("Array subscript out of bounds", *subscriptExpr);
+        return nullptr;
+      }
+    }
     return std::make_shared<types::ReferenceType>(array->getElementType());
   }
 
@@ -3660,10 +5396,30 @@ SemanticAnalyzer::analyzeSubscriptExpr(ast::SubscriptExpr *subscriptExpr) {
     return std::make_shared<types::ReferenceType>(pointer->getPointeeType());
   }
 
-  error("Subscript can only be used with arrays, slices, or pointers",
+  // 元组下标：必须是编译期常量。
+  if (arrayType->isTuple()) {
+    auto tupleType = std::dynamic_pointer_cast<types::TupleType>(arrayType);
+    auto *literal =
+        dynamic_cast<ast::Literal *>(subscriptExpr->index.get());
+    if (!literal || literal->type != ast::Literal::Type::Integer) {
+      error("Tuple subscript must be a compile-time integer constant",
+            *subscriptExpr);
+      return nullptr;
+    }
+    size_t index = static_cast<size_t>(std::stoull(literal->value));
+    if (index >= tupleType->getElementTypes().size()) {
+      error("Tuple subscript out of range", *subscriptExpr);
+      return nullptr;
+    }
+    return std::make_shared<types::ReferenceType>(
+        tupleType->getElementTypes()[index]);
+  }
+
+  error("Subscript can only be used with arrays, slices, pointers, or tuples",
         *subscriptExpr);
   return nullptr;
 }
+
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeNewExpr(ast::NewExpr *newExpr) {
   // 分析类型
@@ -3687,7 +5443,11 @@ SemanticAnalyzer::analyzeNewExpr(ast::NewExpr *newExpr) {
       hasConstructor = true;
     }
     (void)hasConstructor;
-    // 返回指针类型
+    // new T[n] 返回 T[] 切片；new T(...) 返回 T^。
+    if (allocatedType->isArray()) {
+      auto arrayType = std::dynamic_pointer_cast<types::ArrayType>(allocatedType);
+      return std::make_shared<types::SliceType>(arrayType->getElementType());
+    }
     return types::TypeFactory::getPointerType(allocatedType, false);
   }
   error("Invalid type in new expression", *newExpr);
@@ -3703,8 +5463,13 @@ SemanticAnalyzer::analyzeDeleteExpr(ast::DeleteExpr *deleteExpr) {
   if (!exprType) {
     return nullptr;
   }
+  if (exprType->isSlice()) {
+    // delete[] slice：释放切片底层数组。
+    return types::TypeFactory::getPrimitiveType(
+        types::PrimitiveType::Kind::Void);
+  }
   if (!exprType->isPointer()) {
-    error("delete can only be applied to pointers", *deleteExpr);
+    error("delete can only be applied to pointers or slices", *deleteExpr);
     return nullptr;
   }
   // 获取指针指向的类型，如果是类类型则记录类名（供 LLVM CodeGen 查找析构函数）
@@ -3718,36 +5483,35 @@ SemanticAnalyzer::analyzeDeleteExpr(ast::DeleteExpr *deleteExpr) {
   return types::TypeFactory::getPrimitiveType(types::PrimitiveType::Kind::Void);
 }
 std::shared_ptr<types::Type>
-SemanticAnalyzer::analyzeThisExpr(ast::ThisExpr *thisExpr) {
-  if (!currentClassName_.empty()) {
-    auto classSymbol = std::dynamic_pointer_cast<ClassSymbol>(
-        symbolTable.lookupSymbol(currentClassName_));
-    if (classSymbol) {
-      return classSymbol->getType();
+SemanticAnalyzer::analyzeBaseType(ast::BaseExpr *baseExpr) {
+  if (currentFuncIsStatic_) {
+    error("'base' cannot be used in a static method", *baseExpr);
+    return nullptr;
+  }
+  std::shared_ptr<types::ClassType> classType = currentClassType_;
+  if (!classType && !currentClassName_.empty()) {
+    if (auto classSymbol = std::dynamic_pointer_cast<ClassSymbol>(
+            symbolTable.lookupSymbol(currentClassName_))) {
+      classType = std::dynamic_pointer_cast<types::ClassType>(
+          classSymbol->getType());
     }
   }
-  error("'this' can only be used inside a class", *thisExpr);
+  if (classType) {
+    auto baseClasses = classType->getBaseClasses();
+    if (!baseClasses.empty()) {
+      return baseClasses[0];
+    }
+  }
+  error("'base' can only be used inside a class with a base class", *baseExpr);
   return nullptr;
 }
+
 std::shared_ptr<types::Type>
-SemanticAnalyzer::analyzeSuperExpr(ast::SuperExpr *superExpr) {
-  // super 关键字返回当前类的基类类型
-  if (!currentClassName_.empty()) {
-    auto classSymbol = std::dynamic_pointer_cast<ClassSymbol>(
-        symbolTable.lookupSymbol(currentClassName_));
-    if (classSymbol) {
-      auto classType = std::dynamic_pointer_cast<types::ClassType>(classSymbol->getType());
-      if (classType) {
-        auto baseClasses = classType->getBaseClasses();
-        if (!baseClasses.empty()) {
-          return baseClasses[0];
-        }
-      }
-    }
-  }
-  error("'super' can only be used inside a class with a base class", *superExpr);
+SemanticAnalyzer::analyzeBaseExpr(ast::BaseExpr *baseExpr) {
+  error("'base' can only be used for member access", *baseExpr);
   return nullptr;
 }
+
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeSelfExpr(ast::SelfExpr *selfExpr) {
   if (!currentClassName_.empty()) {
@@ -3801,6 +5565,39 @@ SemanticAnalyzer::analyzeLambdaExpr(ast::LambdaExpr *lambdaExpr) {
 }
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeArrayInitExpr(ast::ArrayInitExpr *arrayInitExpr) {
+  if (arrayInitExpr->isRepeat()) {
+    auto elementType = analyzeExpression(arrayInitExpr->repeatValue.get());
+    auto countType = analyzeExpression(arrayInitExpr->repeatCount.get());
+    if (!elementType || !countType) {
+      return nullptr;
+    }
+    auto *countLiteral =
+        dynamic_cast<ast::Literal *>(arrayInitExpr->repeatCount.get());
+    if (!countLiteral || countLiteral->type != ast::Literal::Type::Integer) {
+      error("Repeat array count must be an integer literal", *arrayInitExpr);
+      return nullptr;
+    }
+    long long count = 0;
+    try {
+      count = std::stoll(countLiteral->value);
+    } catch (...) {
+      error("Invalid repeat array count", *arrayInitExpr);
+      return nullptr;
+    }
+    if (count < 0) {
+      error("Repeat array count must be non-negative", *arrayInitExpr);
+      return nullptr;
+    }
+    if (!elementType->isPrimitive() && !elementType->isPointer()) {
+      error("Repeat array initializer currently supports scalar or pointer "
+            "elements",
+            *arrayInitExpr);
+      return nullptr;
+    }
+    return std::make_shared<types::ArrayType>(elementType,
+                                              static_cast<size_t>(count));
+  }
+
   // 分析数组元素类型
   std::shared_ptr<types::Type> elementType;
 
@@ -3958,6 +5755,20 @@ SemanticAnalyzer::analyzeTypeIsExpr(ast::TypeIsExpr *typeIsExpr) {
 }
 
 std::shared_ptr<types::Type>
+SemanticAnalyzer::analyzeSizeofExpr(ast::SizeofExpr *sizeofExpr) {
+  if (!sizeofExpr || !sizeofExpr->type) {
+    error("sizeof requires a type", *sizeofExpr);
+    return nullptr;
+  }
+  if (!analyzeType(sizeofExpr->type.get())) {
+    error("Invalid type in sizeof expression", *sizeofExpr);
+    return nullptr;
+  }
+  return types::TypeFactory::getPrimitiveType(
+      types::PrimitiveType::Kind::Long);
+}
+
+std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeTypeofExpr(ast::TypeofExpr *typeofExpr) {
   // typeof(expr) 返回 Type 类型
   if (typeofExpr->expr) {
@@ -4008,6 +5819,15 @@ SemanticAnalyzer::analyzeBuiltinVarExpr(ast::BuiltinVarExpr *builtinVarExpr) {
 
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeType(const ast::Type *type) {
+  auto result = analyzeTypeImpl(type);
+  if (result) {
+    model_.setTypeNodeType(type, result);
+  }
+  return result;
+}
+
+std::shared_ptr<types::Type>
+SemanticAnalyzer::analyzeTypeImpl(const ast::Type *type) {
   if (auto *primitiveType = dynamic_cast<const ast::PrimitiveType *>(type)) {
     return analyzePrimitiveType(primitiveType);
   } else if (auto *pointerType = dynamic_cast<const ast::PointerType *>(type)) {
@@ -4193,7 +6013,57 @@ SemanticAnalyzer::analyzeFunctionType(const ast::FunctionType *functionType) {
 }
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeNamedType(const ast::NamedType *namedType) {
-  return analyzeTypeByName(namedType->name);
+  if (!currentModulePrefix_.empty() &&
+      namedType->name.find('.') == std::string::npos) {
+    auto ownTarget =
+        symbolTable.lookupSymbol(currentModulePrefix_ + namedType->name);
+    if (auto ownClass = std::dynamic_pointer_cast<ClassSymbol>(ownTarget)) {
+      const_cast<ast::NamedType *>(namedType)->name =
+          currentModulePrefix_ + namedType->name;
+      return ownClass->getType();
+    }
+    if (auto ownStruct = std::dynamic_pointer_cast<StructSymbol>(ownTarget)) {
+      const_cast<ast::NamedType *>(namedType)->name =
+          currentModulePrefix_ + namedType->name;
+      return ownStruct->getType();
+    }
+    if (auto ownAlias =
+            std::dynamic_pointer_cast<TypeAliasSymbol>(ownTarget)) {
+      const_cast<ast::NamedType *>(namedType)->name =
+          currentModulePrefix_ + namedType->name;
+      return ownAlias->getType();
+    }
+  }
+  auto type = analyzeTypeByName(namedType->name);
+  if (type && namedType->name.find('.') != std::string::npos) {
+    std::string prefix;
+    size_t start = 0;
+    while (true) {
+      size_t dot = namedType->name.find('.', start);
+      if (dot == std::string::npos) {
+        break;
+      }
+      if (!prefix.empty()) {
+        prefix += "__";
+      }
+      prefix += namedType->name.substr(start, dot - start);
+      start = dot + 1;
+    }
+    std::string last = namedType->name.substr(start);
+    const_cast<ast::NamedType *>(namedType)->name = prefix + "__" + last;
+  }
+  if (type) {
+    // 模块类型别名：把 AST 类型节点解析为实际的模块前缀名，
+    // 让 codegen 能直接找到对应 LLVM 类型。
+    for (const auto &alias : moduleTypeAliases_) {
+      if (alias.name == namedType->name) {
+        auto *mutableNamed = const_cast<ast::NamedType *>(namedType);
+        mutableNamed->name = alias.linkName;
+        break;
+      }
+    }
+  }
+  return type;
 }
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeTupleType(const ast::TupleType *tupleType) {
@@ -4230,13 +6100,59 @@ SemanticAnalyzer::analyzeGenericType(const ast::GenericType *genericType) {
   // 如果是类类型，创建实例化的类类型
   if (baseType->isClass()) {
     auto classType = std::dynamic_pointer_cast<types::ClassType>(baseType);
-    if (classType && !typeArgs.empty()) {
+    if (classType && !genericType->arguments.empty()) {
+      std::vector<ast::Type *> astArgs;
+      for (const auto &arg : genericType->arguments) {
+        if (auto *typeArg = dynamic_cast<ast::Type *>(arg.get())) {
+          astArgs.push_back(typeArg);
+        }
+      }
+      if (astArgs.size() == genericType->arguments.size()) {
+        std::shared_ptr<types::Type> specialized;
+        if (genericClasses_.count(genericType->name)) {
+          specialized = instantiateGenericClass(genericType->name, astArgs);
+        } else if (genericStructs_.count(genericType->name)) {
+          specialized = instantiateGenericStruct(genericType->name, astArgs);
+        }
+        if (specialized) {
+          return specialized;
+        }
+      }
       return classType->instantiate(typeArgs);
     }
     return classType;
   }
 
   return baseType;
+}
+
+const TypeMetadata *
+SemanticAnalyzer::resolveEnumMetadata(std::string &typeName) const {
+  const TypeMetadata *metadata = nullptr;
+  // 模块内部优先解析本模块的同名枚举，避免命中其他模块的元数据。
+  if (!currentModulePrefix_.empty()) {
+    std::string candidate = currentModulePrefix_ + typeName;
+    metadata = MetadataRegistry::instance().getType(candidate);
+    if (metadata && metadata->isEnum) {
+      typeName = candidate;
+      return metadata;
+    }
+  }
+  metadata = MetadataRegistry::instance().getType(typeName);
+  if (metadata && metadata->isEnum) {
+    typeName = metadata->name;
+    return metadata;
+  }
+  for (const auto &alias : moduleTypeAliases_) {
+    if (alias.name == typeName) {
+      metadata = MetadataRegistry::instance().getType(alias.linkName);
+      if (metadata && metadata->isEnum) {
+        typeName = alias.linkName;
+        return metadata;
+      }
+    }
+  }
+  return nullptr;
 }
 
 std::shared_ptr<types::Type>
@@ -4256,6 +6172,71 @@ SemanticAnalyzer::analyzeTypeByName(const std::string &typeName) {
     return std::make_shared<types::ClassType>("string");
   }
 
+  // 枚举是名义类型，底层表示仍为 int。
+  std::string enumTypeName = typeName;
+  const TypeMetadata *metadata = resolveEnumMetadata(enumTypeName);
+  if (metadata && metadata->isEnum) {
+    return std::make_shared<types::EnumType>(
+        metadata->name, types::TypeFactory::getPrimitiveType(
+                            types::PrimitiveType::Kind::Int));
+  }
+
+  // 模块限定类型：A.P -> A__P
+  if (typeName.find('.') != std::string::npos) {
+    std::string prefix;
+    size_t start = 0;
+    while (true) {
+      size_t dot = typeName.find('.', start);
+      if (dot == std::string::npos) {
+        break;
+      }
+      if (!prefix.empty()) {
+        prefix += "__";
+      }
+      prefix += typeName.substr(start, dot - start);
+      start = dot + 1;
+    }
+    std::string last = typeName.substr(start);
+    std::string linkName = prefix + "__" + last;
+    const TypeMetadata *dottedMetadata =
+        MetadataRegistry::instance().getType(linkName);
+    if (dottedMetadata && dottedMetadata->isEnum) {
+      return std::make_shared<types::EnumType>(
+          linkName, types::TypeFactory::getPrimitiveType(
+                        types::PrimitiveType::Kind::Int));
+    }
+    auto target = symbolTable.lookupSymbol(linkName);
+    if (auto classSymbol = std::dynamic_pointer_cast<ClassSymbol>(target)) {
+      return classSymbol->getType();
+    }
+    if (auto structSymbol =
+            std::dynamic_pointer_cast<StructSymbol>(target)) {
+      return structSymbol->getType();
+    }
+    if (auto aliasSymbol =
+            std::dynamic_pointer_cast<TypeAliasSymbol>(target)) {
+      return aliasSymbol->getType();
+    }
+  }
+
+  // 模块内非限定类型解析：优先当前模块自己的前缀类型。
+  if (!currentModulePrefix_.empty() &&
+      typeName.find('.') == std::string::npos) {
+    auto ownTarget = symbolTable.lookupSymbol(currentModulePrefix_ + typeName);
+    if (auto classSymbol =
+            std::dynamic_pointer_cast<ClassSymbol>(ownTarget)) {
+      return classSymbol->getType();
+    }
+    if (auto structSymbol =
+            std::dynamic_pointer_cast<StructSymbol>(ownTarget)) {
+      return structSymbol->getType();
+    }
+    if (auto aliasSymbol =
+            std::dynamic_pointer_cast<TypeAliasSymbol>(ownTarget)) {
+      return aliasSymbol->getType();
+    }
+  }
+
   // 检查符号表
   auto symbol = symbolTable.lookupSymbol(typeName);
   if (auto typeAliasSymbol =
@@ -4267,6 +6248,24 @@ SemanticAnalyzer::analyzeTypeByName(const std::string &typeName) {
   }
   if (auto structSymbol = std::dynamic_pointer_cast<StructSymbol>(symbol)) {
     return structSymbol->getType();
+  }
+
+  for (const auto &alias : moduleTypeAliases_) {
+    if (alias.name == typeName) {
+      auto target = symbolTable.lookupSymbol(alias.linkName);
+      if (auto classSymbol =
+              std::dynamic_pointer_cast<ClassSymbol>(target)) {
+        return classSymbol->getType();
+      }
+      if (auto structSymbol =
+              std::dynamic_pointer_cast<StructSymbol>(target)) {
+        return structSymbol->getType();
+      }
+      if (auto aliasSymbol =
+              std::dynamic_pointer_cast<TypeAliasSymbol>(target)) {
+        return aliasSymbol->getType();
+      }
+    }
   }
 
   return nullptr;
@@ -4288,23 +6287,17 @@ SemanticAnalyzer::visibilityToAccessModifier(Visibility visibility) {
 }
 
 bool SemanticAnalyzer::isLValue(const ast::Expression &expr) const {
-  // 标识符（局部变量 / 参数 / 全局变量）是左值
   if (dynamic_cast<const ast::Identifier *>(&expr)) {
     return true;
   }
-  // 成员访问 obj.field 是左值
-  if (dynamic_cast<const ast::MemberExpr *>(&expr)) {
-    return true;
-  }
-  // 下标访问 arr[i] 是左值
   if (dynamic_cast<const ast::SubscriptExpr *>(&expr)) {
     return true;
   }
-  // 解引用 p^ 是左值
+  if (dynamic_cast<const ast::MemberExpr *>(&expr)) {
+    return true;
+  }
   if (auto *unary = dynamic_cast<const ast::UnaryExpr *>(&expr)) {
-    if (unary->op == ast::UnaryExpr::Op::Dereference) {
-      return true;
-    }
+    return unary->op == ast::UnaryExpr::Op::Dereference;
   }
   return false;
 }
@@ -4460,14 +6453,50 @@ bool SemanticAnalyzer::isTypeCompatible(
     return true;
   }
 
+  // 实现类指针可隐式转换为接口值。
+  if (expected->isInterface() && actual->isPointer()) {
+    auto actualPtr = std::dynamic_pointer_cast<types::PointerType>(actual);
+    auto pointee = actualPtr ? actualPtr->getPointeeType() : nullptr;
+    if (pointee && pointee->isClass()) {
+      auto expectedInterface =
+          std::dynamic_pointer_cast<types::InterfaceType>(expected);
+      auto classType = std::dynamic_pointer_cast<types::ClassType>(pointee);
+      if (expectedInterface && classType) {
+        return classType->implements(*expectedInterface);
+      }
+    }
+  }
+
+  // 指针子类型：允许实现类指针赋给接口指针，但不能去掉底层只读。
+  if (expected->isPointer() && actual->isPointer()) {
+    auto expectedPtr = std::dynamic_pointer_cast<types::PointerType>(expected);
+    auto actualPtr = std::dynamic_pointer_cast<types::PointerType>(actual);
+    if (expectedPtr && actualPtr) {
+      auto expectedPointee = expectedPtr->getPointeeType();
+      auto actualPointee = actualPtr->getPointeeType();
+      if (expectedPointee && actualPointee &&
+          !expectedPointee->isReadonly() && actualPointee->isReadonly()) {
+        return false;
+      }
+      return actual->isSubtypeOf(*expected);
+    }
+  }
+
   // 检查数组类型的大小匹配
   if (expected->isArray() && actual->isArray()) {
     auto expectedArray = std::dynamic_pointer_cast<types::ArrayType>(expected);
     auto actualArray = std::dynamic_pointer_cast<types::ArrayType>(actual);
 
+    // 元素只读性同样只能加、不能去
+    bool expectedElemReadonly = expectedArray->getElementType()->isReadonly();
+    bool actualElemReadonly = actualArray->getElementType()->isReadonly();
+    if (!expectedElemReadonly && actualElemReadonly) {
+      return false;
+    }
+
     // 检查元素类型是否相同
-    if (!isTypeCompatible(expectedArray->getElementType(),
-                          actualArray->getElementType())) {
+    if (!isTypeCompatible(types::unwrapReadonly(expectedArray->getElementType()),
+                          types::unwrapReadonly(actualArray->getElementType()))) {
       return false;
     }
 
@@ -4484,9 +6513,15 @@ bool SemanticAnalyzer::isTypeCompatible(
     auto expectedSlice = std::dynamic_pointer_cast<types::SliceType>(expected);
     auto actualArray = std::dynamic_pointer_cast<types::ArrayType>(actual);
 
+    // 数组 -> 切片时，只读性同样只能加、不能去
+    if (!expectedSlice->getElementType()->isReadonly() &&
+        actualArray->getElementType()->isReadonly()) {
+      return false;
+    }
+
     // 检查元素类型是否兼容
-    return isTypeCompatible(expectedSlice->getElementType(),
-                            actualArray->getElementType());
+    return isTypeCompatible(types::unwrapReadonly(expectedSlice->getElementType()),
+                            types::unwrapReadonly(actualArray->getElementType()));
   }
 
   // 检查切片类型兼容性
@@ -4494,9 +6529,18 @@ bool SemanticAnalyzer::isTypeCompatible(
     auto expectedSlice = std::dynamic_pointer_cast<types::SliceType>(expected);
     auto actualSlice = std::dynamic_pointer_cast<types::SliceType>(actual);
 
-    // 检查元素类型是否兼容
-    return isTypeCompatible(expectedSlice->getElementType(),
-                            actualSlice->getElementType());
+    // 只读性只能加、不能去：T[] -> T![] 合法，T![] -> T[] 非法。
+    // 否则一个只读视图可以被转换成可变切片，进而写入 .rodata 或破坏
+    // 调用者承诺的不可变状态。
+    bool expectedElemReadonly = expectedSlice->getElementType()->isReadonly();
+    bool actualElemReadonly = actualSlice->getElementType()->isReadonly();
+    if (!expectedElemReadonly && actualElemReadonly) {
+      return false;
+    }
+
+    // 检查元素类型是否兼容（忽略两侧最外层的 readonly 修饰）
+    return isTypeCompatible(types::unwrapReadonly(expectedSlice->getElementType()),
+                            types::unwrapReadonly(actualSlice->getElementType()));
   }
 
   // 检查指针类型兼容性
@@ -4589,15 +6633,19 @@ bool SemanticAnalyzer::isTypeCompatible(
   }
 
   // 检查 literalview 到指针的转换
+  // 字符串字面量位于只读段，因此只能转换成“指向只读字节/字符的指针”，
+  // 不能转换成可写指针（否则可写 .rodata）。
   if (expected->isPointer() && actual->isLiteralView()) {
     auto expectedPtr = std::dynamic_pointer_cast<types::PointerType>(expected);
     auto pointeeType = expectedPtr->getPointeeType();
+    bool pointeeReadonly = pointeeType->isReadonly();
+    auto plainPointee = types::unwrapReadonly(pointeeType);
 
-    // literalview 可以转换为 byte^ 或 char^
     if (auto primitive =
-            std::dynamic_pointer_cast<types::PrimitiveType>(pointeeType)) {
-      if (primitive->getKind() == types::PrimitiveType::Kind::Byte ||
-          primitive->getKind() == types::PrimitiveType::Kind::Char) {
+            std::dynamic_pointer_cast<types::PrimitiveType>(plainPointee)) {
+      if ((primitive->getKind() == types::PrimitiveType::Kind::Byte ||
+           primitive->getKind() == types::PrimitiveType::Kind::Char) &&
+          pointeeReadonly) {
         return true;
       }
     }
@@ -4758,8 +6806,13 @@ std::shared_ptr<types::Type> SemanticAnalyzer::tryImplicitConversion(
     auto expectedSlice = std::dynamic_pointer_cast<types::SliceType>(expected);
     auto actualArray = std::dynamic_pointer_cast<types::ArrayType>(actual);
 
-    if (isTypeCompatible(expectedSlice->getElementType(),
-                         actualArray->getElementType())) {
+    if (!expectedSlice->getElementType()->isReadonly() &&
+        actualArray->getElementType()->isReadonly()) {
+      return nullptr;
+    }
+
+    if (isTypeCompatible(types::unwrapReadonly(expectedSlice->getElementType()),
+                         types::unwrapReadonly(actualArray->getElementType()))) {
       return expected;
     }
   }
@@ -5002,6 +7055,67 @@ std::shared_ptr<types::Type> SemanticAnalyzer::instantiateTemplateType(
   return templateType;
 }
 
+// 检测 defer 体内是否包含不允许的控制流。
+bool SemanticAnalyzer::containsDeferControlFlow(ast::Statement *stmt) {
+  if (!stmt) {
+    return false;
+  }
+  switch (stmt->getType()) {
+  case ast::NodeType::ReturnStmt:
+  case ast::NodeType::BreakStmt:
+  case ast::NodeType::ContinueStmt:
+    return true;
+  case ast::NodeType::CompoundStmt: {
+    auto *compound = static_cast<ast::CompoundStmt *>(stmt);
+    for (auto &node : compound->statements) {
+      if (auto *child = dynamic_cast<ast::Statement *>(node.get())) {
+        if (containsDeferControlFlow(child)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  case ast::NodeType::IfStmt: {
+    auto *ifStmt = static_cast<ast::IfStmt *>(stmt);
+    return containsDeferControlFlow(ifStmt->thenBranch.get()) ||
+           containsDeferControlFlow(ifStmt->elseBranch.get());
+  }
+  case ast::NodeType::WhileStmt:
+    return containsDeferControlFlow(
+        static_cast<ast::WhileStmt *>(stmt)->body.get());
+  case ast::NodeType::DoWhileStmt:
+    return containsDeferControlFlow(
+        static_cast<ast::DoWhileStmt *>(stmt)->body.get());
+  case ast::NodeType::ForStmt:
+    return containsDeferControlFlow(
+        static_cast<ast::ForStmt *>(stmt)->body.get());
+  case ast::NodeType::TryStmt: {
+    auto *tryStmt = static_cast<ast::TryStmt *>(stmt);
+    if (containsDeferControlFlow(tryStmt->tryBlock.get())) {
+      return true;
+    }
+    for (const auto &catchStmt : tryStmt->catchStmts) {
+      if (catchStmt && containsDeferControlFlow(catchStmt->body.get())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  case ast::NodeType::MatchStmt: {
+    auto *matchStmt = static_cast<ast::MatchStmt *>(stmt);
+    for (const auto &arm : matchStmt->arms) {
+      if (arm && containsDeferControlFlow(arm->body.get())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  default:
+    return false;
+  }
+}
+
 // 检测语句中是否包含 await 或 yield
 bool SemanticAnalyzer::containsAwaitOrYield(ast::Statement *stmt) {
   if (!stmt)
@@ -5098,6 +7212,9 @@ bool SemanticAnalyzer::containsAwaitOrYield(ast::Statement *stmt) {
 
   case ast::NodeType::DeferStmt: {
     auto *deferStmt = static_cast<ast::DeferStmt *>(stmt);
+    if (deferStmt->body) {
+      return containsAwaitOrYield(deferStmt->body.get());
+    }
     return containsAwaitOrYield(deferStmt->expr.get());
   }
 
@@ -5178,6 +7295,10 @@ bool SemanticAnalyzer::containsAwaitOrYield(ast::Expression *expr) {
 
   case ast::NodeType::ArrayInitExpr: {
     auto *array = static_cast<ast::ArrayInitExpr *>(expr);
+    if (array->isRepeat()) {
+      return containsAwaitOrYield(array->repeatValue.get()) ||
+             containsAwaitOrYield(array->repeatCount.get());
+    }
     for (auto &elem : array->elements) {
       if (containsAwaitOrYield(elem.get()))
         return true;

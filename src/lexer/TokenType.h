@@ -38,6 +38,7 @@ enum class TokenType {
   Yield,
   Comptime,
   Late,
+  Out,
   Var,
   Let,
   Void,
@@ -60,7 +61,6 @@ enum class TokenType {
   Null,
   Self,
   Base,
-  Super,
   New,
   Delete,
   If,
@@ -161,6 +161,7 @@ enum class TokenType {
   DoubleColon, // , ; : ::
   Ellipsis,    // ...
   Range,       // ..
+  RangeInclusive, // ..=
   Dollar,      // $
   Bar,         // |
   FatArrow,    // =>

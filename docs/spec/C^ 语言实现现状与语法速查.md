@@ -1,0 +1,474 @@
+# C^ 语言实现现状与语法速查
+
+> 本文以**当前编译器实现**为准，不是未来设计稿。
+> 规范/设计文档里的示例如果与本文冲突，以本文和测试代码为准。
+> 目的：避免“文档写了一套、parser 认另一套、codegen 只认第三套”。
+
+最后更新：2026-11-01
+
+> **设计评审进行中**：核心设计决策已确认，正在按阶段落地。
+> 已确认决策：[设计决策-2026-10-31](../design/设计决策-2026-10-31.md)
+> ADR 草案：[008 类型与代码生成边界](../choose/008_类型与代码生成边界.md)、[009 内存与资源模型](../choose/009_内存与资源模型.md)、[010 OOP 派发模型](../choose/010_OOP派发模型.md)、[011 错误处理模型](../choose/011_错误处理模型.md)、[012 未初始化变量与 late 语义](../choose/012_未初始化变量与late语义.md)、[013 语法 canonical form](../choose/013_语法canonical form.md)、[014 模块 ABI 与标准库](../choose/014_模块ABI与标准库.md)、[015 编译器运行时与标准库边界](../choose/015_编译器运行时与标准库边界.md)、[016 数组/切片/元组值语义](../choose/016_数组切片与元组值语义.md)、[017 泛型与 concept 模型](../choose/017_泛型与concept模型.md)、[018 FFI 与 ABI 细节](../choose/018_FFI与ABI细节.md)、[019 反射/comptime/协程范围](../choose/019_反射comptime与协程范围.md)、[020 工具链/构建/包管理](../choose/020_工具链构建与包管理.md)
+> 设计冻结清单：[设计冻结清单](../design/设计冻结清单.md)
+> 评审草案：
+> - [设计评审：类型与代码生成边界](../design/设计评审-类型与代码生成边界.md)
+> - [设计评审：内存与资源模型](../design/设计评审-内存与资源模型.md)
+> 未落地前，新增语法/高级特性默认冻结。
+
+---
+
+## 1. 入口与函数
+
+```c^
+func add(int a, int b) -> int {
+    return a + b;
+}
+
+func main() -> int {
+    return add(20, 22);
+}
+```
+
+- 函数声明统一用 `func`，返回类型后置：`-> T`。
+- 表达式函数体：`func f(int x) -> int => x * 2;`
+- 无返回值时写 `-> void`，或省略返回类型。
+- 当前**没有**内建 `print` / `println`。要么 `extern "C"` 调 `puts`/`printf`，要么导入标准库模块。
+
+```c^
+extern "C" {
+    func puts(byte!^ s) -> int;
+}
+
+func main() -> int {
+    puts("hello");
+    return 0;
+}
+```
+
+## 2. 类、构造、析构、继承
+
+### 2.1 构造函数与类同名
+
+构造函数**不是** `func init`，而是和类同名。下面两种写法 parser 都接受，推荐第一种：
+
+```c^
+class Person {
+public:
+    string name;
+    int age;
+
+    // 推荐：无 func，类名即构造函数
+    Person(string n, int a) {
+        name = n;
+        age = a;
+    }
+
+    // 也接受：显式 func + 类名
+    func Person() {
+        name = "Unknown";
+        age = 0;
+    }
+}
+```
+
+- 构造函数不能写返回类型。
+- 构造函数可以重载（参数列表不同）。
+- `new Person("Alice", 30)` 会查找 `Person` 的构造函数。
+- class 字段会在构造函数体之前按声明顺序调用默认构造函数，支持多维数组字段。
+- class 字段支持显式初始化器 `int x = 40;`，在构造函数体之前执行。
+- 字段或基类需要默认构造而类没有显式构造函数时，会自动合成构造函数。
+
+### 2.2 析构函数是 `~ClassName()`
+
+```c^
+class Resource {
+    void^ handle;
+
+public:
+    Resource() {
+        handle = allocate_resource();
+    }
+
+    ~Resource() {
+        if (handle != null) {
+            free_resource(handle);
+            handle = null;
+        }
+    }
+}
+```
+
+- 析构函数必须写 `~` + 类名，不能写匿名 `~ { ... }`。
+- 析构函数不能有返回类型，也不能有参数。
+
+### 2.3 继承与基类调用
+
+```c^
+class Animal {
+public:
+    string name;
+    Animal(string n) { name = n; }
+    func speak() -> void { }
+}
+
+class Dog : Animal {
+public:
+    Dog(string n) : base(n) { }   // 基类构造用 base(...)
+
+    override func speak() -> void {
+        base.speak();              // 基类成员用 base.
+    }
+}
+```
+
+- 继承写 `: Base`，**不写** `: public Base`。
+- 基类构造调用写 `: base(args)`；`super` 已移除。
+- 访问基类成员写 `base.member` / `base.method()`。
+- 多接口：`class Shape : Drawable, Resizable { ... }`。
+
+### 2.4 成员函数与 `self`
+
+`self` 是隐式注入的，可以省略；也可以显式写 `self` / `self!`：
+
+```c^
+class Counter {
+    int value;
+
+public:
+    func inc() -> void { value += 1; }          // 隐式 self
+    func get(self!) -> int => self.value;       // 只读 self
+}
+```
+
+- `self`：可变接收者（默认）。
+- `self!`：只读接收者，不能修改字段。
+- `self~` **尚未实现**。
+- **`this` 不是 C^ 关键字**：源码中的 `this` 会被当作普通标识符，通常报“未声明标识符”；请统一写 `self`。
+- 只读方法也可以写成参数列表后的 `!`：`func length()! -> int`。
+- `get` / `set` 是属性关键字，普通方法不要叫 `get` / `set`；用 `get_value` / `set_value`。
+
+## 3. 变量与类型
+
+```c^
+var x = 10;          // 可变，类型推导
+let y = 20;          // 不可重绑定
+const int N = 32;    // 编译期常量
+late File file;      // 延迟初始化
+
+int[5] arr = [1, 2, 3, 4, 5];   // 固定数组，字面量用 []
+int[] slice = arr;              // 切片
+int![] ro = arr;                // 只读切片
+int^ ptr = ^x;                  // 非空指针，取地址用 ^
+int& ref = x;                   // 引用
+string? maybe = null;           // 可空类型（如果解析器已支持该写法）
+```
+
+- 数组字面量只支持 `[...]`，**不支持** `{1, 2, 3}` 作为数组字面量。
+- `int[5]` 是固定长度数组；`int[]` 是切片；`int![]` 是只读切片。
+- 只读只能“加”，不能“去”：`T[] -> T![]` 合法；`T![] -> T[]` 应当被拒绝。
+- 字符串字面量的类型是 `literalview`；它可以转成 `byte!^` / `byte![]`，**不能**转成可写 `byte^` / `byte[]`。
+
+## 4. 堆内存
+
+```c^
+int^ p = new int(42);
+Point^ pt = new Point(1.0, 2.0);
+int[] arr = new int[10];
+
+delete p;
+delete[] arr;
+```
+
+- 单对象 `new T(...)` 返回 `T^`。
+- 数组 `new T[n]` 返回 `T[]`。
+- `delete[]` 已在 parser/AST 中支持；建议数组统一写 `delete[]`。
+
+## 5. 控制流
+
+### 5.1 if / while / for
+
+```c^
+if (x > 0) { ... } else { ... }
+
+while (running) { ... }
+
+for (int i = 0; i < 10; i++) { ... }
+```
+
+### 5.2 foreach
+
+```c^
+foreach (var item : items) {
+    // ...
+}
+
+foreach (var i : 0..10) {   // 0..9，半开
+    // ...
+}
+
+foreach (var i : 0..=10) {  // 0..10，闭区间
+    // ...
+}
+```
+
+- 当前关键字是 `foreach`，分隔符是 `:`。
+- **不是** `for (var x : ...)`，也**不是** `for (var x in ...)`。
+- `foreach` 的 `a..b` 与切片 `arr[a..b]` 都按**半开区间**处理（不包含 `b`）。
+- `a..=b` 是**闭区间**（包含 `b`），`foreach` 和切片都支持。
+
+### 5.3 match
+
+match 当前是**语句**，不是表达式：
+
+```c^
+match (code) {
+    200 => { puts("OK"); }
+    404 => { puts("Not Found"); }
+    _   => { puts("Unknown"); }
+}
+```
+
+- 模式直接写，不加 `case`。
+- 默认分支是 `_`，不是 `default`。
+- 支持整数字面量、字符串字面量、布尔/字符/null、标识符绑定、`_`、守卫 `if`。
+- 分支体是 `{ ... }` 或一条以 `;` 结尾的语句。
+- 结构解构（`Point(x, y)`）、`|` 多模式、穷尽性检查、作为表达式返回值尚未实现。
+
+## 6. 泛型
+
+```c^
+func max<T>(T a, T b) -> T where Comparable<T> {
+    return a > b ? a : b;
+}
+
+class Box<T> {
+    T value;
+}
+
+func main() -> int {
+    return max<int>(1, 2);
+}
+```
+
+- 类型参数写在**函数名/类名之后**：`func foo<T>`、`class Box<T>`。
+- **不是** `func<T> foo(...)`。
+- 关联类型用 `T.Item`，不是 `T::Item`。
+- 泛型函数/类在调用点做单态化：`id<int>` 生成 `id__int`，`Box<int>` 生成 `Box__int`。
+- 支持显式类型实参；也支持简单推导（`id(42)`、`first(a)` 从 `T[]` 推导元素类型）。
+- `concept X<T> = requires (T a, T b) { { a + b } -> T; };` 已能解析并参与检查。
+- 泛型结构体也支持单态化：`struct Point<T>` → `Point__int`，字段/方法可用。
+- 类声明上的 `where` 约束会在实例化时检查，例如 `class Box<T> where Comparable<T>`。
+- 结构体值构造 `Point<int>(1, 2)` 已可用；泛型类仍建议使用 `new Box<int>(...)`。
+- 限制：
+  - concept 检查目前覆盖常见内置概念和 requires 中的二元运算/成员方法；关联类型、嵌套 requires、复杂表达式还不完整。
+  - 推导只做简单的一一对应；不根据返回类型/上下文推导。
+
+## 7. 模块与 FFI
+
+```c^
+module app.main;
+
+import std.io.Console;
+public import std.core.Types;
+
+extern "C" {
+    func puts(byte!^ s) -> int;
+}
+```
+
+- 模块声明：`module a.b.c;`
+- 导入：`import a.b.c;`，别名 `import a.b.c as x;`
+- 导出：`public import ...`
+- C 互操作：`extern "C" { ... }`
+
+## 8. 已实现 / 未实现（重要）
+
+> 下面的“端到端”指 `--run` 或“生成 .o → 链接 → 运行”实际跑通，不只是 parser/semantic 单元测试通过。
+
+### 端到端可用（2026-10-31 实测）
+
+- 函数定义/调用（整数参数）、`return`
+- 引用参数 `T&` / `T!&`、局部引用、`&x` 取地址、通过引用读写
+- `out T&` 初始化引用：标量、固定数组；调用点 `fill(&a)`，正常返回后标记实参已初始化
+- 变量声明、算术/比较/逻辑表达式；`&&` / `||` 支持短路求值；非 `late` 局部变量必须初始化
+- 顶层 `var` 全局变量支持字面量初始化、读取和赋值
+- `late`：仅限局部变量、必须有显式类型、不能带初始化器；`late let int x;` 通过 out 首次初始化；初始化检查是变量级
+- `T x = T(...)` 直接构造到 `x`；`late T t; t = T(...)` 首次赋值直接构造到预留存储
+- 顶层函数和非虚 class 方法返回 class 时使用隐藏 sret 返回槽；`T x = factory()`、`late T t; t = factory()` 可直接构造到目标存储
+- 非虚 class 方法的 sret 返回也支持直接传入变量或 late 存储
+- virtual/override 方法和接口方法返回 class 时也使用 sret 间接调用
+- virtual/interface 方法返回值赋给变量或 late 存储时，返回槽直接使用目标存储
+- `return T(...)` 在 sret 函数中直接构造到返回槽
+- `sizeof(Type)`：编译期返回 `long` 类型大小（含固定数组/POD struct）
+- 数组字面量 `[...]`：固定数组上下文生成真正的数组值；切片上下文生成视图
+- 重复数组字面量 `[value; N]`：整数字面量 N 的批量初始化（标量/指针元素；大 N 生成循环）
+- 固定数组下标读写、数组复制初始化、数组整体赋值、按值传参；数组实参传给 `T[]` 形参时自动构造切片视图
+- 字符串字面量可传给 `byte![]` 形参（按 NUL 终止计算长度）
+- 数组/切片属性 `.len` / `.ptr`；`.len` 类型为 `long`，切片 ABI 长度字段为 `long`，切片区间 `a[start..end]` / `a[start..=end]`
+- 数组变量赋予切片时保留 backing array 别名；支持 `out int[]&` 初始化切片描述符
+- `new T[n]` 返回切片、`delete[]` 释放底层数组（本次修复）
+- 元组下标 `t[N]`、解构、作为函数参数/返回值（本次修复）
+- `if/else`
+- `while` / `for` / `do-while`（`do-while` 本次修复）
+- `goto` / label（本次修复）
+- 枚举成员访问 `Color.Green` / `Color::Green`（本次修复）
+- `+=` / `-=` / `*=` / `++` / `--`（本次修复）
+- `extern "C"` 调用 libc（如 `puts`）
+- `import` 模块递归加载并合并到主程序；支持限定函数/变量访问 `A.foo()` / `A.g` 和别名 `X.foo()`（基础 whole-program 模式，无独立模块 ABI）
+- 标准库模块已可导入并测试：`std.core`（min/max/abs/clamp）、`std.core.Types`、`std.math.basic`、`std.mem`（zero/copy/fill/equal）、`std.string`（length/equal/find/starts_with/ends_with）、`std.io.Console`（println/print_int/println_int/print_bool/print_long/println_long/print_double/println_double）
+- `new T(args)` 会把构造参数传给构造函数（本次修复）
+- 类方法调用 `p.m()` / `p->m()`、裸字段名与 `self.x` 访问（本次修复）
+- 属性 getter/setter：`public get x -> T` / `public set x(value: T)`（本次修复）
+- 单继承：基类字段布局、`: base(...)`、`override`、继承方法调用；`virtual` / `override` 方法通过 vptr + vtable 动态派发；接口指针按固定接口槽位动态派发
+- `static` 成员变量与静态方法：`Counter.count` / `Counter.method()`（本次修复）
+- 显式 `delete` 调用析构函数；`virtual ~ClassName()` 通过 vtable 派发
+- 派生类析构函数在函数体结束后自动调用基类析构函数
+- 带析构函数的类会在析构时逆序析构 class 类型字段
+- 类字段或基类需要析构而类没有显式析构函数时，会自动合成析构函数
+- 固定数组 class 字段按元素逆序逐个析构，支持多维数组字段
+- 栈上 class 值在块退出、return、throw 时自动析构；`late` 对象整体赋值后也注册析构
+- 固定数组元素按逆序自动析构；`[C(x), ...]` 数组字面量与 lambda 捕获已区分
+- `new C[n]` 对带默认构造的 class 逐元素构造，`delete[]` 逐元素析构
+- defer 与析构共用注册序列，严格按注册顺序 LIFO 执行
+- 结构体字段赋值/读取 `p.x = 7; return p.x;`
+- POD struct 值构造 `P(40, 2)` / 泛型结构体值构造 `Point<int>(40, 2)`
+- `match`：整数/字符/布尔/字符串、`_` 默认、`if` 守卫、标识符绑定；语义分析会检查守卫类型、绑定作用域和基础模式类型
+- `foreach`：数组、切片、`a..b` / `a..=b` 范围、可选的 index 变量
+- `try/catch/throw`：基础抛出/捕获、跨函数抛出、嵌套 try、`catch (...)`、按类型顺序匹配 catch、未匹配继续向外抛；catch 外 defer/析构不会被提前执行（本版为 setjmp/longjmp 实现）
+- `defer`：块级作用域；支持表达式和多语句块；正常块退出、return、throw 时按 LIFO 执行；含 defer 的中间函数也会在异常穿过时执行清理
+- 泛型函数单态化：`id<int>` / `max_of(40, 42)` / `first(a)` / 递归泛型
+- 泛型类单态化：`Box<int>` / `Box<double>`（字段、构造、方法、类级 `where`）
+- 泛型结构体单态化：`Point<int>` / `Pair<int, double>`（字段、方法、值构造 `Point<int>(...)`）
+- concept 检查：`Addable` / `Comparable` 等内置概念，以及自定义 `requires` 的基础能力检查
+
+### 只有 parser/semantic 覆盖，codegen 仍不完整
+
+| 功能 | 现状 |
+|---|---|
+| `defer` | 已按块级作用域执行；正常退出、return、throw、break、continue、goto 跳出块时执行本层 defer；支持 `defer expr;` 与 `defer { ... }`；同块 goto 回跳按动态注册次数执行；defer 体内禁止 return/break/continue |
+| `out T&` | 已实现标量/固定数组/POD struct/普通 class、带析构对象、late let 首次初始化及 return 路径检查；FFI out 待扩展 |
+| `[value; N]` | 已实现整数字面量 N、标量/指针元素；编译期常量与复杂元素待扩展 |
+| `late` 数组整体赋值 | 已实现：整体赋值/批量初始化后可用；逐元素写入仍报未初始化 |
+| `comptime { ... }` 块 | 解析失败（当前只支持部分 comptime 语句） |
+| 反射 `Fold` / `Expansion` | codegen 仍是 “not implemented” |
+| 协程 `await/yield` | 只有部分语法/分析 |
+
+### 数组 / 元组 / 控制流当前边界
+
+- 多维数组的**嵌套字面量初始化**（如 `[[1,2],[3,4]]`）尚不完整；无初始化器的多维数组下标可用。
+- 固定数组的常量下标有编译期越界检查；固定数组/切片下标和切片区间有运行时边界检查。
+- `a[start..end]` 半开，`a[start..=end]` 闭区间。
+- 元组比较、命名元组字段访问、元组整体赋值仍未完整实现。
+- `new T[n]` 对带默认构造的 class 逐元素构造，`delete[]` 逐元素析构；POD 元素仍只分配原始内存。
+- `late int[N] a;` 必须通过整体赋值或 `out T&` 初始化；逐元素写入不视为整体初始化。
+- class 返回 sret ABI 覆盖顶层函数、class 方法和接口/virtual 派发；virtual/interface 返回值可直接落到变量/late 目标存储。
+- 拷贝/移动构造函数尚未实现；左值 class 复制目前仍是逐值/按位复制。
+- `[value; N]` 的 N 目前只支持整数字面量；`const int N` 作为长度后续支持。
+- 引用参数/局部引用/`out T&` 已端到端可用（标量、固定数组）。
+- `out T&` 已覆盖 POD struct/class、带析构对象、out 数组元素析构和 extern C 基础调用（gettimeofday 测试）。
+- 结构体按值传参与 `p^` 解引用已补齐基础 codegen。
+- 不引入 `mut`：调用点 `&x` 表示可变引用/初始化引用，只读引用可隐式传递。
+- 枚举是名义类型：枚举变量与 `int` 不能隐式互转；支持 `Color.Green` / `Color::Green`、枚举比较、运行时 `match` 派发和穷尽性检查。
+
+### 模块当前边界
+
+- 当前是 whole-program 合并：import 的声明会加入主程序一起分析/codegen。
+- 模块自由函数、类/结构体、接口、枚举、类型别名、顶层变量使用模块前缀 mangling；不同模块同名函数/类型/枚举/别名/变量可按限定形式共存。
+- 模块内部使用非限定名时优先解析到本模块的前缀符号；主程序访问同名符号需要限定形式。
+- 分析顺序为：先注册 import 模块符号，再分析导入模块声明，最后分析主程序其余声明。
+- `A.foo()` 与 `import A as X; X.foo()` 已支持；唯一短名也支持非限定调用。
+- 类/结构体唯一短名会生成类型别名，支持 `P p = D.make();`。
+- 不同模块同名类型/接口/枚举/类型别名可用限定形式 `D.P` / `D.I` / `D.Color` / `D.Alias` / `new D.P()` 使用；限定枚举模式 `D.Color.Member` 支持 `match`；模块内部非限定类型优先解析为本模块类型。
+- 模块顶层变量唯一短名支持非限定访问；不同模块同名变量可用限定形式 `A.g` / `B.g` 共存。
+- 同名变量不会生成短名别名；模块内部优先解析为本模块变量，主程序需要使用限定名。
+- 还没有独立编译对象、完整稳定 ABI 或增量编译。
+
+### OOP 当前边界
+
+- 单继承的 `virtual` / `override` 方法已实现 vptr + vtable 动态派发：`Animal^ a = new Dog(...); a->speak()` 会调用 `Dog_speak`。
+- 虚表由根类引入；基类已有虚表时派生类继承并扩展槽位。
+- 未标记 `virtual` / `override` 的方法仍按静态类型直接调用。
+- 暂不支持从非虚基类在派生类新增虚方法（会改变基类字段偏移）；`override` 单独写在非虚基类方法上仍按静态派发。
+- 接口方法已支持动态派发：`Drawable^ d = new Circle(); d->draw()` 按接口槽位调用实现类方法。
+- 接口值 `Drawable d = new Circle()` 使用 `{data, vtable}` fat pointer，支持初始化、赋值、参数、返回值和 `.method()` 调用。
+- 接口方法可带默认实现；未实现的接口方法会在实现类中展开为具体方法。
+- 接口值使用 fat pointer；跨模块接口值 ABI 和接口值布局稳定性仍需继续验证。
+- 虚析构已支持；接口类型已支持模块前缀、限定形式、默认实现和接口值。
+- 派生类构造函数支持 `: base(...)`（当前支持 0 或 1 个参数）；基类字段会展开到派生类布局中。
+- `static` 字段初始化目前只支持字面量；静态方法不能访问实例成员（语义层会检查）。
+- 栈上 class 值、`late` 对象、固定数组元素已支持自动析构；defer/析构统一 LIFO；`new T[n]` 元素析构仍未实现。
+- 多继承、跨模块接口值 ABI、属性与继承的复杂交互仍不完整。
+
+### 异常实现限制（v1）
+
+- 当前用 `setjmp` / `longjmp` 传播异常，不是文档里描述的零开销表驱动模型。
+- `catch (T e)` 按书写顺序匹配：数值类型精确匹配；类指针支持派生类到基类匹配；接口指针支持实现类/子接口匹配；`catch (...)` 接受所有异常。
+- 类/接口指针抛出时记录对象 vtable；带 vtable 的对象按动态类型匹配，不再局限于 throw 的静态指针类型。无 vtable 的类仍退化为静态类型标签。
+- 仍不做隐式数值转换匹配（例如 `throw 1` 不会命中 `catch (long e)`）。
+- 含 `defer` 的函数会安装函数级清理帧。throw 所在函数以及异常穿过的、含 defer 的中间函数会执行已注册的 defer（LIFO）；运行时 flag 避免执行未进入分支的 defer。
+- `defer` 已按块级作用域执行：正常块退出、return、throw 会执行本层 defer；循环体内 defer 每轮执行。
+- `throw` 只清理到最近 try 的清理起点；catch 之外的 defer/析构会等到真正离开作用域时执行。
+- 栈上 class 值与整体赋值的 `late` 对象会自动析构；数组元素和堆对象的完整 RAII 仍待实现。
+- 异常值按 64 位字传递，适合 int/char/bool/指针/类指针；结构体按值异常尚未完整支持。
+- 嵌套 try / `catch (...)` / catch 内再次 throw 已可用。
+
+### 单元测试覆盖
+
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 66 个 JIT/端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块）。不要把“单测通过”等同于“端到端可用”。
+
+### 文档里出现过、但当前实现不支持
+
+| 写法 | 现状 / 建议 |
+|---|---|
+| `func init(...)` 作为构造函数 | 改为 `ClassName(...)` 或 `func ClassName(...)` |
+| `base.init(...)` | 基类构造写 `: base(...)`；基类成员写 `base.x` |
+| `~ { ... }` 匿名析构 | 改为 `~ClassName()` |
+| `: public Base` | 改为 `: Base` |
+| `func<T> foo(...)` | 改为 `func foo<T>(...)` |
+| `T::Item` | 改为 `T.Item` |
+| `case x => ...` / `default => ...` | 改为 `x => ...` / `_ => ...` |
+| `for (var x in xs)` / `for (var x : xs)` | 改为 `foreach (var x : xs)` |
+| 数组字面量 `{1, 2, 3}` | 改为 `[1, 2, 3]` |
+| `$"Hello {name}"` 字符串插值 | 尚未实现 |
+| `x as T` 安全转换 | 尚未实现 |
+| `self~` 移动接收者 | 尚未实现 |
+| `obj.@[field]` | 当前文档/实现使用 `obj.[field]` |
+| 运行期反射 `[Reflectable]` + `obj.rtti` | 只有设计，未完整实现 |
+| C 预处理器 `#define` | 不是 C^ 语法 |
+
+## 9. Linux 构建
+
+依赖（Ubuntu/Debian）：
+
+```bash
+sudo apt install cmake llvm-21-dev liblld-21-dev libpolly-21-dev \
+                 libzstd-dev libcatch2-dev libargparse-dev
+```
+
+配置与构建：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+产物：
+
+- 编译器：`build/src/c_hat_compiler`
+- 测试：`build/tests/**/**_catch2_test`
+
+运行：
+
+```bash
+./build/src/c_hat_compiler hello.ch --run          # JIT，直接跑
+./build/src/c_hat_compiler hello.ch                # 生成 hello.o，再链接成 hello
+./build/src/c_hat_compiler hello.ch --emit-llvm    # 生成 hello.ll
+./build/src/c_hat_compiler hello.ch --emit-asm     # 生成 hello.s
+./build/src/c_hat_compiler hello.ch --dump-ir --no-verify  # 调试非法 IR
+```
+
+平台差异：
+
+- Windows：对象文件 `.obj`，可执行文件 `.exe`，默认 `lld-link` / `link.exe`。
+- Linux/macOS：对象文件 `.o`，可执行文件无扩展名，默认用 `$CXX` 或 `c++` 链接。
+- Linux 上生成的当前是非 PIC 目标文件，链接时自动加 `-no-pie`。
