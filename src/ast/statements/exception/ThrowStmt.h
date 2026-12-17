@@ -17,6 +17,8 @@ public:
   std::string toString() const override;
 
   std::unique_ptr<Expression> expr;
+  // 语义分析阶段填入抛出表达式的类型名（供 catch 类型匹配使用）
+  std::string thrownTypeName;
 };
 
 } // namespace ast

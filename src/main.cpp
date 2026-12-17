@@ -2,6 +2,7 @@
 #include "parser/Parser.h"
 #include "semantic/SemanticAnalyzer.h"
 #include "llvm/LLVMCodeGenerator.h"
+#include "runtime/chx_eh_runtime.h"
 #include <argparse/argparse.hpp>
 #include <cstdlib>
 #include <filesystem>
@@ -197,6 +198,13 @@ int main(int argc, char *argv[]) {
     std::cout << "Debug: Before code generation" << std::endl;
     codeGen.generate(std::move(program));
     std::cout << "Debug: After code generation" << std::endl;
+
+    if (codeGen.hasErrors()) {
+      std::println("\n✗ Code generation failed with {} error(s)!",
+                   codeGen.getErrorCount());
+      return 1;
+    }
+
     std::cout << "\nCode generation complete!" << std::endl;
 
     if (!codeGen.verifyIR()) {
@@ -216,6 +224,16 @@ int main(int argc, char *argv[]) {
       std::println("\n=== Running with JIT ===");
 
       codeGen.addExternalSymbol("printf", (void *)&printf);
+
+      // 注册异常处理运行时符号（运行时已链接进编译器进程）
+      codeGen.addExternalSymbol("__chx_try_enter", (void *)&__chx_try_enter);
+      codeGen.addExternalSymbol("__chx_try_exit", (void *)&__chx_try_exit);
+      codeGen.addExternalSymbol("__chx_throw_copy", (void *)&__chx_throw_copy);
+      codeGen.addExternalSymbol("__chx_rethrow", (void *)&__chx_rethrow);
+      codeGen.addExternalSymbol("__chx_cur_obj", (void *)&__chx_cur_obj);
+      codeGen.addExternalSymbol("__chx_cur_type", (void *)&__chx_cur_type);
+      codeGen.addExternalSymbol("chx_setjmp", (void *)&chx_setjmp);
+      codeGen.addExternalSymbol("chx_longjmp", (void *)&chx_longjmp);
 
       int result = codeGen.runJIT("main");
       std::println("\n✓ Program exited with code: {}", result);
@@ -259,6 +277,11 @@ int main(int argc, char *argv[]) {
 
         std::string outArg = std::format("/OUT:{}", exeOutputFile);
 
+        // 异常处理运行时静态库：与编译器可执行文件同目录
+        fs::path ehLibPath =
+            fs::absolute(fs::path(argv[0])).parent_path() / "chx_eh_runtime.lib";
+        std::string ehRuntimeLib = ehLibPath.string();
+
         std::vector<std::string> argsStr;
         argsStr.push_back("lld-link");
         argsStr.push_back(outArg);
@@ -280,6 +303,10 @@ int main(int argc, char *argv[]) {
         }
 
         argsStr.push_back(objOutputFile);
+
+        if (fs::exists(ehLibPath)) {
+          argsStr.push_back(ehRuntimeLib);
+        }
 
         if (!cLibFile.empty()) {
           argsStr.push_back(cLibFile);
@@ -320,6 +347,10 @@ int main(int argc, char *argv[]) {
         }
 
         linkCommand += " " + objOutputFile;
+
+        if (fs::exists(ehLibPath)) {
+          linkCommand += " " + ehRuntimeLib;
+        }
 
         if (!cLibFile.empty()) {
           linkCommand += " " + cLibFile;

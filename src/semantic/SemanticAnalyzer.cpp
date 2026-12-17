@@ -2262,6 +2262,8 @@ SemanticAnalyzer::analyzeThrowStmt(ast::ThrowStmt *throwStmt) {
       error("Invalid throw expression", *throwStmt);
       return nullptr;
     }
+    // 记录抛出类型名，供 catch 子句做类型匹配（codegen 通过 __chx_cur_type 比较）
+    throwStmt->thrownTypeName = throwType->toString();
   }
 
   return nullptr;
@@ -2945,7 +2947,9 @@ SemanticAnalyzer::analyzeUnaryExpr(ast::UnaryExpr *unaryExpr) {
     return operandType;
   }
   case ast::UnaryExpr::Op::PreIncrement:
-  case ast::UnaryExpr::Op::PreDecrement: {
+  case ast::UnaryExpr::Op::PreDecrement:
+  case ast::UnaryExpr::Op::PostIncrement:
+  case ast::UnaryExpr::Op::PostDecrement: {
     auto operandType = analyzeExpression(unaryExpr->expr.get());
     if (!operandType) {
       return nullptr;
@@ -4284,6 +4288,24 @@ SemanticAnalyzer::visibilityToAccessModifier(Visibility visibility) {
 }
 
 bool SemanticAnalyzer::isLValue(const ast::Expression &expr) const {
+  // 标识符（局部变量 / 参数 / 全局变量）是左值
+  if (dynamic_cast<const ast::Identifier *>(&expr)) {
+    return true;
+  }
+  // 成员访问 obj.field 是左值
+  if (dynamic_cast<const ast::MemberExpr *>(&expr)) {
+    return true;
+  }
+  // 下标访问 arr[i] 是左值
+  if (dynamic_cast<const ast::SubscriptExpr *>(&expr)) {
+    return true;
+  }
+  // 解引用 p^ 是左值
+  if (auto *unary = dynamic_cast<const ast::UnaryExpr *>(&expr)) {
+    if (unary->op == ast::UnaryExpr::Op::Dereference) {
+      return true;
+    }
+  }
   return false;
 }
 // —— 函数重载 mangling 辅助 ——

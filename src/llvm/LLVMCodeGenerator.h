@@ -27,6 +27,10 @@ public:
 
   bool verifyIR() { return generator_.verifyIR(); }
   void printIR() { generator_.printIR(); }
+
+  // 代码生成错误状态（供驱动端在链接前中止）
+  bool hasErrors() const { return hasErrors_; }
+  int getErrorCount() const { return errorCount_; }
   bool writeIRToFile(const std::string &filename) {
     return generator_.writeIRToFile(filename);
   }
@@ -218,8 +222,18 @@ private:
   // 枚举类型名集合
   std::unordered_set<std::string> enumTypes_;
 
-  // 异常处理
-  llvm::FunctionCallee personalityFunc_;
+  // 异常处理（setjmp/longjmp 协作式运行时，详见 src/runtime/chx_eh_runtime.h）
+  bool ehRuntimeDeclared_ = false;
+  llvm::FunctionCallee ehTryEnter_;
+  llvm::FunctionCallee ehTryExit_;
+  llvm::FunctionCallee ehThrowCopy_;
+  llvm::FunctionCallee ehRethrow_;
+  llvm::FunctionCallee ehCurObj_;
+  llvm::FunctionCallee ehCurType_;
+  llvm::FunctionCallee strcmpFunc_;
+  llvm::FunctionCallee setjmpFunc_;
+  // 声明异常处理运行时所需的外部函数（幂等）
+  void declareEHRuntime();
 
   // 类型缓存，用于提高代码生成效率
   std::unordered_map<ast::Type *, llvm::Type *> typeCache_;
@@ -235,8 +249,6 @@ private:
   // 错误处理方法
   void error(const std::string &message, ast::Node *node = nullptr);
   void warning(const std::string &message, ast::Node *node = nullptr);
-  bool hasErrors() const { return hasErrors_; }
-  int getErrorCount() const { return errorCount_; }
 
   // 延迟变量
   struct LateVariableInfo {

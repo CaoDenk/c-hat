@@ -62,6 +62,12 @@ void LLVMCodeGenerator::generate(std::unique_ptr<ast::Program> program) {
 
   // 生成函数体
   for (auto &funcDecl : funcDecls) {
+    if (hasErrors_) {
+      // 已出现代码生成错误：停止继续生成，避免级联产生垃圾 IR
+      std::cerr << "Error: code generation aborted after " << errorCount_
+                << " error(s)" << std::endl;
+      break;
+    }
     generateFunctionBody(std::move(funcDecl));
   }
 
@@ -373,6 +379,9 @@ normal_var_path:
       if (varDecl->initializer) {
         llvm::Value *initValue =
             generateExpression(std::move(varDecl->initializer));
+        if (!initValue) {
+          return nullptr;
+        }
         builder()->CreateStore(initValue, alloca);
       }
     }
@@ -381,6 +390,9 @@ normal_var_path:
     if (varDecl->initializer) {
       llvm::Value *initValue =
           generateExpression(std::move(varDecl->initializer));
+      if (!initValue) {
+        return nullptr;
+      }
 
       // 检查是否是数组初始化表达式返回的切片结构体指针
       if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(initValue)) {
@@ -2092,10 +2104,17 @@ LLVMCodeGenerator::generateUnaryExpr(std::unique_ptr<ast::UnaryExpr> unaryExpr,
     break;
   }
 
+  // 取内层表达式的左值地址（用于自增/自减写回变量）。
+  // 必须先 clone 再 move：generateExpression 会接管 unaryExpr->expr 的所有权，
+  // 移动后 unaryExpr->expr 为空，clone 必须在 move 之前完成。
+  std::unique_ptr<ast::Expression> lvalueExpr = unaryExpr->expr->clone();
+
   llvm::Value *operand = generateExpression(std::move(unaryExpr->expr));
   if (!operand) {
     return nullptr;
   }
+
+  llvm::Value *lvaluePtr = getExpressionLValue(std::move(lvalueExpr));
 
   // 查找一元操作符重载
   std::string unaryOpName;
@@ -2135,6 +2154,9 @@ LLVMCodeGenerator::generateUnaryExpr(std::unique_ptr<ast::UnaryExpr> unaryExpr,
   }
 
   switch (unaryExpr->op) {
+  case ast::UnaryExpr::Op::Plus:
+    // 一元加是恒等操作
+    return operand;
   case ast::UnaryExpr::Op::Minus:
     if (operand->getType()->isFloatingPointTy()) {
       return builder()->CreateFNeg(operand, "negtmp");
@@ -2146,21 +2168,62 @@ LLVMCodeGenerator::generateUnaryExpr(std::unique_ptr<ast::UnaryExpr> unaryExpr,
     return builder()->CreateLoad(operand->getType(), operand, "deref");
   case ast::UnaryExpr::Op::AddressOf:
     return operand; // 返回地址
+  case ast::UnaryExpr::Op::Ref:
+    // C^ 引用绑定 &x：引用在 IR 层即指针（取地址），与 AddressOf 同义
+    return operand;
   case ast::UnaryExpr::Op::PreIncrement: {
     llvm::Value *one = llvm::ConstantInt::get(operand->getType(), 1);
-    llvm::Value *result = builder()->CreateAdd(operand, one, "inctmp");
-    if (isLValue) {
-      builder()->CreateStore(result, operand);
+    llvm::Value *result =
+        operand->getType()->isFloatingPointTy()
+            ? builder()->CreateFAdd(operand, one, "inctmp")
+            : builder()->CreateAdd(operand, one, "inctmp");
+    if (lvaluePtr) {
+      builder()->CreateStore(result, lvaluePtr);
     }
     return result;
   }
   case ast::UnaryExpr::Op::PreDecrement: {
     llvm::Value *one = llvm::ConstantInt::get(operand->getType(), 1);
-    llvm::Value *result = builder()->CreateSub(operand, one, "dectmp");
-    if (isLValue) {
-      builder()->CreateStore(result, operand);
+    llvm::Value *result =
+        operand->getType()->isFloatingPointTy()
+            ? builder()->CreateFSub(operand, one, "dectmp")
+            : builder()->CreateSub(operand, one, "dectmp");
+    if (lvaluePtr) {
+      builder()->CreateStore(result, lvaluePtr);
     }
     return result;
+  }
+  case ast::UnaryExpr::Op::PostIncrement: {
+    // 后缀：返回旧值，但仍需自增写回
+    if (lvaluePtr) {
+      llvm::Value *one = llvm::ConstantInt::get(operand->getType(), 1);
+      llvm::Value *result =
+          operand->getType()->isFloatingPointTy()
+              ? builder()->CreateFAdd(operand, one, "inctmp")
+              : builder()->CreateAdd(operand, one, "inctmp");
+      builder()->CreateStore(result, lvaluePtr);
+      return operand; // 旧值
+    }
+    llvm::Value *one = llvm::ConstantInt::get(operand->getType(), 1);
+    return operand->getType()->isFloatingPointTy()
+               ? builder()->CreateFAdd(operand, one, "inctmp")
+               : builder()->CreateAdd(operand, one, "inctmp");
+  }
+  case ast::UnaryExpr::Op::PostDecrement: {
+    // 后缀：返回旧值，但仍需自减写回
+    if (lvaluePtr) {
+      llvm::Value *one = llvm::ConstantInt::get(operand->getType(), 1);
+      llvm::Value *result =
+          operand->getType()->isFloatingPointTy()
+              ? builder()->CreateFSub(operand, one, "dectmp")
+              : builder()->CreateSub(operand, one, "dectmp");
+      builder()->CreateStore(result, lvaluePtr);
+      return operand; // 旧值
+    }
+    llvm::Value *one = llvm::ConstantInt::get(operand->getType(), 1);
+    return operand->getType()->isFloatingPointTy()
+               ? builder()->CreateFSub(operand, one, "dectmp")
+               : builder()->CreateSub(operand, one, "dectmp");
   }
   default:
     error("Unknown unary operator");
@@ -2180,14 +2243,25 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
   // 生成参数
   std::vector<llvm::Value *> args;
   for (auto &arg : callExpr->args) {
-    args.push_back(generateExpression(std::move(arg)));
+    llvm::Value *argValue = generateExpression(std::move(arg));
+    if (!argValue) {
+      // 子表达式已报错；防止把 nullptr 传给 CreateCall 导致段错误
+      return nullptr;
+    }
+    args.push_back(argValue);
   }
+
+  // void 函数的调用不产生值，不能给指令命名（否则 IR 验证失败）
+  auto makeCall = [&](llvm::Function *func) -> llvm::Value * {
+    const char *name = func->getReturnType()->isVoidTy() ? "" : "calltmp";
+    return builder()->CreateCall(func, args, name);
+  };
 
   // 优先使用语义分析器预计算的重载解析结果（精确类型 mangled name）
   if (!callExpr->resolvedMangledName.empty()) {
     auto it = functions_.find(callExpr->resolvedMangledName);
     if (it != functions_.end()) {
-      return builder()->CreateCall(it->second, args, "calltmp");
+      return makeCall(it->second);
     }
   }
 
@@ -2213,19 +2287,19 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
   // 用 LLVM 类型 mangled 名查找
   auto it = functions_.find(mangledName);
   if (it != functions_.end()) {
-    return builder()->CreateCall(it->second, args, "calltmp");
+    return makeCall(it->second);
   }
 
   // 回退到简单名查找（无参函数或 extern 函数）
   it = functions_.find(funcName);
   if (it != functions_.end()) {
-    return builder()->CreateCall(it->second, args, "calltmp");
+    return makeCall(it->second);
   }
 
   // 最后尝试使用 LLVM module 中的函数（extern 声明）
   llvm::Function *func = module()->getFunction(funcName);
   if (func) {
-    return builder()->CreateCall(func, args, "calltmp");
+    return makeCall(func);
   }
 
   error("Unknown function: " + funcName + " (mangled: " + mangledName + ")");
@@ -3092,155 +3166,183 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
   return nullptr;
 }
 
-// 生成 try 语句
+// 生成 try 语句（基于 setjmp/longjmp 协作式异常运行时）
+// 思路：__chx_try_enter() 返回 setjmp 结果（0=正常路径，1=异常路径）。
+//   try 体只在正常路径执行；异常路径按 catch 子句顺序用
+//   strcmp(__chx_cur_type(), "TypeName") 匹配，catch(...) 永远匹配，
+//   全部不匹配则 __chx_rethrow 跳到更外层 handler。
 llvm::Value *
 LLVMCodeGenerator::generateTryStmt(std::unique_ptr<ast::TryStmt> tryStmt) {
   llvm::Function *func = builder()->GetInsertBlock()->getParent();
+  declareEHRuntime();
 
-  // 注册 C++ 异常 personality 函数
-  // 使用 __gxx_personality_v0 以获得 C++ ABI 兼容的异常处理
-  if (!personalityFunc_) {
-    llvm::FunctionType *personalityType = llvm::FunctionType::get(
-        llvm::Type::getInt32Ty(context()), true);
-    personalityFunc_ = module()->getOrInsertFunction(
-        "__gxx_personality_v0", personalityType);
-    func->setPersonalityFn(
-        llvm::cast<llvm::Constant>(personalityFunc_.getCallee()));
-  }
+  // 1) 压栈 handler，拿到本层 jmp_buf*
+  llvm::Value *jbuf = builder()->CreateCall(ehTryEnter_);
+  // 2) 必须在本函数（包含 try 的函数）自身的栈帧内直接调用 setjmp，
+  //    否则 longjmp 回来时会跳回已被弹出的 helper 栈帧 -> 未定义行为。
+  llvm::Value *sj = builder()->CreateCall(setjmpFunc_, {jbuf});
+  llvm::Value *isNorm = builder()->CreateICmpEQ(
+      sj, llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0),
+      "isnorm");
 
-  llvm::BasicBlock *tryBB =
-      llvm::BasicBlock::Create(context(), "trybody", func);
-  llvm::BasicBlock *tryEndBB =
-      llvm::BasicBlock::Create(context(), "tryend");
+  llvm::BasicBlock *bodyBB = llvm::BasicBlock::Create(context(), "try.body");
+  llvm::BasicBlock *excBB = llvm::BasicBlock::Create(context(), "try.exc");
+  llvm::BasicBlock *mergeBB = llvm::BasicBlock::Create(context(), "try.merge");
+  builder()->CreateCondBr(isNorm, bodyBB, excBB);
 
-  // 为每个 catch 创建异常检查块
-  std::vector<llvm::BasicBlock *> catchBBs;
-  std::vector<llvm::BasicBlock *> catchPadBBs;
-  for (size_t i = 0; i < tryStmt->catchStmts.size(); ++i) {
-    catchBBs.push_back(
-        llvm::BasicBlock::Create(context(), "catch" + std::to_string(i), func));
-    catchPadBBs.push_back(
-        llvm::BasicBlock::Create(context(), "catchpad" + std::to_string(i)));
-  }
-
-  llvm::BasicBlock *resumeBB =
-      llvm::BasicBlock::Create(context(), "catchend");
-
-  // 进入 try 块
-  builder()->CreateBr(tryBB);
-  builder()->SetInsertPoint(tryBB);
-
-  // 生成 try 块体
+  // ---- 正常路径：执行 try 体 ----
+  func->insert(func->end(), bodyBB);
+  builder()->SetInsertPoint(bodyBB);
   generateStatement(std::move(tryStmt->tryBlock));
   if (!builder()->GetInsertBlock()->getTerminator()) {
-    builder()->CreateBr(tryEndBB);
+    builder()->CreateCall(ehTryExit_);
+    builder()->CreateBr(mergeBB);
   }
 
-  // 生成每个 catch 块
+  // ---- 异常路径：按 catch 子句顺序匹配 ----
+  func->insert(func->end(), excBB);
+  builder()->SetInsertPoint(excBB);
+
+  llvm::BasicBlock *curCheck = excBB;
   for (size_t i = 0; i < tryStmt->catchStmts.size(); ++i) {
     auto &catchStmt = tryStmt->catchStmts[i];
+    llvm::BasicBlock *cbodyBB = llvm::BasicBlock::Create(
+        context(), "catch.body" + std::to_string(i), func);
+    llvm::BasicBlock *nextBB = llvm::BasicBlock::Create(
+        context(), "catch.next" + std::to_string(i), func);
 
-    // catch 入口块：包含 landingpad
-    builder()->SetInsertPoint(catchBBs[i]);
-
-    // landingpad 指令：捕获异常
-    llvm::LandingPadInst *landingPad =
-        builder()->CreateLandingPad(
-            llvm::StructType::get(context(),
-                {llvm::PointerType::getUnqual(context()),
-                 llvm::Type::getInt32Ty(context())}),
-            1, "lp" + std::to_string(i));
-    landingPad->setCleanup(true);
-
-    // 如果是具名异常类型，添加类型匹配
-    if (catchStmt->param && catchStmt->param->name != "..." &&
-        catchStmt->param->type) {
-      if (auto *typeNode =
-              dynamic_cast<ast::Type *>(catchStmt->param->type.get())) {
-        std::string typeName = typeNode->toString();
-        // 注册异常类型信息
-        auto typeInfo = module()->getOrInsertGlobal(
-            "_ZTI" + typeName,
-            llvm::ArrayType::get(llvm::Type::getInt8Ty(context()), 0));
-        landingPad->addClause(
-            llvm::ConstantExpr::getPointerCast(
-                typeInfo, llvm::PointerType::getUnqual(context())));
-      }
+    builder()->SetInsertPoint(curCheck);
+    bool isCatchAll = !catchStmt->param || catchStmt->param->name == "..." ||
+                      !catchStmt->param->type;
+    if (isCatchAll) {
+      builder()->CreateBr(cbodyBB);
     } else {
-      // catch(...) - 只捕获所有异常
-      landingPad->addClause(
-          llvm::ConstantPointerNull::get(
-              llvm::PointerType::getUnqual(context())));
+      llvm::Value *tn = builder()->CreateCall(ehCurType_);
+      std::string typeName = catchStmt->param->type->toString();
+      llvm::Value *tnLit =
+          builder()->CreateGlobalStringPtr(typeName, "catchty");
+      llvm::Value *cmp = builder()->CreateCall(strcmpFunc_, {tn, tnLit});
+      llvm::Value *match = builder()->CreateICmpEQ(
+          cmp, llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0),
+          "catchmatch");
+      builder()->CreateCondBr(match, cbodyBB, nextBB);
     }
 
-    // 从 landingpad 获取异常对象
-    llvm::Value *exceptionObj = builder()->CreateExtractValue(landingPad, {0});
-    (void)exceptionObj;
-
-    // 生成 catch 体
-    if (catchStmt->param && catchStmt->param->name != "..." &&
-        catchStmt->param->type) {
-      llvm::Type *paramType = llvm::Type::getInt32Ty(context());
-      if (auto *typeNode =
-              dynamic_cast<ast::Type *>(catchStmt->param->type.get())) {
-        llvm::Type *pt = generateType(typeNode);
-        if (pt) paramType = pt;
+    // catch 体
+    func->insert(func->end(), cbodyBB);
+    builder()->SetInsertPoint(cbodyBB);
+    // 匹配成功后先弹出本层 handler，再执行 catch 体：保证 catch 体内的再抛/新抛
+    // 能正确逃逸到更外层 handler（而非无限循环回本层）。
+    builder()->CreateCall(ehTryExit_);
+    if (!isCatchAll && catchStmt->param->type) {
+      llvm::Type *pt = generateType(catchStmt->param->type.get());
+      if (pt) {
+        llvm::AllocaInst *catchAlloca = builder()->CreateAlloca(
+            pt, nullptr, catchStmt->param->name);
+        llvm::Value *objPtr = builder()->CreateCall(ehCurObj_);
+        llvm::Value *typedPtr = builder()->CreateBitCast(
+            objPtr, llvm::PointerType::get(pt, 0), "caughtptr");
+        llvm::Value *val =
+            builder()->CreateLoad(pt, typedPtr, "caughtval");
+        builder()->CreateStore(val, catchAlloca);
+        namedValues_[catchStmt->param->name] = catchAlloca;
       }
-      llvm::AllocaInst *catchAlloca =
-          builder()->CreateAlloca(paramType, nullptr,
-                                  catchStmt->param->name);
-      builder()->CreateStore(
-          llvm::Constant::getNullValue(paramType), catchAlloca);
-      namedValues_[catchStmt->param->name] = catchAlloca;
     }
-
     if (catchStmt->body) {
       generateStatement(std::move(catchStmt->body));
     }
     if (!builder()->GetInsertBlock()->getTerminator()) {
-      builder()->CreateBr(tryEndBB);
+      builder()->CreateBr(mergeBB);
     }
+
+    func->insert(func->end(), nextBB);
+    curCheck = nextBB;
   }
 
-  func->insert(func->end(), tryEndBB);
-  builder()->SetInsertPoint(tryEndBB);
+  // 所有 catch 均不匹配（且无 catch-all）：弹栈后重抛到更外层 handler
+  builder()->SetInsertPoint(curCheck);
+  builder()->CreateCall(ehTryExit_);
+  builder()->CreateCall(ehRethrow_); // noreturn
+  builder()->CreateUnreachable();
+
+  func->insert(func->end(), mergeBB);
+  builder()->SetInsertPoint(mergeBB);
   return nullptr;
 }
 
-// 生成 throw 语句
+// 声明异常处理运行时所需的外部函数（幂等）
+void LLVMCodeGenerator::declareEHRuntime() {
+  if (ehRuntimeDeclared_) {
+    return;
+  }
+  ehRuntimeDeclared_ = true;
+
+  llvm::Type *i32 = llvm::Type::getInt32Ty(context());
+  llvm::Type *i64 = llvm::Type::getInt64Ty(context());
+  llvm::Type *i8p = llvm::PointerType::get(llvm::Type::getInt8Ty(context()), 0);
+  llvm::Type *voidTy = llvm::Type::getVoidTy(context());
+
+  ehTryEnter_ = module()->getOrInsertFunction(
+      "__chx_try_enter", llvm::FunctionType::get(i8p, {}, false));
+  ehTryExit_ = module()->getOrInsertFunction(
+      "__chx_try_exit", llvm::FunctionType::get(voidTy, {}, false));
+  ehThrowCopy_ = module()->getOrInsertFunction(
+      "__chx_throw_copy", llvm::FunctionType::get(voidTy, {i8p, i64, i8p}, false));
+  ehRethrow_ = module()->getOrInsertFunction(
+      "__chx_rethrow", llvm::FunctionType::get(voidTy, {}, false));
+  ehCurObj_ = module()->getOrInsertFunction(
+      "__chx_cur_obj", llvm::FunctionType::get(i8p, {}, false));
+  ehCurType_ = module()->getOrInsertFunction(
+      "__chx_cur_type", llvm::FunctionType::get(i8p, {}, false));
+  strcmpFunc_ = module()->getOrInsertFunction(
+      "strcmp", llvm::FunctionType::get(i32, {i8p, i8p}, false));
+  // chx_setjmp 必须由“包含 try 的函数”在其自身栈帧内直接调用，这里只声明它；
+  // 标记 returns_twice 以免 LLVM 做危险的“单次返回”优化。
+  // 注意：必须用自实现的 chx_setjmp/chx_longjmp，不能用 CRT 的 setjmp/longjmp——
+  // CRT longjmp 内部走 RtlUnwind，依赖 LLVM 生成代码所不具备的 SEH Frame，
+  // 会导致展开失败（实测 0xC0000028）。详见 chx_eh_runtime.asm 顶部说明。
+  setjmpFunc_ = module()->getOrInsertFunction(
+      "chx_setjmp", llvm::FunctionType::get(i32, {i8p}, false));
+  if (llvm::Function *setjmpFn = module()->getFunction("chx_setjmp")) {
+    setjmpFn->addFnAttr(llvm::Attribute::ReturnsTwice);
+  }
+}
+
+// 生成 throw 语句（基于异常运行时）
+//   throw expr;  -> 复制 expr 值到堆，记录类型名，__chx_throw_copy（noreturn）
+//   throw;       -> __chx_rethrow（重抛当前异常，noreturn）
 llvm::Value *LLVMCodeGenerator::generateThrowStmt(
     std::unique_ptr<ast::ThrowStmt> throwStmt) {
+  declareEHRuntime();
   if (throwStmt->expr) {
-    generateExpression(std::move(throwStmt->expr));
+    llvm::Value *val = generateExpression(std::move(throwStmt->expr));
+    if (!val) {
+      return nullptr;
+    }
+    llvm::Type *valType = val->getType();
+    // 将求值结果存入临时区，运行时据此做堆拷贝
+    llvm::AllocaInst *tmp =
+        builder()->CreateAlloca(valType, nullptr, "throwtmp");
+    builder()->CreateStore(val, tmp);
+
+    llvm::Value *size = llvm::ConstantInt::get(
+        llvm::Type::getInt64Ty(context()),
+        module()->getDataLayout().getTypeAllocSize(valType));
+    std::string typeName =
+        throwStmt->thrownTypeName.empty() ? "" : throwStmt->thrownTypeName;
+    llvm::Value *tnLit = builder()->CreateGlobalStringPtr(typeName, "throwty");
+
+    builder()->CreateCall(
+        ehThrowCopy_,
+        {builder()->CreateBitCast(
+             tmp, llvm::PointerType::get(llvm::Type::getInt8Ty(context()), 0)),
+         size, tnLit});
+    builder()->CreateUnreachable();
+  } else {
+    // 重抛当前异常
+    builder()->CreateCall(ehRethrow_);
+    builder()->CreateUnreachable();
   }
-
-  // throw 语句：生成调用 C++ 异常抛出函数
-  llvm::FunctionType *throwType = llvm::FunctionType::get(
-      llvm::Type::getVoidTy(context()),
-      {llvm::PointerType::getUnqual(context())}, false);
-  llvm::FunctionCallee throwFunc =
-      module()->getOrInsertFunction("__cxa_throw", throwType);
-
-  // 获取异常对象指针（默认分配一个新的异常对象）
-  llvm::FunctionCallee allocFunc =
-      module()->getOrInsertFunction(
-          "__cxa_allocate_exception",
-          llvm::FunctionType::get(
-              llvm::PointerType::getUnqual(context()),
-              {llvm::Type::getInt64Ty(context())}, false));
-
-  llvm::Value *exceptionPtr =
-      builder()->CreateCall(allocFunc,
-          {llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), 4)});
-
-  // 调用 __cxa_throw
-  builder()->CreateCall(throwFunc, {exceptionPtr});
-
-  llvm::BasicBlock *unreachBB = llvm::BasicBlock::Create(
-      context(), "throwunreach",
-      builder()->GetInsertBlock()->getParent());
-  builder()->CreateBr(unreachBB);
-  builder()->SetInsertPoint(unreachBB);
   return nullptr;
 }
 
