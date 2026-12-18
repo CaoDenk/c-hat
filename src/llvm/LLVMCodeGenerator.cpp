@@ -6533,6 +6533,19 @@ void LLVMCodeGenerator::emitArrayLiteralInitialization(
 
   llvm::Type *elementType = arrayType->getElementType();
   for (size_t i = 0; i < arrayInitExpr->elements.size(); ++i) {
+    llvm::Value *elementPtr = builder()->CreateGEP(
+        arrayType, arrayAlloca,
+        {llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0),
+         llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), i)},
+        "array.elem.ptr");
+    // 嵌套数组字面量：按元素数组类型递归写入，不能把内层字面量当成切片值。
+    if (auto *nestedInit =
+            dynamic_cast<ast::ArrayInitExpr *>(arrayInitExpr->elements[i].get());
+        nestedInit && elementType->isArrayTy()) {
+      emitArrayLiteralInitialization(llvm::cast<llvm::ArrayType>(elementType),
+                                     elementPtr, nestedInit);
+      continue;
+    }
     llvm::Value *elementValue =
         generateExpression(std::move(arrayInitExpr->elements[i]));
     if (!elementValue) {
@@ -6553,11 +6566,6 @@ void LLVMCodeGenerator::emitArrayLiteralInitialization(
                                                 "array.elem.cast");
       }
     }
-    llvm::Value *elementPtr = builder()->CreateGEP(
-        arrayType, arrayAlloca,
-        {llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0),
-         llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), i)},
-        "array.elem.ptr");
     builder()->CreateStore(elementValue, elementPtr);
   }
 }

@@ -971,9 +971,9 @@ TEST_CASE("Integration: semantic expression types", "[integration][types]") {
 
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
-      "    double[2][2] a = [[0.0, 0.0], [0.0, 0.0]];\n"
-      "    a[1][0] = 41.5;\n"
-      "    if (a[1][0] > 41.4) { return 42; }\n"
+      "    double[2][2] a = [[1.5, 2.5], [3.5, 4.5]];\n"
+      "    a[1][0] = a[1][0] + 0.5;\n"
+      "    if (a[1][0] > 3.9 && a[0][1] > 2.4) { return 42; }\n"
       "    return 0;\n"
       "}\n") == 42);
 
