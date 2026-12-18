@@ -156,7 +156,7 @@ llvm::StructType *TypeLowering::findInterfaceFatType(
 
 llvm::StructType *TypeLowering::getOrCreateSliceType(llvm::Type *elementType) {
   if (!elementType) {
-    elementType = llvm::Type::getInt32Ty(context_);
+    return nullptr;
   }
   auto existing = sliceTypesByElement_.find(elementType);
   if (existing != sliceTypesByElement_.end()) {

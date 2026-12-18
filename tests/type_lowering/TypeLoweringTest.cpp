@@ -108,6 +108,8 @@ TEST_CASE("TypeLowering: slice/interface/literalview layouts are cached",
   REQUIRE_FALSE(lowering.isSliceStructType(intLowered));
   // 语义切片类型走同一缓存。
   REQUIRE(lowering.lower(TypeFactory::getSliceType(intType)) == slice);
+  // 元素类型缺失时不再回落 int32。
+  REQUIRE(lowering.getOrCreateSliceType(nullptr) == nullptr);
 
   auto *fat = lowering.lower(TypeFactory::getInterfaceType("Shape"));
   REQUIRE(fat->isStructTy());

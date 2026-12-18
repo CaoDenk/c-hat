@@ -995,6 +995,48 @@ TEST_CASE("Integration: semantic expression types", "[integration][types]") {
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: aggregate ABI signatures are frozen",
+          "[integration][abi]") {
+  std::string ir = compileToIR(
+      "struct Pair { int a; double b; }\n"
+      "func add_pair(Pair p) -> Pair { p.a = p.a + 1; return p; }\n"
+      "func sum_arr(int[3] a) -> int { return a[0] + a[1] + a[2]; }\n"
+      "func sum_slice(int[] s) -> int { return s[0]; }\n"
+      "func make_tuple() -> (int, double) { return (1, 2.5); }\n"
+      "func main() -> int { return 0; }\n",
+      false);
+  REQUIRE(!ir.empty());
+  // 布局：结构体字段顺序、切片 {ptr, i64}。
+  REQUIRE(ir.find("%Pair = type { i32, double }") != std::string::npos);
+  REQUIRE(ir.find("%Slice_int = type { ptr, i64 }") != std::string::npos);
+  // 类型：结构体按值参数 + sret 返回；固定数组按值；切片按值；元组按值返回。
+  REQUIRE(ir.find("define void @\"add_pair@Pair\"(ptr %sret, %Pair %p)") !=
+          std::string::npos);
+  REQUIRE(ir.find("define i32 @\"sum_arr@int[3]\"([3 x i32] %a)") !=
+          std::string::npos);
+  REQUIRE(ir.find("define i32 @\"sum_slice@int[]\"(%Slice_int %s)") !=
+          std::string::npos);
+  REQUIRE(ir.find("define { i32, double } @make_tuple()") !=
+          std::string::npos);
+
+  // 结构体按值传递/返回（含嵌套结构体与 double 字段）端到端行为一致。
+  REQUIRE(compileAndRun(
+      "struct Inner { double x; double y; }\n"
+      "struct Outer { Inner a; Inner b; }\n"
+      "func make_outer() -> Outer {\n"
+      "    return Outer(Inner(20.5, 1.0), Inner(19.5, 1.0));\n"
+      "}\n"
+      "func sum_outer(Outer o) -> double {\n"
+      "    return o.a.x + o.a.y + o.b.x + o.b.y;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Outer o = make_outer();\n"
+      "    var s = sum_outer(o);\n"
+      "    if (s > 41.9) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: tuple access and destructuring", "[integration][tuple]") {
   REQUIRE(compileAndRun(
       "func pair() -> (int, int) { return (20, 22); }\n"
@@ -2370,6 +2412,17 @@ TEST_CASE("Integration: generic function monomorphization", "[integration][gener
       "    int[3] a = [7, 8, 9];\n"
       "    return first(a);\n"
       "}\n") == 7);
+
+  REQUIRE(compileAndRun(
+      "func first<T>(T[] xs) -> T { return xs[0]; }\n"
+      "func pair_of<T>(T a, T b) -> (T, T) { return (a, b); }\n"
+      "func main() -> int {\n"
+      "    double[2] a = [40.5, 2.5];\n"
+      "    var x = first(a);\n"
+      "    var (p, q) = pair_of<double>(x, 1.5);\n"
+      "    if (p + q > 41.9) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
 }
 
 TEST_CASE("Integration: generic class monomorphization", "[integration][generics]") {
@@ -2409,6 +2462,18 @@ TEST_CASE("Integration: generic struct monomorphization", "[integration][generic
       "    b->x = 1.5;\n"
       "    b->y = 1.0;\n"
       "    if (b->sum() > 2.0) { return a->sum(); }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "struct Point<T> {\n"
+      "    T x;\n"
+      "    T y;\n"
+      "    func sum() -> T { return x + y; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Point<double> p = Point<double>(40.5, 1.5);\n"
+      "    if (p.sum() > 41.9) { return 42; }\n"
       "    return 0;\n"
       "}\n") == 42);
 }
