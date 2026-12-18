@@ -822,6 +822,14 @@ TEST_CASE("Integration: references", "[integration][reference]") {
       "    set_element(&a);\n"
       "    return a[1];\n"
       "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[3] a = [10, 20, 42];\n"
+      "    int i = 1;\n"
+      "    int& r = &i;\n"
+      "    return a[r + 1];\n"
+      "}\n") == 42);
 }
 
 TEST_CASE("Integration: array to slice assignment", "[integration][array]") {

@@ -1047,7 +1047,7 @@ llvm::Value *LLVMCodeGenerator::generateVariableDecl(
   if (semanticModel_) {
     semanticType = semanticModel_->getDeclarationType(varDecl.get());
     if (!semanticType && varDecl->initializer) {
-      semanticType = semanticModel_->getExpressionType(varDecl->initializer.get());
+      semanticType = getExpressionSemanticType(varDecl->initializer.get());
     }
     if (semanticType) {
       varType = lowerSemanticType(semanticType);
@@ -1148,11 +1148,6 @@ normal_var_path:
     }
     namedValues_[varDecl->name] = refPtr;
     referenceValues_.insert(varDecl->name);
-    if (auto *refType =
-            dynamic_cast<ast::ReferenceType *>(varDecl->type.get())) {
-      referencePointeeTypes_[varDecl->name] =
-          generateType(refType->baseType.get());
-    }
     return refPtr;
   }
 
@@ -1584,8 +1579,7 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
 
   namedValues_.clear();
   referenceValues_.clear();
-  referencePointeeTypes_.clear();
-
+  
   deferExpressions_.clear();
   deferSiteScopes_.clear();
   deferFlags_.clear();
@@ -1612,11 +1606,6 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
       if (dynamic_cast<ast::ReferenceType *>(param->type.get())) {
         namedValues_[param->name] = arg;
         referenceValues_.insert(param->name);
-        if (auto *refType =
-                dynamic_cast<ast::ReferenceType *>(param->type.get())) {
-          referencePointeeTypes_[param->name] =
-              generateType(refType->baseType.get());
-        }
       } else {
         llvm::AllocaInst *alloca =
             builder()->CreateAlloca(arg->getType(), nullptr, param->name);
@@ -1770,8 +1759,7 @@ llvm::Value *setjmpResult =
 
   currentFunction_ = prevFunction;
   referenceValues_.clear();
-  referencePointeeTypes_.clear();
-  deferExpressions_.clear();
+    deferExpressions_.clear();
   deferSiteScopes_.clear();
   deferFlags_.clear();
   deferSequence_.clear();
@@ -2055,8 +2043,7 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
 
     namedValues_.clear();
     referenceValues_.clear();
-  referencePointeeTypes_.clear();
-
+  
       deferExpressions_.clear();
   deferSiteScopes_.clear();
     deferFlags_.clear();
@@ -2096,11 +2083,6 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
         if (dynamic_cast<ast::ReferenceType *>(param->type.get())) {
           namedValues_[param->name] = arg;
           referenceValues_.insert(param->name);
-          if (auto *refType =
-                  dynamic_cast<ast::ReferenceType *>(param->type.get())) {
-            referencePointeeTypes_[param->name] =
-                generateType(refType->baseType.get());
-          }
         } else {
           llvm::AllocaInst *alloca =
               builder()->CreateAlloca(arg->getType(), nullptr, param->name);
@@ -2678,7 +2660,7 @@ llvm::Value *LLVMCodeGenerator::generateClassDecl(
         }
 
         if (varDecl->initializer) {
-          if (auto cloned = varDecl->initializer->clone()) {
+          if (auto cloned = cloneExpression(varDecl->initializer.get())) {
             classFieldInitializers_[classDecl->name].push_back(
                 {fieldIndex, std::move(cloned)});
           }
@@ -2876,8 +2858,7 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
 
     namedValues_.clear();
     referenceValues_.clear();
-  referencePointeeTypes_.clear();
-
+  
       deferExpressions_.clear();
   deferSiteScopes_.clear();
     deferFlags_.clear();
@@ -2926,11 +2907,6 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
         if (dynamic_cast<ast::ReferenceType *>(param->type.get())) {
           namedValues_[param->name] = arg;
           referenceValues_.insert(param->name);
-          if (auto *refType =
-                  dynamic_cast<ast::ReferenceType *>(param->type.get())) {
-            referencePointeeTypes_[param->name] =
-                generateType(refType->baseType.get());
-          }
         } else {
           llvm::AllocaInst *alloca =
               builder()->CreateAlloca(arg->getType(), nullptr, param->name);
@@ -2991,7 +2967,7 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
               continue;
             }
           }
-          if (auto value = generateExpression(field.expression->clone())) {
+          if (auto value = generateExpression(cloneExpression(field.expression.get()))) {
             if (value->getType() != fieldType) {
               if (fieldType->isIntegerTy() &&
                   value->getType()->isIntegerTy()) {
@@ -3354,6 +3330,8 @@ LLVMCodeGenerator::generateStatement(std::unique_ptr<ast::Statement> stmt) {
   if (!stmt) {
     return nullptr;
   }
+  // 克隆 AST 只用于生成当前语句；语句之间清理映射，避免地址复用读到旧类型。
+  clonedExpressionTypes_.clear();
 
   if (auto *variableStmt = dynamic_cast<ast::VariableStmt *>(stmt.get())) {
     const ast::VariableStmt *varNode = variableStmt;
@@ -3463,6 +3441,152 @@ LLVMCodeGenerator::generateStatement(std::unique_ptr<ast::Statement> stmt) {
   default:
     return nullptr;
   }
+}
+
+// 把原 AST 子树上的 semantic 表达式类型复制到对应的克隆子树。
+void LLVMCodeGenerator::registerClonedExpressionTypes(
+    const ast::Expression *original, const ast::Expression *clone) {
+  if (!original || !clone) {
+    return;
+  }
+  if (semanticModel_) {
+    if (auto type = semanticModel_->getExpressionType(original)) {
+      clonedExpressionTypes_[clone] = std::move(type);
+    }
+  }
+
+  auto recurse = [&](const ast::Expression *o, const ast::Expression *c) {
+    registerClonedExpressionTypes(o, c);
+  };
+
+  if (auto *o = dynamic_cast<const ast::BinaryExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::BinaryExpr *>(clone);
+    if (c) {
+      recurse(o->left.get(), c->left.get());
+      recurse(o->right.get(), c->right.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::UnaryExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::UnaryExpr *>(clone);
+    if (c) {
+      recurse(o->expr.get(), c->expr.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::CallExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::CallExpr *>(clone);
+    if (c) {
+      recurse(o->callee.get(), c->callee.get());
+      for (size_t i = 0; i < o->args.size() && i < c->args.size(); ++i) {
+        recurse(o->args[i].get(), c->args[i].get());
+      }
+    }
+  } else if (auto *o = dynamic_cast<const ast::MemberExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::MemberExpr *>(clone);
+    if (c) {
+      recurse(o->object.get(), c->object.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::SubscriptExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::SubscriptExpr *>(clone);
+    if (c) {
+      recurse(o->object.get(), c->object.get());
+      recurse(o->index.get(), c->index.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::TupleExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::TupleExpr *>(clone);
+    if (c) {
+      for (size_t i = 0; i < o->elements.size() && i < c->elements.size();
+           ++i) {
+        recurse(o->elements[i].get(), c->elements[i].get());
+      }
+    }
+  } else if (auto *o = dynamic_cast<const ast::ArrayInitExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::ArrayInitExpr *>(clone);
+    if (c) {
+      for (size_t i = 0; i < o->elements.size() && i < c->elements.size();
+           ++i) {
+        recurse(o->elements[i].get(), c->elements[i].get());
+      }
+      recurse(o->repeatValue.get(), c->repeatValue.get());
+      recurse(o->repeatCount.get(), c->repeatCount.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::StructInitExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::StructInitExpr *>(clone);
+    if (c) {
+      for (size_t i = 0; i < o->fields.size() && i < c->fields.size(); ++i) {
+        recurse(o->fields[i].second.get(), c->fields[i].second.get());
+      }
+    }
+  } else if (auto *o = dynamic_cast<const ast::ConditionalExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::ConditionalExpr *>(clone);
+    if (c) {
+      recurse(o->condition.get(), c->condition.get());
+      recurse(o->thenExpr.get(), c->thenExpr.get());
+      recurse(o->elseExpr.get(), c->elseExpr.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::DeleteExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::DeleteExpr *>(clone);
+    if (c) {
+      recurse(o->expr.get(), c->expr.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::ExpansionExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::ExpansionExpr *>(clone);
+    if (c) {
+      recurse(o->expr.get(), c->expr.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::FoldExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::FoldExpr *>(clone);
+    if (c) {
+      recurse(o->expr.get(), c->expr.get());
+      recurse(o->right.get(), c->right.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::MetaFieldAccessExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::MetaFieldAccessExpr *>(clone);
+    if (c) {
+      recurse(o->object.get(), c->object.get());
+      recurse(o->field.get(), c->field.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::NewExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::NewExpr *>(clone);
+    if (c) {
+      for (size_t i = 0; i < o->args.size() && i < c->args.size(); ++i) {
+        recurse(o->args[i].get(), c->args[i].get());
+      }
+    }
+  } else if (auto *o = dynamic_cast<const ast::ReflectionExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::ReflectionExpr *>(clone);
+    if (c) {
+      recurse(o->expression.get(), c->expression.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::TypeofExpr *>(original)) {
+    auto *c = dynamic_cast<const ast::TypeofExpr *>(clone);
+    if (c) {
+      recurse(o->expr.get(), c->expr.get());
+    }
+  }
+}
+
+// 克隆表达式并保留原节点的 semantic 表达式类型。
+std::unique_ptr<ast::Expression>
+LLVMCodeGenerator::cloneExpression(const ast::Expression *expr) {
+  if (!expr) {
+    return nullptr;
+  }
+  auto cloned = expr->clone();
+  if (cloned) {
+    registerClonedExpressionTypes(expr, cloned.get());
+  }
+  return cloned;
+}
+
+std::shared_ptr<types::Type>
+LLVMCodeGenerator::getExpressionSemanticType(
+    const ast::Expression *expr) const {
+  if (!expr) {
+    return nullptr;
+  }
+  auto it = clonedExpressionTypes_.find(expr);
+  if (it != clonedExpressionTypes_.end()) {
+    return it->second;
+  }
+  return semanticModel_ ? semanticModel_->getExpressionType(expr) : nullptr;
 }
 
 // 生成表达式
@@ -3794,7 +3918,8 @@ LLVMCodeGenerator::generateNewExpr(std::unique_ptr<ast::NewExpr> newExpr) {
       error("Array new expression requires a size");
       return nullptr;
     }
-    llvm::Value *count = generateExpression(arrayType->size->clone());
+    llvm::Value *count =
+        generateExpression(cloneExpression(arrayType->size.get()));
     if (!count) {
       return nullptr;
     }
@@ -3940,7 +4065,7 @@ llvm::Value *LLVMCodeGenerator::generateDeleteExpr(
     std::unique_ptr<ast::DeleteExpr> deleteExpr) {
   std::shared_ptr<types::Type> deletedType;
   if (semanticModel_ && deleteExpr->expr) {
-    deletedType = semanticModel_->getExpressionType(deleteExpr->expr.get());
+    deletedType = getExpressionSemanticType(deleteExpr->expr.get());
   }
 
   llvm::Value *exprValue = generateExpression(std::move(deleteExpr->expr));
@@ -4311,7 +4436,7 @@ LLVMCodeGenerator::generateIdentifier(std::unique_ptr<ast::Identifier> ident) {
       }
       llvm::Type *pointeeType = nullptr;
       if (semanticModel_) {
-        auto semanticType = semanticModel_->getExpressionType(ident.get());
+        auto semanticType = getExpressionSemanticType(ident.get());
         if (semanticType && semanticType->isReference()) {
           auto reference =
               std::dynamic_pointer_cast<types::ReferenceType>(semanticType);
@@ -4320,13 +4445,9 @@ LLVMCodeGenerator::generateIdentifier(std::unique_ptr<ast::Identifier> ident) {
         pointeeType = lowerSemanticType(semanticType);
       }
       if (!pointeeType) {
-        auto pointeeIt = referencePointeeTypes_.find(ident->name);
-        if (pointeeIt != referencePointeeTypes_.end()) {
-          pointeeType = pointeeIt->second;
-        }
-      }
-      if (!pointeeType) {
-        pointeeType = llvm::Type::getInt32Ty(context());
+        error("Missing semantic type for reference value: " + ident->name,
+              ident.get());
+        return nullptr;
       }
       return builder()->CreateLoad(pointeeType, ptr, ident->name + ".ref.load");
     }
@@ -4522,20 +4643,13 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
     if (auto *leftIdent = dynamic_cast<ast::Identifier *>(leftExpr)) {
       leftName = leftIdent->name;
       if (semanticModel_) {
-        leftDtorType = semanticModel_->getExpressionType(leftExpr);
-      }
-    }
-    llvm::Type *leftRefTarget = nullptr;
-    if (auto *leftIdent = dynamic_cast<ast::Identifier *>(leftExpr)) {
-      auto refTypeIt = referencePointeeTypes_.find(leftIdent->name);
-      if (refTypeIt != referencePointeeTypes_.end()) {
-        leftRefTarget = refTypeIt->second;
+        leftDtorType = getExpressionSemanticType(leftExpr);
       }
     }
     llvm::Type *leftSemanticTarget = nullptr;
     if (semanticModel_) {
       auto leftSemanticType =
-          semanticModel_->getExpressionType(leftExpr);
+          getExpressionSemanticType(leftExpr);
       if (leftSemanticType && leftSemanticType->isReference()) {
         auto reference =
             std::dynamic_pointer_cast<types::ReferenceType>(leftSemanticType);
@@ -4558,8 +4672,6 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
       targetType = targetAlloca->getAllocatedType();
     } else if (leftSemanticTarget) {
       targetType = leftSemanticTarget;
-    } else if (leftRefTarget) {
-      targetType = leftRefTarget;
     }
 
     // 固定数组整体赋值：数组字面量直接写入目标存储。
@@ -4718,7 +4830,7 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
     // 实现类指针赋给接口值：构造 {data, vtable}。
     if (semanticModel_ && targetType->isStructTy() &&
         rhs->getType()->isPointerTy()) {
-      auto semanticLeft = semanticModel_->getExpressionType(leftExpr);
+      auto semanticLeft = getExpressionSemanticType(leftExpr);
       if (semanticLeft && semanticLeft->isReference()) {
         auto ref = std::dynamic_pointer_cast<types::ReferenceType>(semanticLeft);
         semanticLeft = ref ? ref->getBaseType() : nullptr;
@@ -5061,7 +5173,7 @@ LLVMCodeGenerator::generateUnaryExpr(std::unique_ptr<ast::UnaryExpr> unaryExpr,
     llvm::Type *pointeeType = nullptr;
     if (semanticModel_) {
       auto semanticType =
-          semanticModel_->getExpressionType(operandExpr);
+          getExpressionSemanticType(operandExpr);
       if (semanticType && semanticType->isReference()) {
         auto reference =
             std::dynamic_pointer_cast<types::ReferenceType>(semanticType);
@@ -5410,7 +5522,7 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
         llvm::Type *returnType = llvm::Type::getVoidTy(context());
         bool interfaceSret = false;
         if (semanticModel_) {
-          auto exprType = semanticModel_->getExpressionType(callExpr.get());
+          auto exprType = getExpressionSemanticType(callExpr.get());
           if (exprType) {
             interfaceSret = exprType->isClass();
             if (llvm::Type *lowered = lowerSemanticType(exprType)) {
@@ -5555,7 +5667,7 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
 
     // 方法可能尚未生成函数体：按语义类型创建前向声明。
     if (semanticModel_) {
-      auto exprType = semanticModel_->getExpressionType(callExpr.get());
+      auto exprType = getExpressionSemanticType(callExpr.get());
       if (exprType) {
         llvm::Type *returnType = lowerSemanticType(exprType);
         if (returnType) {
@@ -5763,7 +5875,7 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
   const std::string &memberName = memberExpr->member;
   std::shared_ptr<types::Type> memberSemanticType;
   if (semanticModel_) {
-    memberSemanticType = semanticModel_->getExpressionType(memberExpr.get());
+    memberSemanticType = getExpressionSemanticType(memberExpr.get());
   }
 
   // 属性 getter：ClassName_get_prop(this)。
@@ -5958,7 +6070,7 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
     if (!semanticModel_ || !expr) {
       return nullptr;
     }
-    auto type = semanticModel_->getExpressionType(expr);
+    auto type = getExpressionSemanticType(expr);
     while (type && type->isReference()) {
       auto reference = std::dynamic_pointer_cast<types::ReferenceType>(type);
       type = reference ? reference->getBaseType() : nullptr;
@@ -6127,7 +6239,7 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
     if (auto *sub = dynamic_cast<ast::SubscriptExpr *>(expr)) {
       ArrayBase inner = getBase(sub->object.get());
       llvm::Value *innerIndex =
-          generateExpression(sub->index->clone());
+          generateExpression(cloneExpression(sub->index.get()));
       llvm::Value *innerPtr = getElementPtr(inner, innerIndex);
       result.ptr = innerPtr;
       if (inner.tupleType) {
@@ -6162,7 +6274,7 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
       return result;
     }
 
-    llvm::Value *object = generateExpression(expr->clone());
+    llvm::Value *object = generateExpression(cloneExpression(expr));
     if (!object) {
       return result;
     }
@@ -6259,8 +6371,10 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
       error("Invalid array base in slice expression");
       return nullptr;
     }
-    llvm::Value *start = generateExpression(range->left->clone());
-    llvm::Value *end = generateExpression(range->right->clone());
+    llvm::Value *start =
+        generateExpression(cloneExpression(range->left.get()));
+    llvm::Value *end =
+        generateExpression(cloneExpression(range->right.get()));
     if (!start || !end) {
       return nullptr;
     }
@@ -6430,7 +6544,7 @@ void LLVMCodeGenerator::emitRepeatArrayInitialization(
   }
 
   llvm::Value *elementValue =
-      generateExpression(arrayInitExpr->repeatValue->clone());
+      generateExpression(cloneExpression(arrayInitExpr->repeatValue.get()));
   if (!elementValue) {
     error("Failed to generate repeated array element", arrayInitExpr);
     return;
@@ -6584,7 +6698,7 @@ llvm::Value *LLVMCodeGenerator::generateArrayInitExpr(
     }
     size_t size = static_cast<size_t>(std::stoull(countLiteral->value));
     llvm::Value *firstValue =
-        generateExpression(arrayInitExpr->repeatValue->clone());
+        generateExpression(cloneExpression(arrayInitExpr->repeatValue.get()));
     if (!firstValue) {
       return nullptr;
     }
@@ -6619,7 +6733,8 @@ llvm::Value *LLVMCodeGenerator::generateArrayInitExpr(
   llvm::Type *elementType = nullptr;
   if (size > 0) {
     // 复制第一个元素用于类型分析
-    auto firstElement = arrayInitExpr->elements[0]->clone();
+    auto firstElement =
+        cloneExpression(arrayInitExpr->elements[0].get());
     llvm::Value *firstValue = generateExpression(std::move(firstElement));
     if (firstValue) {
       elementType = firstValue->getType();
@@ -6638,7 +6753,7 @@ llvm::Value *LLVMCodeGenerator::generateArrayInitExpr(
 
   // 初始化元素
   for (size_t i = 0; i < size; ++i) {
-    auto element = arrayInitExpr->elements[i]->clone();
+    auto element = cloneExpression(arrayInitExpr->elements[i].get());
     llvm::Value *elementValue = generateExpression(std::move(element));
     if (elementValue) {
       llvm::Value *indices[] = {
@@ -6791,8 +6906,7 @@ llvm::Value *LLVMCodeGenerator::generateLambdaExpr(
 
   namedValues_.clear();
   referenceValues_.clear();
-  referencePointeeTypes_.clear();
-
+  
   size_t paramIndex = 0;
   for (auto argIt = func->args().begin();
        argIt != func->args().end() && paramIndex < lambdaExpr->params.size();
@@ -6815,7 +6929,8 @@ llvm::Value *LLVMCodeGenerator::generateLambdaExpr(
     }
 
     if (bodyExpr) {
-      llvm::Value *retVal = generateExpression(bodyExpr->clone());
+      llvm::Value *retVal =
+          generateExpression(cloneExpression(bodyExpr));
       if (retVal) {
         builder()->CreateRet(retVal);
       } else {
@@ -7737,7 +7852,7 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
 
     llvm::Value *cond = nullptr;
     if (!always && pattern && pattern->value) {
-      auto patternClone = pattern->value->clone();
+      auto patternClone = cloneExpression(pattern->value.get());
       llvm::Value *patternVal = generateExpression(std::move(patternClone));
 
       bool isStringPattern = false;
@@ -7787,7 +7902,8 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
     }
 
     if (arm->guard) {
-      llvm::Value *guardVal = generateExpression(arm->guard->clone());
+      llvm::Value *guardVal =
+          generateExpression(cloneExpression(arm->guard.get()));
       if (guardVal) {
         guardVal = toBoolean(builder(), guardVal, "guard");
         cond = cond ? builder()->CreateAnd(cond, guardVal, "matchguard")
@@ -9301,8 +9417,7 @@ llvm::Value *LLVMCodeGenerator::generateGetterDecl(
   currentFunction_ = function;
   namedValues_.clear();
   referenceValues_.clear();
-  referencePointeeTypes_.clear();
-
+  
   auto argIt = function->args().begin();
   llvm::Value *thisArg = &(*argIt++);
   thisArg->setName("self");
@@ -9312,7 +9427,8 @@ llvm::Value *LLVMCodeGenerator::generateGetterDecl(
   currentClassName_ = className;
 
   if (getterDecl->arrowExpr) {
-    llvm::Value *val = generateExpression(getterDecl->arrowExpr->clone());
+    llvm::Value *val =
+        generateExpression(cloneExpression(getterDecl->arrowExpr.get()));
     if (val) {
       builder()->CreateRet(val);
     } else {
@@ -9391,8 +9507,7 @@ llvm::Value *LLVMCodeGenerator::generateSetterDecl(
   currentFunction_ = function;
   namedValues_.clear();
   referenceValues_.clear();
-  referencePointeeTypes_.clear();
-
+  
   auto argIt = function->args().begin();
   llvm::Value *thisArg = &(*argIt++);
   thisArg->setName("self");
@@ -9411,7 +9526,7 @@ llvm::Value *LLVMCodeGenerator::generateSetterDecl(
   }
 
   if (setterDecl->arrowExpr) {
-    generateExpression(setterDecl->arrowExpr->clone());
+    generateExpression(cloneExpression(setterDecl->arrowExpr.get()));
     builder()->CreateRetVoid();
   } else if (setterDecl->body) {
     if (auto *stmt =
@@ -9518,8 +9633,7 @@ llvm::Value *LLVMCodeGenerator::generateExtensionMemberFunction(
   currentFunction_ = function;
   namedValues_.clear();
   referenceValues_.clear();
-  referencePointeeTypes_.clear();
-  deferExpressions_.clear();
+    deferExpressions_.clear();
   deferSiteScopes_.clear();
   deferFlags_.clear();
   deferSequence_.clear();
@@ -9552,11 +9666,6 @@ llvm::Value *LLVMCodeGenerator::generateExtensionMemberFunction(
       if (dynamic_cast<ast::ReferenceType *>(param->type.get())) {
         namedValues_[param->name] = arg;
         referenceValues_.insert(param->name);
-        if (auto *refType =
-                dynamic_cast<ast::ReferenceType *>(param->type.get())) {
-          referencePointeeTypes_[param->name] =
-              generateType(refType->baseType.get());
-        }
       } else {
         llvm::AllocaInst *alloca =
             builder()->CreateAlloca(arg->getType(), nullptr, param->name);

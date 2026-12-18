@@ -254,6 +254,13 @@ private:
   llvm::Value *generateGotoStmt(std::unique_ptr<ast::GotoStmt> gotoStmt);
   llvm::Value *generateLabelStmt(std::unique_ptr<ast::LabelStmt> labelStmt);
   llvm::Value *generateExpression(std::unique_ptr<ast::Expression> expr);
+  // 克隆 AST 时保留根节点的 semantic 表达式类型，供 codegen 查询。
+  std::unique_ptr<ast::Expression>
+  cloneExpression(const ast::Expression *expr);
+  void registerClonedExpressionTypes(const ast::Expression *original,
+                                     const ast::Expression *clone);
+  std::shared_ptr<types::Type>
+  getExpressionSemanticType(const ast::Expression *expr) const;
   llvm::Value *getExpressionLValue(std::unique_ptr<ast::Expression> expr);
   llvm::Value *getReferencePointer(const std::string &name);
   llvm::Value *generateBinaryExpr(std::unique_ptr<ast::BinaryExpr> binaryExpr);
@@ -346,7 +353,9 @@ private:
   std::string currentClassName_;
   std::unordered_map<std::string, llvm::Value *> namedValues_;
   std::unordered_set<std::string> referenceValues_;
-  std::unordered_map<std::string, llvm::Type *> referencePointeeTypes_;
+  // 克隆 AST 节点的 semantic 类型（按克隆节点地址索引，只在 codegen 内使用）。
+  std::unordered_map<const ast::Expression *, std::shared_ptr<types::Type>>
+      clonedExpressionTypes_;
   const c_hat::semantic::SemanticModel *semanticModel_ = nullptr;
   std::vector<std::unique_ptr<ast::Expression>> deferExpressions_;
   std::vector<std::unique_ptr<ast::Statement>> deferStatements_;
