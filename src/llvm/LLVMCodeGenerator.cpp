@@ -4077,12 +4077,23 @@ llvm::Type *LLVMCodeGenerator::generateType(ast::Type *type) {
     return nullptr;
   }
 
-  // TypeLowering 优先：semantic 已解析的 AST 类型直接降低。
+  // TypeLowering 优先：semantic 已解析的 AST 类型直接降低；有语义类型但
+  // TypeLowering 无法降低时直接报错，不再回退到 AST 形状兜底。
   if (semanticModel_) {
     if (auto semanticType = semanticModel_->getTypeNodeType(type)) {
       if (llvm::Type *lowered = lowerSemanticType(semanticType)) {
         return lowered;
       }
+      // 模块限定枚举在语义层可能仍表示为 ClassType(E__Color)（导入模块的
+      // 枚举元数据未带模块前缀）；这里用已收集的枚举声明表确认其底层为 int32。
+      if (auto *classType = dynamic_cast<types::ClassType *>(semanticType.get());
+          classType && enumTypes_.count(classType->getName()) > 0) {
+        return llvm::Type::getInt32Ty(context());
+      }
+      error("Cannot lower semantic type in codegen: " +
+                semanticType->toString(),
+            type);
+      return nullptr;
     }
   }
 
@@ -5665,46 +5676,15 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
     }
   }
 
-  // 根据实参 LLVM 类型构造 mangled 函数名（备用路径）
-  std::string mangledName = funcName;
-  if (!args.empty()) {
-    mangledName += "@";
-    for (size_t i = 0; i < args.size(); ++i) {
-      if (i > 0) mangledName += "#";
-      llvm::Type *argType = args[i]->getType();
-      if (argType->isIntegerTy()) {
-        mangledName += "int";
-      } else if (argType->isFloatingPointTy()) {
-        mangledName += "double";
-      } else if (argType->isPointerTy()) {
-        mangledName += "ptr";
-      } else if (argType->isStructTy()) {
-        mangledName += "struct";
-      } else if (argType->isArrayTy()) {
-        mangledName += "array";
-      } else {
-        mangledName += "unknown";
-      }
-    }
+  if (semanticModel_) {
+    error("Unresolved function call (missing resolvedMangledName): " + funcName,
+          callExpr.get());
+    return nullptr;
   }
 
-  // 用 LLVM 类型 mangled 名查找
-  auto it = functions_.find(mangledName);
-  if (it != functions_.end()) {
-    bool isSret = sretFunctions_.count(mangledName) > 0;
-    auto callArgs = coerceCallArguments(it->second, args, isSret ? 1 : 0);
-    if (isSret) {
-      auto *value = emitSretCall(it->second, mangledName, callArgs);
-      registerOutDestructors(it->second, outArgNames);
-      return value;
-    }
-    auto *call = builder()->CreateCall(it->second, callArgs);
-    registerOutDestructors(it->second, outArgNames);
-    return call;
-  }
-
-  // 回退到简单名查找（无参函数或 extern 函数）
-  it = functions_.find(funcName);
+  // 迁移兼容：仅在未接入 SemanticModel 的手动旧路径按简单名查找；
+  // 不再按 LLVM 实参类型拼 mangled name（ADR 008：调用目标只由 semantic 决定）。
+  auto it = functions_.find(funcName);
   if (it != functions_.end()) {
     bool isSret = sretFunctions_.count(funcName) > 0;
     auto callArgs = coerceCallArguments(it->second, args, isSret ? 1 : 0);
@@ -5727,7 +5707,7 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
     return call;
   }
 
-  error("Unknown function: " + funcName + " (mangled: " + mangledName + ")");
+  error("Unknown function: " + funcName);
   return nullptr;
 }
 
