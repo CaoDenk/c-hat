@@ -9,71 +9,209 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Type.h>
 #include <stdexcept>
 
 namespace c_hat {
 namespace llvm_codegen {
 
+// if/循环/match 分支的不带花括号子语句在 C26 defer 语义下也是一个块：
+// 子语句里的 defer 绑定到该子语句结束，而不是漂到函数级。
+std::unique_ptr<ast::Statement>
+wrapSubstatementScope(std::unique_ptr<ast::Statement> stmt) {
+  if (!stmt || dynamic_cast<ast::CompoundStmt *>(stmt.get())) {
+    return stmt;
+  }
+  std::vector<std::unique_ptr<ast::Node>> statements;
+  statements.push_back(std::move(stmt));
+  return std::make_unique<ast::CompoundStmt>(std::move(statements));
+}
+
 namespace {
-void collectLabelScopeDepths(ast::Statement *stmt, int depth,
-                             std::unordered_map<std::string, int> &out) {
+void collectLabelScopeDepths(
+    ast::Statement *stmt, std::vector<int> &scopeStack,
+    std::unordered_map<std::string, std::vector<int>> &out,
+    std::unordered_map<const ast::Statement *, int> &scopeIds,
+    int &nextId) {
   if (!stmt) {
     return;
   }
-  switch (stmt->getType()) {
-  case ast::NodeType::CompoundStmt: {
-    auto *compound = static_cast<ast::CompoundStmt *>(stmt);
+  if (auto *compound = dynamic_cast<ast::CompoundStmt *>(stmt)) {
+    auto it = scopeIds.find(compound);
+    int id = 0;
+    if (it == scopeIds.end()) {
+      id = nextId++;
+      scopeIds.emplace(compound, id);
+    } else {
+      id = it->second;
+    }
+    scopeStack.push_back(id);
     for (auto &node : compound->statements) {
       if (auto *child = dynamic_cast<ast::Statement *>(node.get())) {
-        collectLabelScopeDepths(child, depth + 1, out);
+        collectLabelScopeDepths(child, scopeStack, out, scopeIds, nextId);
       }
     }
-    break;
+    scopeStack.pop_back();
+    return;
   }
-  case ast::NodeType::LabelStmt:
-    out[static_cast<ast::LabelStmt *>(stmt)->label] = depth;
-    break;
-  case ast::NodeType::IfStmt: {
-    auto *ifStmt = static_cast<ast::IfStmt *>(stmt);
-    collectLabelScopeDepths(ifStmt->thenBranch.get(), depth, out);
-    collectLabelScopeDepths(ifStmt->elseBranch.get(), depth, out);
-    break;
+  if (auto *label = dynamic_cast<ast::LabelStmt *>(stmt)) {
+    out[label->label] = scopeStack;
+    return;
   }
-  case ast::NodeType::WhileStmt:
-    collectLabelScopeDepths(static_cast<ast::WhileStmt *>(stmt)->body.get(),
-                            depth, out);
-    break;
-  case ast::NodeType::DoWhileStmt:
-    collectLabelScopeDepths(static_cast<ast::DoWhileStmt *>(stmt)->body.get(),
-                            depth, out);
-    break;
-  case ast::NodeType::ForStmt:
-    collectLabelScopeDepths(static_cast<ast::ForStmt *>(stmt)->body.get(),
-                            depth, out);
-    break;
-  case ast::NodeType::TryStmt: {
-    auto *tryStmt = static_cast<ast::TryStmt *>(stmt);
-    collectLabelScopeDepths(tryStmt->tryBlock.get(), depth, out);
+  if (auto *ifStmt = dynamic_cast<ast::IfStmt *>(stmt)) {
+    collectLabelScopeDepths(ifStmt->thenBranch.get(), scopeStack, out,
+                            scopeIds, nextId);
+    collectLabelScopeDepths(ifStmt->elseBranch.get(), scopeStack, out,
+                            scopeIds, nextId);
+    return;
+  }
+  if (auto *whileStmt = dynamic_cast<ast::WhileStmt *>(stmt)) {
+    collectLabelScopeDepths(whileStmt->body.get(), scopeStack, out, scopeIds,
+                            nextId);
+    return;
+  }
+  if (auto *doWhile = dynamic_cast<ast::DoWhileStmt *>(stmt)) {
+    collectLabelScopeDepths(doWhile->body.get(), scopeStack, out, scopeIds,
+                            nextId);
+    return;
+  }
+  if (auto *forStmt = dynamic_cast<ast::ForStmt *>(stmt)) {
+    collectLabelScopeDepths(forStmt->body.get(), scopeStack, out, scopeIds,
+                            nextId);
+    return;
+  }
+  if (auto *tryStmt = dynamic_cast<ast::TryStmt *>(stmt)) {
+    collectLabelScopeDepths(tryStmt->tryBlock.get(), scopeStack, out,
+                            scopeIds, nextId);
     for (const auto &catchStmt : tryStmt->catchStmts) {
       if (catchStmt) {
-        collectLabelScopeDepths(catchStmt->body.get(), depth, out);
+        collectLabelScopeDepths(catchStmt->body.get(), scopeStack, out,
+                                scopeIds, nextId);
       }
     }
-    break;
+    return;
   }
-  case ast::NodeType::MatchStmt: {
-    auto *matchStmt = static_cast<ast::MatchStmt *>(stmt);
+  if (auto *matchStmt = dynamic_cast<ast::MatchStmt *>(stmt)) {
     for (const auto &arm : matchStmt->arms) {
       if (arm) {
-        collectLabelScopeDepths(arm->body.get(), depth, out);
+        collectLabelScopeDepths(arm->body.get(), scopeStack, out, scopeIds,
+                                nextId);
       }
     }
-    break;
+    return;
   }
-  default:
-    break;
-  }
+}
+
+void collectDeferPositionInfo(
+    ast::Statement *stmt, int &counter,
+    std::unordered_map<const ast::GotoStmt *, int> &gotoPositions,
+    std::unordered_map<std::string, int> &labelPositions,
+    std::unordered_map<const ast::DeferStmt *, std::pair<int, int>>
+        &deferScopeRanges,
+    std::unordered_map<const ast::VariableStmt *, std::pair<int, int>>
+        &variableScopeRanges) {
+  struct Frame {
+    int end = -1;
+    std::vector<const ast::DeferStmt *> defers;
+    std::vector<const ast::VariableStmt *> variables;
+  };
+  std::vector<Frame> frames;
+  auto visit = [&](auto &&self, ast::Statement *s) -> void {
+    if (!s) {
+      return;
+    }
+    const int pos = counter++;
+    if (auto *label = dynamic_cast<ast::LabelStmt *>(s)) {
+      labelPositions[label->label] = pos;
+      return;
+    }
+    if (auto *gotoStmt = dynamic_cast<ast::GotoStmt *>(s)) {
+      gotoPositions[gotoStmt] = pos;
+      return;
+    }
+    if (auto *deferStmt = dynamic_cast<ast::DeferStmt *>(s)) {
+      if (deferStmt->body) {
+        self(self, deferStmt->body.get());
+      }
+      const int scopeStart = counter;
+      deferScopeRanges[deferStmt] = {scopeStart, scopeStart};
+      if (!frames.empty()) {
+        frames.back().defers.push_back(deferStmt);
+      }
+      return;
+    }
+    if (auto *varStmt = dynamic_cast<ast::VariableStmt *>(s)) {
+      variableScopeRanges[varStmt] = {pos, pos};
+      if (!frames.empty()) {
+        frames.back().variables.push_back(varStmt);
+      }
+      return;
+    }
+    if (auto *compound = dynamic_cast<ast::CompoundStmt *>(s)) {
+      frames.push_back({});
+      for (auto &node : compound->statements) {
+        if (auto *child = dynamic_cast<ast::Statement *>(node.get())) {
+          self(self, child);
+        }
+      }
+      Frame frame = std::move(frames.back());
+      frames.pop_back();
+      frame.end = counter;
+      for (const ast::DeferStmt *deferStmt : frame.defers) {
+        auto it = deferScopeRanges.find(deferStmt);
+        if (it != deferScopeRanges.end()) {
+          it->second.second = frame.end;
+        }
+      }
+      for (const ast::VariableStmt *varStmt : frame.variables) {
+        auto it = variableScopeRanges.find(varStmt);
+        if (it != variableScopeRanges.end()) {
+          it->second.second = frame.end;
+        }
+      }
+      return;
+    }
+    if (auto *ifStmt = dynamic_cast<ast::IfStmt *>(s)) {
+      self(self, ifStmt->thenBranch.get());
+      self(self, ifStmt->elseBranch.get());
+      return;
+    }
+    if (auto *whileStmt = dynamic_cast<ast::WhileStmt *>(s)) {
+      self(self, whileStmt->body.get());
+      return;
+    }
+    if (auto *doWhile = dynamic_cast<ast::DoWhileStmt *>(s)) {
+      self(self, doWhile->body.get());
+      return;
+    }
+    if (auto *forStmt = dynamic_cast<ast::ForStmt *>(s)) {
+      self(self, forStmt->body.get());
+      return;
+    }
+    if (auto *tryStmt = dynamic_cast<ast::TryStmt *>(s)) {
+      self(self, tryStmt->tryBlock.get());
+      for (const auto &catchStmt : tryStmt->catchStmts) {
+        if (catchStmt) {
+          self(self, catchStmt->body.get());
+        }
+      }
+      return;
+    }
+    if (auto *catchStmt = dynamic_cast<ast::CatchStmt *>(s)) {
+      self(self, catchStmt->body.get());
+      return;
+    }
+    if (auto *matchStmt = dynamic_cast<ast::MatchStmt *>(s)) {
+      for (const auto &arm : matchStmt->arms) {
+        if (arm) {
+          self(self, arm->body.get());
+        }
+      }
+      return;
+    }
+  };
+  visit(visit, stmt);
 }
 } // namespace
 
@@ -1318,6 +1456,39 @@ llvm::Value *LLVMCodeGenerator::generateEnumDecl(
   return nullptr;
 }
 
+llvm::CallInst *
+LLVMCodeGenerator::emitSetjmpCall(llvm::Value *jmpBuf,
+                                  const llvm::Twine &name) {
+  llvm::Type *i32Ty = llvm::Type::getInt32Ty(context());
+  llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
+#ifdef _WIN32
+  // MSVC x64 的 UCRT _setjmp 带一个隐藏的第二个参数 Frame，longjmp 时
+  // __longjmp_internal 会比较它与 CET shadow stack 指针：一致则直接恢复
+  // 寄存器并跳转（快速路径），不一致则走 RtlUnwind 逐帧展开。后者要求
+  // Frame 是精确的目标帧地址，在 LLVM 生成的函数里（prologue 可能是
+  // `lea rbp,[rsp+N]` 形式）几乎无法可靠取得，嵌套 try 时会报
+  // STATUS_BAD_STACK。C^ 的 defer/析构清理全部在生成的代码里显式完成，
+  // 不需要借助 unwind 回调，因此这里固定传 null：无 CET 时与 rdsspq 的
+  // 结果（0）相等，longjmp 永远走快速路径。
+  llvm::Value *frame = llvm::ConstantPointerNull::get(ptrTy);
+  llvm::FunctionCallee setjmpFn = module()->getOrInsertFunction(
+      "_setjmp", llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy}, false));
+  if (auto *setjmpFunc =
+          llvm::dyn_cast<llvm::Function>(setjmpFn.getCallee())) {
+    setjmpFunc->addFnAttr(llvm::Attribute::ReturnsTwice);
+  }
+  return builder()->CreateCall(setjmpFn, {jmpBuf, frame}, name);
+#else
+  llvm::FunctionCallee setjmpFn = module()->getOrInsertFunction(
+      "setjmp", llvm::FunctionType::get(i32Ty, {ptrTy}, false));
+  if (auto *setjmpFunc =
+          llvm::dyn_cast<llvm::Function>(setjmpFn.getCallee())) {
+    setjmpFunc->addFnAttr(llvm::Attribute::ReturnsTwice);
+  }
+  return builder()->CreateCall(setjmpFn, {jmpBuf}, name);
+#endif
+}
+
 llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
     std::unique_ptr<ast::FunctionDecl> funcDecl) {
   llvm::Type *returnType = nullptr;
@@ -1393,6 +1564,7 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
   referencePointeeTypes_.clear();
 
   deferExpressions_.clear();
+  deferSiteScopes_.clear();
   deferFlags_.clear();
   deferSequence_.clear();
   nextCleanupSequence_ = 0;
@@ -1405,6 +1577,8 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
   lateVariables_.clear();
   lateUninitialized_.clear();
   pendingSretDestinations_.clear();
+  deferBindings_.clear();
+  beginCleanupFunction(function);
 
   size_t paramIndex = 0;
   auto argIt = function->args().begin();
@@ -1433,9 +1607,24 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
   }
 
   bool hasDefer = false;
+  functionBodyIsCompound_ =
+      dynamic_cast<ast::CompoundStmt *>(funcDecl->body.get()) != nullptr;
   labelScopeDepths_.clear();
+  scopeIdMap_.clear();
+  gotoPositions_.clear();
+  labelPositions_.clear();
+  deferScopeRanges_.clear();
+  variableScopeRanges_.clear();
+  nextScopeId_ = 0;
+  activeScopeIds_.clear();
   if (auto *bodyStmt = dynamic_cast<ast::Statement *>(funcDecl->body.get())) {
-    collectLabelScopeDepths(bodyStmt, 0, labelScopeDepths_);
+    std::vector<int> scopeStack;
+    collectLabelScopeDepths(bodyStmt, scopeStack, labelScopeDepths_,
+                            scopeIdMap_, nextScopeId_);
+    int positionCounter = 0;
+    collectDeferPositionInfo(bodyStmt, positionCounter, gotoPositions_,
+                             labelPositions_, deferScopeRanges_,
+                             variableScopeRanges_);
     hasDefer = statementContainsDefer(bodyStmt);
   }
   llvm::Value *functionPrevHandler = nullptr;
@@ -1459,20 +1648,8 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
     builder()->CreateStore(jmpBuf, excHandler);
     exceptionHandlerStack_.push_back(oldHandler);
 
-#ifdef _WIN32
-    const char *setjmpName = "_setjmp";
-#else
-    const char *setjmpName = "setjmp";
-#endif
-    llvm::FunctionCallee setjmpFn = module()->getOrInsertFunction(
-        setjmpName, llvm::FunctionType::get(llvm::Type::getInt32Ty(context()),
-                                            {ptrTy}, false));
-    if (auto *setjmpFunc =
-            llvm::dyn_cast<llvm::Function>(setjmpFn.getCallee())) {
-      setjmpFunc->addFnAttr(llvm::Attribute::ReturnsTwice);
-    }
-    llvm::Value *setjmpResult =
-        builder()->CreateCall(setjmpFn, {jmpBuf}, "fn.setjmp");
+llvm::Value *setjmpResult =
+        emitSetjmpCall(jmpBuf, "fn.setjmp");
     llvm::Value *thrown = builder()->CreateICmpNE(
         setjmpResult,
         llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0),
@@ -1486,10 +1663,15 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
   }
 
   if (auto *stmt = dynamic_cast<ast::Statement *>(funcDecl->body.get())) {
+    // 函数体顶层块的落出清理由收尾的共享链统一负责。
+    suppressTopScopeCleanup_ = true;
     generateStatement(std::unique_ptr<ast::Statement>(
         static_cast<ast::Statement *>(funcDecl->body.release())));
+    suppressTopScopeCleanup_ = false;
 
-    llvm::BasicBlock *lastBlock = &function->back();
+    // 清理路径可能追加新基本块（嵌套 defer/局部清理），当前插入块才是
+    // 函数体正常落出时的真实出口。
+    llvm::BasicBlock *lastBlock = builder()->GetInsertBlock();
 
     // 先为异常路径生成清理块，再生成正常返回路径，避免正常路径
     // 消费掉 defer AST 后异常清理块无节点可生成。
@@ -1534,7 +1716,14 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
       builder()->SetInsertPoint(lastBlock);
     }
 
-    if (!lastBlock->getTerminator()) {
+    // 所有 return 与函数体正常落出汇入同一条共享清理链：
+    // 清理代码只在函数末尾生成一份，不再按出口数量重复展开。
+    builder()->SetInsertPoint(lastBlock);
+    const bool exitEmitted = finishCleanupFunction(
+        function, lastBlock,
+        hasDefer ? functionPrevHandler : nullptr);
+
+    if (!exitEmitted && !lastBlock->getTerminator()) {
       // 为已初始化的 late 变量调用析构函数
       for (const auto &[varName, info] : lateVariables_) {
         if (info.isInitialized) {
@@ -1542,19 +1731,6 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
           // 目前暂时跳过，因为析构函数的实现还未完成
         }
       }
-
-      // 执行 defer 语句（按相反顺序）
-      emitCombinedCleanup(0, 0, true);
-      deferExpressions_.clear();
-      deferFlags_.clear();
-  deferSequence_.clear();
-  nextCleanupSequence_ = 0;
-  labelScopeDepths_.clear();
-  destructorEntries_.clear();
-  destructorScopeMarkers_.clear();
-  loopDestructorMarkers_.clear();
-  tryCleanupMarkers_.clear();
-  deferStatements_.clear();
 
       if (hasDefer) {
         auto *excHandler = getExceptionHandlerGlobal(module());
@@ -1573,6 +1749,7 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
   referenceValues_.clear();
   referencePointeeTypes_.clear();
   deferExpressions_.clear();
+  deferSiteScopes_.clear();
   deferFlags_.clear();
   deferSequence_.clear();
   nextCleanupSequence_ = 0;
@@ -1582,6 +1759,10 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
   loopDestructorMarkers_.clear();
   tryCleanupMarkers_.clear();
   deferStatements_.clear();
+  localDeferScopes_.clear();
+  deferBodyGenerationDepth_ = 0;
+  deferBindings_.clear();
+  loopCleanupFrames_.clear();
 
   return function;
 }
@@ -1854,6 +2035,7 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
   referencePointeeTypes_.clear();
 
       deferExpressions_.clear();
+  deferSiteScopes_.clear();
     deferFlags_.clear();
   deferSequence_.clear();
   nextCleanupSequence_ = 0;
@@ -1867,6 +2049,8 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
     lateUninitialized_.clear();
   pendingSretDestinations_.clear();
     pendingSretDestinations_.clear();
+    deferBindings_.clear();
+    beginCleanupFunction(function);
 
     size_t paramIndex = 0;
     auto argIt = function->args().begin();
@@ -1907,8 +2091,25 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
     }
 
     bool hasDefer = false;
+    functionBodyIsCompound_ =
+        dynamic_cast<ast::CompoundStmt *>(funcDecl->body.get()) != nullptr;
+    labelScopeDepths_.clear();
+    scopeIdMap_.clear();
+  gotoPositions_.clear();
+  labelPositions_.clear();
+  deferScopeRanges_.clear();
+  variableScopeRanges_.clear();
+    nextScopeId_ = 0;
+    activeScopeIds_.clear();
     if (auto *bodyStmt =
             dynamic_cast<ast::Statement *>(funcDecl->body.get())) {
+      std::vector<int> scopeStack;
+      collectLabelScopeDepths(bodyStmt, scopeStack, labelScopeDepths_,
+                              scopeIdMap_, nextScopeId_);
+      int positionCounter = 0;
+      collectDeferPositionInfo(bodyStmt, positionCounter, gotoPositions_,
+                               labelPositions_, deferScopeRanges_,
+                               variableScopeRanges_);
       hasDefer = statementContainsDefer(bodyStmt);
     }
     llvm::Value *functionPrevHandler = nullptr;
@@ -1929,21 +2130,8 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
       builder()->CreateStore(jmpBuf, excHandler);
       exceptionHandlerStack_.push_back(oldHandler);
 
-#ifdef _WIN32
-      const char *setjmpName = "_setjmp";
-#else
-      const char *setjmpName = "setjmp";
-#endif
-      llvm::FunctionCallee setjmpFn = module()->getOrInsertFunction(
-          setjmpName,
-          llvm::FunctionType::get(llvm::Type::getInt32Ty(context()), {ptrTy},
-                                  false));
-      if (auto *setjmpFunc =
-              llvm::dyn_cast<llvm::Function>(setjmpFn.getCallee())) {
-        setjmpFunc->addFnAttr(llvm::Attribute::ReturnsTwice);
-      }
-      llvm::Value *setjmpResult =
-          builder()->CreateCall(setjmpFn, {jmpBuf}, "fn.setjmp");
+llvm::Value *setjmpResult =
+          emitSetjmpCall(jmpBuf, "fn.setjmp");
       llvm::Value *thrown = builder()->CreateICmpNE(
           setjmpResult,
           llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0),
@@ -1957,12 +2145,19 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
     }
 
     if (auto *stmt = dynamic_cast<ast::Statement *>(funcDecl->body.get())) {
+      // 函数体顶层块的落出清理由收尾的共享链统一负责。
+      suppressTopScopeCleanup_ = true;
       generateStatement(std::unique_ptr<ast::Statement>(
           static_cast<ast::Statement *>(funcDecl->body.release())));
+      suppressTopScopeCleanup_ = false;
 
       // 检查函数是否还有基本块
       if (!function->empty()) {
-        llvm::BasicBlock *lastBlock = &function->back();
+        // 清理路径会追加新块，当前插入块才是正常落出出口。
+        llvm::BasicBlock *lastBlock = builder()->GetInsertBlock();
+        if (!lastBlock) {
+          lastBlock = &function->back();
+        }
 
         if (hasDefer) {
           exceptionHandlerStack_.pop_back();
@@ -2010,6 +2205,7 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
                   << std::endl;
         c_hat::debugStream() << "Debug: lastBlock has terminator = "
                   << (lastBlock->getTerminator() != nullptr) << std::endl;
+        llvm::BasicBlock *fallthroughBB = lastBlock;
         if (!lastBlock->getTerminator()) {
           builder()->SetInsertPoint(lastBlock);
           c_hat::debugStream() << "Debug: Adding default return statement" << std::endl;
@@ -2063,7 +2259,18 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
               builder()->SetInsertPoint(normalReturnBlock);
             }
           }
+          if (builder()->GetInsertBlock()) {
+            fallthroughBB = builder()->GetInsertBlock();
+          }
+        }
 
+        // 落出路径与所有 return 汇入同一条共享清理链。
+        builder()->SetInsertPoint(fallthroughBB);
+        const bool exitEmitted = finishCleanupFunction(
+            function, fallthroughBB,
+            hasDefer ? functionPrevHandler : nullptr);
+
+        if (!exitEmitted && !fallthroughBB->getTerminator()) {
           // 为已初始化的 late 变量调用析构函数
           for (const auto &[varName, info] : lateVariables_) {
             if (info.isInitialized) {
@@ -2071,19 +2278,6 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
               // 目前暂时跳过，因为析构函数的实现还未完成
             }
           }
-
-          // 执行 defer 语句（按相反顺序）
-          emitCombinedCleanup(0, 0, true);
-          deferExpressions_.clear();
-          deferFlags_.clear();
-  deferSequence_.clear();
-  nextCleanupSequence_ = 0;
-  labelScopeDepths_.clear();
-  destructorEntries_.clear();
-  destructorScopeMarkers_.clear();
-  loopDestructorMarkers_.clear();
-  tryCleanupMarkers_.clear();
-  deferStatements_.clear();
 
           if (hasDefer) {
             auto *excHandler = getExceptionHandlerGlobal(module());
@@ -2112,6 +2306,7 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
     currentFunction_ = prevFunction;
     c_hat::debugStream() << "Debug: Before clearing deferExpressions_" << std::endl;
     deferExpressions_.clear();
+  deferSiteScopes_.clear();
     deferFlags_.clear();
   deferSequence_.clear();
   nextCleanupSequence_ = 0;
@@ -2121,6 +2316,7 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
   loopDestructorMarkers_.clear();
   tryCleanupMarkers_.clear();
   deferStatements_.clear();
+  deferBindings_.clear();
   }
 
   c_hat::debugStream() << "Debug: Before returning function" << std::endl;
@@ -2660,6 +2856,7 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
   referencePointeeTypes_.clear();
 
       deferExpressions_.clear();
+  deferSiteScopes_.clear();
     deferFlags_.clear();
   deferSequence_.clear();
   nextCleanupSequence_ = 0;
@@ -2672,6 +2869,8 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
     lateVariables_.clear();
   lateUninitialized_.clear();
   pendingSretDestinations_.clear();
+    deferBindings_.clear();
+    beginCleanupFunction(function);
 
     auto prevClassName = currentClassName_;
     currentClassName_ = className;
@@ -2835,8 +3034,25 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
     }
 
     bool hasDefer = false;
+    functionBodyIsCompound_ =
+        dynamic_cast<ast::CompoundStmt *>(funcDecl->body.get()) != nullptr;
+    labelScopeDepths_.clear();
+    scopeIdMap_.clear();
+  gotoPositions_.clear();
+  labelPositions_.clear();
+  deferScopeRanges_.clear();
+  variableScopeRanges_.clear();
+    nextScopeId_ = 0;
+    activeScopeIds_.clear();
     if (auto *bodyStmt =
             dynamic_cast<ast::Statement *>(funcDecl->body.get())) {
+      std::vector<int> scopeStack;
+      collectLabelScopeDepths(bodyStmt, scopeStack, labelScopeDepths_,
+                              scopeIdMap_, nextScopeId_);
+      int positionCounter = 0;
+      collectDeferPositionInfo(bodyStmt, positionCounter, gotoPositions_,
+                               labelPositions_, deferScopeRanges_,
+                               variableScopeRanges_);
       hasDefer = statementContainsDefer(bodyStmt);
     }
     llvm::Value *functionPrevHandler = nullptr;
@@ -2857,21 +3073,8 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
       builder()->CreateStore(jmpBuf, excHandler);
       exceptionHandlerStack_.push_back(oldHandler);
 
-#ifdef _WIN32
-      const char *setjmpName = "_setjmp";
-#else
-      const char *setjmpName = "setjmp";
-#endif
-      llvm::FunctionCallee setjmpFn = module()->getOrInsertFunction(
-          setjmpName,
-          llvm::FunctionType::get(llvm::Type::getInt32Ty(context()), {ptrTy},
-                                  false));
-      if (auto *setjmpFunc =
-              llvm::dyn_cast<llvm::Function>(setjmpFn.getCallee())) {
-        setjmpFunc->addFnAttr(llvm::Attribute::ReturnsTwice);
-      }
-      llvm::Value *setjmpResult =
-          builder()->CreateCall(setjmpFn, {jmpBuf}, "fn.setjmp");
+llvm::Value *setjmpResult =
+          emitSetjmpCall(jmpBuf, "fn.setjmp");
       llvm::Value *thrown = builder()->CreateICmpNE(
           setjmpResult,
           llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0),
@@ -2886,10 +3089,16 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
 
     // 处理函数体
     if (auto *stmt = dynamic_cast<ast::Statement *>(funcDecl->body.get())) {
+      // 函数体顶层块的落出清理由收尾的共享链统一负责。
+      suppressTopScopeCleanup_ = true;
       generateStatement(std::unique_ptr<ast::Statement>(
           static_cast<ast::Statement *>(funcDecl->body.release())));
+      suppressTopScopeCleanup_ = false;
 
-      llvm::BasicBlock *lastBlock = &function->back();
+      llvm::BasicBlock *lastBlock = builder()->GetInsertBlock();
+      if (!lastBlock) {
+        lastBlock = &function->back();
+      }
 
       if (hasDefer) {
         exceptionHandlerStack_.pop_back();
@@ -2933,8 +3142,77 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
         builder()->SetInsertPoint(lastBlock);
       }
 
-      if (!lastBlock->getTerminator()) {
-        builder()->SetInsertPoint(lastBlock);
+      // 析构函数在 ret 之前销毁字段与基类子对象。
+      auto emitFieldDestructors = [&]() {
+        if (!isDestructor) {
+          return;
+        }
+        auto fieldsIt = classFieldDestructors_.find(className);
+        if (fieldsIt != classFieldDestructors_.end()) {
+          llvm::Type *ptrType = llvm::PointerType::get(context(), 0);
+          auto *dtorType = llvm::FunctionType::get(
+              llvm::Type::getVoidTy(context()), {ptrType}, false);
+          for (auto it = fieldsIt->second.rbegin();
+               it != fieldsIt->second.rend(); ++it) {
+            auto dtorIt = functions_.find(it->destructorName);
+            if (dtorIt == functions_.end()) {
+              continue;
+            }
+            llvm::Value *fieldPtr = builder()->CreateStructGEP(
+                structTypes_[className], thisArg, it->fieldIndex,
+                "field.dtor.ptr");
+            if (!it->arrayDims.empty()) {
+              llvm::Type *fieldType =
+                  structTypes_[className]->getElementType(it->fieldIndex);
+              std::vector<unsigned> indices(it->arrayDims.size(), 0);
+              bool done = false;
+              while (!done) {
+                std::vector<llvm::Value *> gepIndices;
+                gepIndices.push_back(llvm::ConstantInt::get(
+                    llvm::Type::getInt32Ty(context()), 0));
+                for (unsigned index : indices) {
+                  gepIndices.push_back(llvm::ConstantInt::get(
+                      llvm::Type::getInt32Ty(context()), index));
+                }
+                llvm::Value *elementPtr = builder()->CreateGEP(
+                    fieldType, fieldPtr, gepIndices, "field.dtor.elem");
+                builder()->CreateCall(dtorIt->second, {elementPtr});
+
+                done = true;
+                for (size_t dim = indices.size(); dim > 0; --dim) {
+                  if (++indices[dim - 1] < it->arrayDims[dim - 1]) {
+                    done = false;
+                    break;
+                  }
+                  indices[dim - 1] = 0;
+                }
+              }
+            } else {
+              builder()->CreateCall(dtorIt->second, {fieldPtr});
+            }
+          }
+        }
+
+        auto baseIt = classBaseNames_.find(className);
+        if (baseIt != classBaseNames_.end() && !baseIt->second.empty() &&
+            structTypes_.count(baseIt->second) > 0) {
+          std::string baseDtor =
+              baseIt->second + "_~" + baseIt->second;
+          auto dtorIt = functions_.find(baseDtor);
+          if (dtorIt != functions_.end()) {
+            builder()->CreateCall(dtorIt->second, {thisArg});
+          }
+        }
+      };
+
+      builder()->SetInsertPoint(lastBlock);
+      const bool exitEmitted = finishCleanupFunction(
+          function, lastBlock,
+          hasDefer ? functionPrevHandler : nullptr,
+          isDestructor ? std::function<void()>(emitFieldDestructors)
+                       : std::function<void()>());
+
+      if (!exitEmitted && !lastBlock->getTerminator()) {
         // 为已初始化的 late 变量调用析构函数
         for (const auto &[varName, info] : lateVariables_) {
           if (info.isInitialized) {
@@ -2943,82 +3221,12 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
           }
         }
 
-        // 执行 defer 语句（按相反顺序）
-        emitCombinedCleanup(0, 0, true);
-        deferExpressions_.clear();
-        deferFlags_.clear();
-  deferSequence_.clear();
-  nextCleanupSequence_ = 0;
-  labelScopeDepths_.clear();
-  destructorEntries_.clear();
-  destructorScopeMarkers_.clear();
-  loopDestructorMarkers_.clear();
-  tryCleanupMarkers_.clear();
-  deferStatements_.clear();
-
         if (hasDefer) {
           auto *excHandler = getExceptionHandlerGlobal(module());
           builder()->CreateStore(functionPrevHandler, excHandler);
         }
 
-        if (isDestructor) {
-          auto fieldsIt = classFieldDestructors_.find(className);
-          if (fieldsIt != classFieldDestructors_.end()) {
-            llvm::Type *ptrType = llvm::PointerType::get(context(), 0);
-            auto *dtorType = llvm::FunctionType::get(
-                llvm::Type::getVoidTy(context()), {ptrType}, false);
-            for (auto it = fieldsIt->second.rbegin();
-                 it != fieldsIt->second.rend(); ++it) {
-              auto dtorIt = functions_.find(it->destructorName);
-              if (dtorIt == functions_.end()) {
-                continue;
-              }
-              llvm::Value *fieldPtr = builder()->CreateStructGEP(
-                  structTypes_[className], thisArg, it->fieldIndex,
-                  "field.dtor.ptr");
-              if (!it->arrayDims.empty()) {
-                llvm::Type *fieldType =
-                    structTypes_[className]->getElementType(it->fieldIndex);
-                std::vector<unsigned> indices(it->arrayDims.size(), 0);
-                bool done = false;
-                while (!done) {
-                  std::vector<llvm::Value *> gepIndices;
-                  gepIndices.push_back(llvm::ConstantInt::get(
-                      llvm::Type::getInt32Ty(context()), 0));
-                  for (unsigned index : indices) {
-                    gepIndices.push_back(llvm::ConstantInt::get(
-                        llvm::Type::getInt32Ty(context()), index));
-                  }
-                  llvm::Value *elementPtr = builder()->CreateGEP(
-                      fieldType, fieldPtr, gepIndices, "field.dtor.elem");
-                  builder()->CreateCall(dtorIt->second, {elementPtr});
-
-                  done = true;
-                  for (size_t dim = indices.size(); dim > 0; --dim) {
-                    if (++indices[dim - 1] < it->arrayDims[dim - 1]) {
-                      done = false;
-                      break;
-                    }
-                    indices[dim - 1] = 0;
-                  }
-                }
-              } else {
-                builder()->CreateCall(dtorIt->second, {fieldPtr});
-              }
-            }
-          }
-
-          auto baseIt = classBaseNames_.find(className);
-          if (baseIt != classBaseNames_.end() && !baseIt->second.empty() &&
-              structTypes_.count(baseIt->second) > 0) {
-            std::string baseDtor =
-                baseIt->second + "_~" + baseIt->second;
-            auto dtorIt = functions_.find(baseDtor);
-            if (dtorIt != functions_.end()) {
-              builder()->CreateCall(dtorIt->second, {thisArg});
-            }
-          }
-        }
+        emitFieldDestructors();
 
         if (returnType->isVoidTy()) {
           builder()->CreateRetVoid();
@@ -3035,6 +3243,7 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
     currentSretPtr_ = nullptr;
     currentSretType_ = nullptr;
     deferExpressions_.clear();
+  deferSiteScopes_.clear();
     deferFlags_.clear();
   deferSequence_.clear();
   nextCleanupSequence_ = 0;
@@ -3044,6 +3253,7 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
   loopDestructorMarkers_.clear();
   tryCleanupMarkers_.clear();
   deferStatements_.clear();
+  deferBindings_.clear();
   }
 
   functions_[mangledName] = function;
@@ -3351,8 +3561,18 @@ LLVMCodeGenerator::generateStatement(std::unique_ptr<ast::Statement> stmt) {
   }
 
   if (auto *variableStmt = dynamic_cast<ast::VariableStmt *>(stmt.get())) {
+    const ast::VariableStmt *varNode = variableStmt;
     auto declaration = std::move(variableStmt->declaration);
-    return generateVariableDecl(std::move(declaration));
+    auto savedScope = currentVarScope_;
+    auto rangeIt = variableScopeRanges_.find(varNode);
+    if (rangeIt != variableScopeRanges_.end()) {
+      currentVarScope_ = rangeIt->second;
+    } else {
+      currentVarScope_ = {-1, -1};
+    }
+    auto result = generateVariableDecl(std::move(declaration));
+    currentVarScope_ = savedScope;
+    return result;
   }
 
   if (auto *tupleStmt =
@@ -6978,6 +7198,19 @@ LLVMCodeGenerator::generateExprStmt(std::unique_ptr<ast::ExprStmt> exprStmt) {
 // 生成复合语句
 llvm::Value *LLVMCodeGenerator::generateCompoundStmt(
     std::unique_ptr<ast::CompoundStmt> compoundStmt) {
+  const bool inDeferBody = deferBodyGenerationDepth_ > 0;
+  if (inDeferBody) {
+    localDeferScopes_.emplace_back();
+  }
+  int scopeId = 0;
+  auto scopeIt = scopeIdMap_.find(compoundStmt.get());
+  if (scopeIt == scopeIdMap_.end()) {
+    scopeId = nextScopeId_++;
+    scopeIdMap_.emplace(compoundStmt.get(), scopeId);
+  } else {
+    scopeId = scopeIt->second;
+  }
+  activeScopeIds_.push_back(scopeId);
   const size_t deferMarker = deferExpressions_.size();
   deferScopeMarkers_.push_back(deferMarker);
   const size_t destructorMarker = destructorEntries_.size();
@@ -7009,12 +7242,27 @@ llvm::Value *LLVMCodeGenerator::generateCompoundStmt(
   // 块级 defer：正常离开块时执行本层注册的 defer。这里使用克隆而不是
   // 移动 AST，因为函数级异常清理块在函数体生成之后还要再次引用这些
   // defer；执行后 flag 会被清除，外层/函数级清理不会重复执行。
-  if (builder()->GetInsertBlock() &&
+  // 函数体顶层块是例外：它的清理由函数收尾的共享 ret.cleanup 链统一
+  // 负责，这里跳过可以避免同一批清理项生成两份代码。
+  const bool topLevelOfFunction =
+      suppressTopScopeCleanup_ && activeScopeIds_.size() == 1;
+  if (!topLevelOfFunction && builder()->GetInsertBlock() &&
       !builder()->GetInsertBlock()->getTerminator()) {
     emitCombinedCleanup(deferMarker, destructorMarker, false);
   }
+  if (inDeferBody && !localDeferScopes_.empty()) {
+    auto localEntries = std::move(localDeferScopes_.back());
+    localDeferScopes_.pop_back();
+    if (builder()->GetInsertBlock() &&
+        !builder()->GetInsertBlock()->getTerminator()) {
+      emitLocalDeferCleanup(localEntries);
+    }
+  }
   if (!deferScopeMarkers_.empty()) {
     deferScopeMarkers_.pop_back();
+  }
+  if (!activeScopeIds_.empty()) {
+    activeScopeIds_.pop_back();
   }
   if (!destructorScopeMarkers_.empty()) {
     destructorScopeMarkers_.pop_back();
@@ -7028,22 +7276,6 @@ llvm::Value *LLVMCodeGenerator::generateReturnStmt(
   llvm::Type *returnType = currentFunction_ ? currentFunction_->getReturnType()
                                             : llvm::Type::getVoidTy(context());
 
-  // 如果在 try 体内 return，必须先恢复外层异常 handler，否则栈帧销毁后
-  // 全局 handler 仍指向失效的 jmp_buf。
-  auto restoreExceptionHandlers = [&]() {
-    if (exceptionHandlerStack_.empty()) {
-      return;
-    }
-    llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
-    auto *excHandler = getExceptionHandlerGlobal(module());
-    for (auto it = exceptionHandlerStack_.rbegin();
-         it != exceptionHandlerStack_.rend(); ++it) {
-      llvm::Value *prev =
-          builder()->CreateLoad(ptrTy, *it, "ret.prev.handler");
-      builder()->CreateStore(prev, excHandler);
-    }
-  };
-
   // sret 返回：若返回表达式本身是构造或 sret 工厂调用，直接构造到返回槽。
   if (returnStmt->expr && currentSretPtr_ && currentSretType_) {
     if (auto *call =
@@ -7056,9 +7288,8 @@ llvm::Value *LLVMCodeGenerator::generateReturnStmt(
         emitted = true;
       }
       if (emitted) {
-        emitCombinedCleanup(0, 0, false);
         restoreExceptionHandlers();
-        builder()->CreateRetVoid();
+        emitReturnThroughCleanup(nullptr, returnType);
         return nullptr;
       }
     }
@@ -7123,16 +7354,14 @@ llvm::Value *LLVMCodeGenerator::generateReturnStmt(
       } else {
         error("Return value type does not match sret type");
       }
-      emitCombinedCleanup(0, 0, false);
       restoreExceptionHandlers();
-      builder()->CreateRetVoid();
+      emitReturnThroughCleanup(nullptr, returnType);
       return nullptr;
     }
 
     if (returnType->isVoidTy()) {
-      emitCombinedCleanup(0, 0, false);
       restoreExceptionHandlers();
-      builder()->CreateRetVoid();
+      emitReturnThroughCleanup(nullptr, returnType);
       return nullptr;
     }
 
@@ -7148,22 +7377,18 @@ llvm::Value *LLVMCodeGenerator::generateReturnStmt(
       }
     }
 
-    emitCombinedCleanup(0, 0, false);
     restoreExceptionHandlers();
-    builder()->CreateRet(retVal);
+    emitReturnThroughCleanup(retVal, returnType);
   } else {
+    restoreExceptionHandlers();
     if (returnType->isVoidTy()) {
-      emitCombinedCleanup(0, 0, false);
-      restoreExceptionHandlers();
-      builder()->CreateRetVoid();
+      emitReturnThroughCleanup(nullptr, returnType);
     } else if (returnType->isIntegerTy()) {
-      emitCombinedCleanup(0, 0, false);
-      restoreExceptionHandlers();
-      builder()->CreateRet(llvm::ConstantInt::get(returnType, 0));
+      emitReturnThroughCleanup(llvm::ConstantInt::get(returnType, 0),
+                               returnType);
     } else {
-      emitCombinedCleanup(0, 0, false);
-      restoreExceptionHandlers();
-      builder()->CreateRet(llvm::Constant::getNullValue(returnType));
+      emitReturnThroughCleanup(llvm::Constant::getNullValue(returnType),
+                               returnType);
     }
   }
   return nullptr;
@@ -7187,7 +7412,7 @@ LLVMCodeGenerator::generateIfStmt(std::unique_ptr<ast::IfStmt> ifStmt) {
   builder()->CreateCondBr(cond, thenBB, elseBB);
 
   builder()->SetInsertPoint(thenBB);
-  generateStatement(std::move(ifStmt->thenBranch));
+  generateStatement(wrapSubstatementScope(std::move(ifStmt->thenBranch)));
   if (!builder()->GetInsertBlock()->getTerminator()) {
     builder()->CreateBr(mergeBB);
   }
@@ -7195,7 +7420,7 @@ LLVMCodeGenerator::generateIfStmt(std::unique_ptr<ast::IfStmt> ifStmt) {
   func->insert(func->end(), elseBB);
   builder()->SetInsertPoint(elseBB);
   if (ifStmt->elseBranch) {
-    generateStatement(std::move(ifStmt->elseBranch));
+    generateStatement(wrapSubstatementScope(std::move(ifStmt->elseBranch)));
   }
   if (!builder()->GetInsertBlock()->getTerminator()) {
     builder()->CreateBr(mergeBB);
@@ -7234,12 +7459,24 @@ llvm::Value *LLVMCodeGenerator::generateWhileStmt(
   continueTargets_.push_back(condBB);
   loopDeferMarkers_.push_back(deferExpressions_.size());
   loopDestructorMarkers_.push_back(destructorEntries_.size());
-  generateStatement(std::move(whileStmt->body));
+  loopCleanupFrames_.push_back({nullptr, nullptr, afterBB, condBB,
+                                loopDeferMarkers_.back(),
+                                loopDestructorMarkers_.back()});
+  generateStatement(wrapSubstatementScope(std::move(whileStmt->body)));
+  llvm::BasicBlock *bodyEndBB = builder()->GetInsertBlock();
+  materializeLoopCleanup(func, loopCleanupFrames_.back());
+  loopCleanupFrames_.pop_back();
   loopDeferMarkers_.pop_back();
   loopDestructorMarkers_.pop_back();
   breakTargets_.pop_back();
   continueTargets_.pop_back();
-  builder()->CreateBr(condBB);
+  if (bodyEndBB) {
+    builder()->SetInsertPoint(bodyEndBB);
+  }
+  if (builder()->GetInsertBlock() &&
+      !builder()->GetInsertBlock()->getTerminator()) {
+    builder()->CreateBr(condBB);
+  }
 
 
   // 生成 after 块
@@ -7269,11 +7506,20 @@ llvm::Value *LLVMCodeGenerator::generateDoWhileStmt(
   continueTargets_.push_back(condBB);
   loopDeferMarkers_.push_back(deferExpressions_.size());
   loopDestructorMarkers_.push_back(destructorEntries_.size());
-  generateStatement(std::move(doWhileStmt->body));
+  loopCleanupFrames_.push_back({nullptr, nullptr, afterBB, condBB,
+                                loopDeferMarkers_.back(),
+                                loopDestructorMarkers_.back()});
+  generateStatement(wrapSubstatementScope(std::move(doWhileStmt->body)));
+  llvm::BasicBlock *bodyEndBB = builder()->GetInsertBlock();
+  materializeLoopCleanup(func, loopCleanupFrames_.back());
+  loopCleanupFrames_.pop_back();
   loopDeferMarkers_.pop_back();
   loopDestructorMarkers_.pop_back();
   breakTargets_.pop_back();
   continueTargets_.pop_back();
+  if (bodyEndBB) {
+    builder()->SetInsertPoint(bodyEndBB);
+  }
   if (builder()->GetInsertBlock() &&
       !builder()->GetInsertBlock()->getTerminator()) {
     builder()->CreateBr(condBB);
@@ -7458,12 +7704,22 @@ llvm::Value *LLVMCodeGenerator::generateForeachStmt(
   continueTargets_.push_back(stepBB);
   loopDeferMarkers_.push_back(deferExpressions_.size());
   loopDestructorMarkers_.push_back(destructorEntries_.size());
-  generateStatement(std::move(forStmt->body));
+  loopCleanupFrames_.push_back({nullptr, nullptr, afterBB, stepBB,
+                                loopDeferMarkers_.back(),
+                                loopDestructorMarkers_.back()});
+  generateStatement(wrapSubstatementScope(std::move(forStmt->body)));
+  llvm::BasicBlock *bodyEndBB = builder()->GetInsertBlock();
+  materializeLoopCleanup(func, loopCleanupFrames_.back());
+  loopCleanupFrames_.pop_back();
   loopDeferMarkers_.pop_back();
   loopDestructorMarkers_.pop_back();
   breakTargets_.pop_back();
   continueTargets_.pop_back();
-  if (!builder()->GetInsertBlock()->getTerminator()) {
+  if (bodyEndBB) {
+    builder()->SetInsertPoint(bodyEndBB);
+  }
+  if (builder()->GetInsertBlock() &&
+      !builder()->GetInsertBlock()->getTerminator()) {
     builder()->CreateBr(stepBB);
   }
 
@@ -7535,15 +7791,27 @@ LLVMCodeGenerator::generateForStmt(std::unique_ptr<ast::ForStmt> forStmt) {
   continueTargets_.push_back(condBB);
   loopDeferMarkers_.push_back(deferExpressions_.size());
   loopDestructorMarkers_.push_back(destructorEntries_.size());
-  generateStatement(std::move(forStmt->body));
+  loopCleanupFrames_.push_back({nullptr, nullptr, afterBB, condBB,
+                                loopDeferMarkers_.back(),
+                                loopDestructorMarkers_.back()});
+  generateStatement(wrapSubstatementScope(std::move(forStmt->body)));
+  llvm::BasicBlock *bodyEndBB = builder()->GetInsertBlock();
+  materializeLoopCleanup(func, loopCleanupFrames_.back());
+  loopCleanupFrames_.pop_back();
   loopDeferMarkers_.pop_back();
   loopDestructorMarkers_.pop_back();
   breakTargets_.pop_back();
   continueTargets_.pop_back();
+  if (bodyEndBB) {
+    builder()->SetInsertPoint(bodyEndBB);
+  }
   if (forStmt->update) {
     generateExpression(std::move(forStmt->update));
   }
-  builder()->CreateBr(condBB);
+  if (builder()->GetInsertBlock() &&
+      !builder()->GetInsertBlock()->getTerminator()) {
+    builder()->CreateBr(condBB);
+  }
 
 
   // 生成 after 块
@@ -7560,11 +7828,21 @@ llvm::Value *LLVMCodeGenerator::generateBreakStmt(
     error("break outside loop");
     return nullptr;
   }
-  if (!loopDeferMarkers_.empty()) {
-    emitCombinedCleanup(loopDeferMarkers_.back(),
-                        loopDestructorMarkers_.back(), false);
+  if (!loopCleanupFrames_.empty()) {
+    // 同一循环内所有 break 共用一个清理块；块内容在循环体生成完后补齐。
+    auto &frame = loopCleanupFrames_.back();
+    if (!frame.breakCleanup) {
+      frame.breakCleanup =
+          llvm::BasicBlock::Create(context(), "loop.break.cleanup");
+    }
+    builder()->CreateBr(frame.breakCleanup);
+  } else {
+    if (!loopDeferMarkers_.empty()) {
+      emitCombinedCleanup(loopDeferMarkers_.back(),
+                          loopDestructorMarkers_.back(), false);
+    }
+    builder()->CreateBr(breakTargets_.back());
   }
-  builder()->CreateBr(breakTargets_.back());
   llvm::BasicBlock *deadBB = llvm::BasicBlock::Create(
       context(), "afterbreak", builder()->GetInsertBlock()->getParent());
   builder()->SetInsertPoint(deadBB);
@@ -7578,11 +7856,20 @@ llvm::Value *LLVMCodeGenerator::generateContinueStmt(
     error("continue outside loop");
     return nullptr;
   }
-  if (!loopDeferMarkers_.empty()) {
-    emitCombinedCleanup(loopDeferMarkers_.back(),
-                        loopDestructorMarkers_.back(), false);
+  if (!loopCleanupFrames_.empty()) {
+    auto &frame = loopCleanupFrames_.back();
+    if (!frame.continueCleanup) {
+      frame.continueCleanup =
+          llvm::BasicBlock::Create(context(), "loop.continue.cleanup");
+    }
+    builder()->CreateBr(frame.continueCleanup);
+  } else {
+    if (!loopDeferMarkers_.empty()) {
+      emitCombinedCleanup(loopDeferMarkers_.back(),
+                          loopDestructorMarkers_.back(), false);
+    }
+    builder()->CreateBr(continueTargets_.back());
   }
-  builder()->CreateBr(continueTargets_.back());
   llvm::BasicBlock *deadBB = llvm::BasicBlock::Create(
       context(), "aftercontinue", builder()->GetInsertBlock()->getParent());
   builder()->SetInsertPoint(deadBB);
@@ -7718,7 +8005,7 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
 
     func->insert(func->end(), bodyBBs[i]);
     builder()->SetInsertPoint(bodyBBs[i]);
-    generateStatement(std::move(arm->body));
+    generateStatement(wrapSubstatementScope(std::move(arm->body)));
     if (!builder()->GetInsertBlock()->getTerminator()) {
       builder()->CreateBr(mergeBB);
     }
@@ -7774,22 +8061,8 @@ LLVMCodeGenerator::generateTryStmt(std::unique_ptr<ast::TryStmt> tryStmt) {
   builder()->CreateStore(prevHandler, oldHandler);
   builder()->CreateStore(jmpBuf, excHandler);
 
-#ifdef _WIN32
-  const char *setjmpName = "_setjmp";
-#else
-  const char *setjmpName = "setjmp";
-#endif
-  llvm::FunctionCallee setjmpFn =
-      module()->getOrInsertFunction(setjmpName,
-                                    llvm::FunctionType::get(
-                                        llvm::Type::getInt32Ty(context()),
-                                        {ptrTy}, false));
-  if (auto *setjmpFunc =
-          llvm::dyn_cast<llvm::Function>(setjmpFn.getCallee())) {
-    setjmpFunc->addFnAttr(llvm::Attribute::ReturnsTwice);
-  }
-  llvm::Value *setjmpResult =
-      builder()->CreateCall(setjmpFn, {jmpBuf}, "setjmp.result");
+llvm::Value *setjmpResult =
+      emitSetjmpCall(jmpBuf, "setjmp.result");
   llvm::Value *thrown = builder()->CreateICmpNE(
       setjmpResult,
       llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0),
@@ -7811,14 +8084,19 @@ LLVMCodeGenerator::generateTryStmt(std::unique_ptr<ast::TryStmt> tryStmt) {
   // 正常路径：恢复外层 handler
   func->insert(func->end(), finallyBB);
   builder()->SetInsertPoint(finallyBB);
-  builder()->CreateStore(prevHandler, excHandler);
+  llvm::Value *finallyPrev =
+      builder()->CreateLoad(ptrTy, oldHandler, "prev.handler.finally");
+  builder()->CreateStore(finallyPrev, excHandler);
   builder()->CreateBr(endBB);
 
   // 异常路径：先把全局 handler 恢复为外层 handler。这样 catch 体内部
   // 再次 throw 时会正确传播，而不是跳回已经失效的当前 jmp_buf。
   func->insert(func->end(), catchBB);
   builder()->SetInsertPoint(catchBB);
-  builder()->CreateStore(prevHandler, excHandler);
+  // longjmp 返回后不能依赖跨 setjmp 的 SSA 值/寄存器，从栈槽重新加载。
+  llvm::Value *catchPrev =
+      builder()->CreateLoad(ptrTy, oldHandler, "prev.handler.catch");
+  builder()->CreateStore(catchPrev, excHandler);
 
   // 生成“没有 catch 匹配”时的向外传播代码。
   auto emitRethrow = [&]() {
@@ -8059,9 +8337,26 @@ llvm::Value *LLVMCodeGenerator::generateThrowStmt(
 // 的清理路径上不会误执行未进入分支中的 defer。
 llvm::Value *LLVMCodeGenerator::generateDeferStmt(
     std::unique_ptr<ast::DeferStmt> deferStmt) {
+  const ast::DeferStmt *deferNode = deferStmt.get();
   llvm::Function *func = builder()->GetInsertBlock()->getParent();
   llvm::IRBuilder<> entryBuilder(&func->getEntryBlock(),
                                  func->getEntryBlock().begin());
+  if (deferBodyGenerationDepth_ > 0 && !localDeferScopes_.empty()) {
+    llvm::AllocaInst *localFlag = entryBuilder.CreateAlloca(
+        llvm::Type::getInt1Ty(context()), nullptr, "defer.local");
+    entryBuilder.CreateStore(
+        llvm::ConstantInt::getFalse(context()), localFlag);
+    builder()->CreateStore(llvm::ConstantInt::getTrue(context()), localFlag);
+    LocalDeferEntry entry;
+    entry.flag = localFlag;
+    if (deferStmt->body) {
+      entry.stmt = std::move(deferStmt->body);
+    } else {
+      entry.expr = std::move(deferStmt->expr);
+    }
+    localDeferScopes_.back().push_back(std::move(entry));
+    return nullptr;
+  }
   llvm::AllocaInst *flag = entryBuilder.CreateAlloca(
       llvm::Type::getInt64Ty(context()), nullptr, "defer.count");
   entryBuilder.CreateStore(
@@ -8081,6 +8376,17 @@ llvm::Value *LLVMCodeGenerator::generateDeferStmt(
     deferStatements_.push_back(nullptr);
   }
   deferFlags_.push_back(flag);
+  // 共享清理链在函数末尾才生成 defer 体，这里快照注册点的词法绑定，
+  // 保证同名变量被后续声明遮蔽时仍解析到正确的内存。
+  deferBindings_.push_back(
+      std::make_shared<std::unordered_map<std::string, llvm::Value *>>(
+          namedValues_));
+  auto scopeRangeIt = deferScopeRanges_.find(deferNode);
+  if (scopeRangeIt != deferScopeRanges_.end()) {
+    deferSiteScopes_.push_back(scopeRangeIt->second);
+  } else {
+    deferSiteScopes_.push_back({-1, -1});
+  }
   deferSequence_.push_back(nextCleanupSequence_++);
   return nullptr;
 }
@@ -8140,6 +8446,20 @@ void LLVMCodeGenerator::emitSingleDefer(size_t i, bool consumeExpressions) {
   builder()->CreateCondBr(active, bodyBB, mergeBB);
 
   builder()->SetInsertPoint(bodyBB);
+  localDeferScopes_.emplace_back();
+  ++deferBodyGenerationDepth_;
+  // 共享清理链可能远在注册点之后生成：临时恢复注册点的词法绑定，
+  // 让 defer 体里的变量解析到注册时可见的那一份（当前绑定作为兜底，
+  // 以支持 defer 体引用稍后声明的变量）。
+  std::unordered_map<std::string, llvm::Value *> savedBindings;
+  bool bindingsSwapped = false;
+  if (i < deferBindings_.size() && deferBindings_[i]) {
+    savedBindings = namedValues_;
+    for (const auto &kv : *deferBindings_[i]) {
+      namedValues_[kv.first] = kv.second;
+    }
+    bindingsSwapped = true;
+  }
   if (deferExpr) {
     auto cloned = ast::cloneExprWithSubst(deferExpr.get(), {});
     if (cloned) {
@@ -8151,6 +8471,19 @@ void LLVMCodeGenerator::emitSingleDefer(size_t i, bool consumeExpressions) {
       generateStatement(std::move(cloned));
     }
   }
+  if (bindingsSwapped) {
+    namedValues_ = std::move(savedBindings);
+  }
+  std::vector<LocalDeferEntry> localEntries;
+  if (!localDeferScopes_.empty()) {
+    localEntries = std::move(localDeferScopes_.back());
+    localDeferScopes_.pop_back();
+  }
+  if (builder()->GetInsertBlock() &&
+      !builder()->GetInsertBlock()->getTerminator()) {
+    emitLocalDeferCleanup(localEntries);
+  }
+  --deferBodyGenerationDepth_;
   if (builder()->GetInsertBlock() &&
       !builder()->GetInsertBlock()->getTerminator()) {
     llvm::Value *currentCount = builder()->CreateLoad(
@@ -8163,6 +8496,61 @@ void LLVMCodeGenerator::emitSingleDefer(size_t i, bool consumeExpressions) {
     builder()->CreateBr(checkBB);
   }
   builder()->SetInsertPoint(mergeBB);
+}
+
+void LLVMCodeGenerator::emitLocalDeferCleanup(
+    std::vector<LocalDeferEntry> &entries) {
+  for (size_t i = entries.size(); i-- > 0;) {
+    LocalDeferEntry &entry = entries[i];
+    if (!entry.flag) {
+      continue;
+    }
+    llvm::Function *func = currentFunction_;
+    if (!func) {
+      continue;
+    }
+    llvm::BasicBlock *checkBB =
+        llvm::BasicBlock::Create(context(), "defer.local.check", func);
+    llvm::BasicBlock *bodyBB =
+        llvm::BasicBlock::Create(context(), "defer.local.then", func);
+    llvm::BasicBlock *mergeBB =
+        llvm::BasicBlock::Create(context(), "defer.local.cont", func);
+    builder()->CreateBr(checkBB);
+    builder()->SetInsertPoint(checkBB);
+    llvm::Value *active =
+        builder()->CreateLoad(llvm::Type::getInt1Ty(context()), entry.flag,
+                              "defer.local.active");
+    builder()->CreateCondBr(active, bodyBB, mergeBB);
+    builder()->SetInsertPoint(bodyBB);
+    builder()->CreateStore(
+        llvm::ConstantInt::getFalse(context()), entry.flag);
+    localDeferScopes_.emplace_back();
+    if (entry.expr) {
+      auto cloned = ast::cloneExprWithSubst(entry.expr.get(), {});
+      if (cloned) {
+        generateExpression(std::move(cloned));
+      }
+    } else if (entry.stmt) {
+      auto cloned = ast::cloneStmtWithSubst(entry.stmt.get(), {});
+      if (cloned) {
+        generateStatement(std::move(cloned));
+      }
+    }
+    std::vector<LocalDeferEntry> nestedEntries;
+    if (!localDeferScopes_.empty()) {
+      nestedEntries = std::move(localDeferScopes_.back());
+      localDeferScopes_.pop_back();
+    }
+    if (builder()->GetInsertBlock() &&
+        !builder()->GetInsertBlock()->getTerminator()) {
+      emitLocalDeferCleanup(nestedEntries);
+    }
+    if (builder()->GetInsertBlock() &&
+        !builder()->GetInsertBlock()->getTerminator()) {
+      builder()->CreateBr(mergeBB);
+    }
+    builder()->SetInsertPoint(mergeBB);
+  }
 }
 
 void LLVMCodeGenerator::registerDestructorForClassName(
@@ -8186,8 +8574,14 @@ void LLVMCodeGenerator::registerDestructorForClassName(
       llvm::Type::getInt1Ty(context()), nullptr, "dtor.flag");
   entryBuilder.CreateStore(llvm::ConstantInt::getFalse(context()), flag);
   builder()->CreateStore(llvm::ConstantInt::getTrue(context()), flag);
-  destructorEntries_.push_back(
-      {storage, dtorName, flag, nextCleanupSequence_++, nullptr, 0});
+  destructorEntries_.push_back({storage,
+                                dtorName,
+                                flag,
+                                nextCleanupSequence_++,
+                                nullptr,
+                                0,
+                                currentVarScope_.first,
+                                currentVarScope_.second});
 }
 
 void LLVMCodeGenerator::registerDestructorForArray(
@@ -8212,9 +8606,14 @@ void LLVMCodeGenerator::registerDestructorForArray(
       llvm::Type::getInt1Ty(context()), nullptr, "dtor.flag");
   entryBuilder.CreateStore(llvm::ConstantInt::getFalse(context()), flag);
   builder()->CreateStore(llvm::ConstantInt::getTrue(context()), flag);
-  destructorEntries_.push_back({storage, dtorName, flag,
-                                nextCleanupSequence_++, arrayType,
-                                elementCount});
+  destructorEntries_.push_back({storage,
+                                dtorName,
+                                flag,
+                                nextCleanupSequence_++,
+                                arrayType,
+                                elementCount,
+                                currentVarScope_.first,
+                                currentVarScope_.second});
 }
 
 void LLVMCodeGenerator::registerDestructorForType(
@@ -8350,6 +8749,150 @@ void LLVMCodeGenerator::emitCombinedCleanup(size_t deferStart,
     } else {
       emitSingleDestructor(--j);
     }
+  }
+}
+
+// ---- 共享清理块 ----
+// 旧实现把清理代码内联复制到每个出口（return/break/continue/…），
+// 代码量随“出口数 × 清理项数”膨胀。这里改为作用域树上的共享块：
+//   * 函数级：所有 return 与函数体正常落出共用一条 ret.cleanup 链；
+//   * 循环级：同一循环的所有 break / continue 各共用一个清理块。
+// 清理项本身仍由运行时 flag 保护，因此共享块与“在出口处按 LIFO 展开”
+// 语义等价，只是清理代码只生成一份。
+
+void LLVMCodeGenerator::beginCleanupFunction(llvm::Function *function) {
+  returnSlot_ = nullptr;
+  returnCleanupBB_ = nullptr;
+  returnExitBB_ = nullptr;
+  returnCleanupNeeded_ = false;
+  returnCleanupOwner_ = function;
+  suppressTopScopeCleanup_ = false;
+  loopCleanupFrames_.clear();
+  // 返回槽的类型必须取函数真实 ABI 返回类型：sret 函数声明为 void。
+  if (function && !function->getReturnType()->isVoidTy()) {
+    returnSlot_ = createEntryAlloca(function->getReturnType(), "ret.slot");
+  }
+}
+
+llvm::BasicBlock *LLVMCodeGenerator::getReturnCleanupBlock() {
+  if (!returnCleanupBB_) {
+    returnCleanupBB_ = llvm::BasicBlock::Create(context(), "ret.cleanup");
+    returnExitBB_ = llvm::BasicBlock::Create(context(), "ret.exit");
+  }
+  returnCleanupNeeded_ = true;
+  return returnCleanupBB_;
+}
+
+void LLVMCodeGenerator::restoreExceptionHandlers() {
+  if (exceptionHandlerStack_.empty()) {
+    return;
+  }
+  llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
+  auto *excHandler = getExceptionHandlerGlobal(module());
+  for (auto it = exceptionHandlerStack_.rbegin();
+       it != exceptionHandlerStack_.rend(); ++it) {
+    llvm::Value *prev =
+        builder()->CreateLoad(ptrTy, *it, "ret.prev.handler");
+    builder()->CreateStore(prev, excHandler);
+  }
+}
+
+void LLVMCodeGenerator::emitReturnThroughCleanup(llvm::Value *value,
+                                                 llvm::Type *returnType) {
+  llvm::Function *func = currentFunction_;
+  if (!func) {
+    return;
+  }
+  if (value && returnType && !returnType->isVoidTy()) {
+    if (!returnSlot_) {
+      returnSlot_ = createEntryAlloca(returnType, "ret.slot");
+    }
+    builder()->CreateStore(value, returnSlot_);
+  }
+
+  // 只有显式调用过 beginCleanupFunction 的函数才拥有共享清理链；
+  // 嵌套函数体（lambda）或独立生成的 getter/setter 退回内联清理。
+  if (returnCleanupOwner_ != func) {
+    emitCombinedCleanup(0, 0, false);
+    if (!returnType || returnType->isVoidTy()) {
+      builder()->CreateRetVoid();
+    } else {
+      builder()->CreateRet(value ? value
+                                 : llvm::Constant::getNullValue(returnType));
+    }
+    return;
+  }
+
+  builder()->CreateBr(getReturnCleanupBlock());
+  llvm::BasicBlock *deadBB =
+      llvm::BasicBlock::Create(context(), "afterret", func);
+  builder()->SetInsertPoint(deadBB);
+}
+
+bool LLVMCodeGenerator::finishCleanupFunction(llvm::Function *function,
+                                              llvm::BasicBlock *fallthroughBB,
+                                              llvm::Value *prevHandlerToRestore,
+                                              const std::function<void()> &beforeRet) {
+  if (!function) {
+    return false;
+  }
+  const bool hasCleanup =
+      !deferExpressions_.empty() || !destructorEntries_.empty();
+  if (!hasCleanup && !returnCleanupNeeded_) {
+    return false;
+  }
+  getReturnCleanupBlock();
+
+  // 正常落出路径同样汇入共享清理链。
+  if (fallthroughBB && !fallthroughBB->getTerminator()) {
+    builder()->SetInsertPoint(fallthroughBB);
+    builder()->CreateBr(returnCleanupBB_);
+  }
+
+  function->insert(function->end(), returnCleanupBB_);
+  builder()->SetInsertPoint(returnCleanupBB_);
+  emitCombinedCleanup(0, 0, true);
+  builder()->CreateBr(returnExitBB_);
+
+  function->insert(function->end(), returnExitBB_);
+  builder()->SetInsertPoint(returnExitBB_);
+  if (prevHandlerToRestore) {
+    builder()->CreateStore(prevHandlerToRestore,
+                           getExceptionHandlerGlobal(module()));
+  }
+  // 例如析构函数需要在 ret 之前销毁字段。
+  if (beforeRet) {
+    beforeRet();
+  }
+  // 以函数真实 ABI 返回类型为准（sret 函数声明为 void）。
+  llvm::Type *retTy = function->getReturnType();
+  if (retTy->isVoidTy()) {
+    builder()->CreateRetVoid();
+  } else {
+    if (!returnSlot_) {
+      returnSlot_ = createEntryAlloca(retTy, "ret.slot");
+    }
+    builder()->CreateRet(builder()->CreateLoad(retTy, returnSlot_, "ret.value"));
+  }
+  return true;
+}
+
+void LLVMCodeGenerator::materializeLoopCleanup(llvm::Function *function,
+                                               LoopCleanupFrame &frame) {
+  if (!function) {
+    return;
+  }
+  if (frame.breakCleanup) {
+    function->insert(function->end(), frame.breakCleanup);
+    builder()->SetInsertPoint(frame.breakCleanup);
+    emitCombinedCleanup(frame.deferMarker, frame.dtorMarker, false);
+    builder()->CreateBr(frame.breakTarget);
+  }
+  if (frame.continueCleanup) {
+    function->insert(function->end(), frame.continueCleanup);
+    builder()->SetInsertPoint(frame.continueCleanup);
+    emitCombinedCleanup(frame.deferMarker, frame.dtorMarker, false);
+    builder()->CreateBr(frame.continueTarget);
   }
 }
 
@@ -8630,6 +9173,7 @@ llvm::Value *LLVMCodeGenerator::generateExtensionMemberFunction(
   referenceValues_.clear();
   referencePointeeTypes_.clear();
   deferExpressions_.clear();
+  deferSiteScopes_.clear();
   deferFlags_.clear();
   deferSequence_.clear();
   nextCleanupSequence_ = 0;
@@ -8641,6 +9185,8 @@ llvm::Value *LLVMCodeGenerator::generateExtensionMemberFunction(
   deferStatements_.clear();
   deferScopeMarkers_.clear();
   loopDeferMarkers_.clear();
+  deferBindings_.clear();
+  beginCleanupFunction(function);
 
   auto argIt = function->args().begin();
   llvm::Value *selfArg = &(*argIt++);
@@ -8674,23 +9220,20 @@ llvm::Value *LLVMCodeGenerator::generateExtensionMemberFunction(
   }
 
   if (auto *stmt = dynamic_cast<ast::Statement *>(funcDecl->body.get())) {
+    // 函数体顶层块的落出清理由收尾的共享链统一负责。
+    suppressTopScopeCleanup_ = true;
     generateStatement(std::unique_ptr<ast::Statement>(
         static_cast<ast::Statement *>(funcDecl->body.release())));
+    suppressTopScopeCleanup_ = false;
     if (!function->empty()) {
-      llvm::BasicBlock *lastBlock = &function->back();
-      if (!lastBlock->getTerminator()) {
-        builder()->SetInsertPoint(lastBlock);
-        emitCombinedCleanup(0, 0, true);
-        deferExpressions_.clear();
-        deferFlags_.clear();
-  deferSequence_.clear();
-  nextCleanupSequence_ = 0;
-  labelScopeDepths_.clear();
-  destructorEntries_.clear();
-  destructorScopeMarkers_.clear();
-  loopDestructorMarkers_.clear();
-  tryCleanupMarkers_.clear();
-  deferStatements_.clear();
+      llvm::BasicBlock *lastBlock = builder()->GetInsertBlock();
+      if (!lastBlock) {
+        lastBlock = &function->back();
+      }
+      builder()->SetInsertPoint(lastBlock);
+      const bool exitEmitted =
+          finishCleanupFunction(function, lastBlock, nullptr);
+      if (!exitEmitted && !lastBlock->getTerminator()) {
         if (returnType->isVoidTy()) {
           builder()->CreateRetVoid();
         } else {
@@ -8702,6 +9245,7 @@ llvm::Value *LLVMCodeGenerator::generateExtensionMemberFunction(
 
   currentFunction_ = prevFunction;
   deferExpressions_.clear();
+  deferSiteScopes_.clear();
   deferFlags_.clear();
   deferSequence_.clear();
   nextCleanupSequence_ = 0;
@@ -8713,6 +9257,8 @@ llvm::Value *LLVMCodeGenerator::generateExtensionMemberFunction(
   deferStatements_.clear();
   deferScopeMarkers_.clear();
   loopDeferMarkers_.clear();
+  deferBindings_.clear();
+  loopCleanupFrames_.clear();
   return function;
 }
 
@@ -9021,17 +9567,71 @@ llvm::Value *LLVMCodeGenerator::generateAwaitExpr(
 llvm::Value *
 LLVMCodeGenerator::generateGotoStmt(std::unique_ptr<ast::GotoStmt> gotoStmt) {
   if (!gotoStmt->label.empty()) {
-    auto depthIt = labelScopeDepths_.find(gotoStmt->label);
-    int currentDepth = static_cast<int>(deferScopeMarkers_.size());
-    if (depthIt != labelScopeDepths_.end() &&
-        depthIt->second < currentDepth) {
-      size_t targetDepth = static_cast<size_t>(depthIt->second);
-      size_t deferStart = targetDepth < deferScopeMarkers_.size()
-                              ? deferScopeMarkers_[targetDepth]
-                              : deferExpressions_.size();
-      size_t dtorStart = targetDepth < destructorScopeMarkers_.size()
-                             ? destructorScopeMarkers_[targetDepth]
-                             : destructorEntries_.size();
+    size_t deferStart = deferExpressions_.size();
+    size_t dtorStart = destructorEntries_.size();
+    bool needCleanup = false;
+    auto pathIt = labelScopeDepths_.find(gotoStmt->label);
+    if (pathIt != labelScopeDepths_.end()) {
+      const auto &targetPath = pathIt->second;
+      size_t common = 0;
+      while (common < targetPath.size() &&
+             common < activeScopeIds_.size() &&
+             targetPath[common] == activeScopeIds_[common]) {
+        ++common;
+      }
+      // 从当前作用域栈弹到与目标 label 的最近公共祖先，清理所有被离开的作用域。
+      if (common < activeScopeIds_.size() &&
+          common < deferScopeMarkers_.size()) {
+        deferStart = deferScopeMarkers_[common];
+        dtorStart = common < destructorScopeMarkers_.size()
+                        ? destructorScopeMarkers_[common]
+                        : destructorEntries_.size();
+        needCleanup = true;
+      }
+    }
+    // 同一块内回跳到 defer 之前时，作用域路径相同但已离开该 defer 的作用域：
+    // 按词法位置找出被离开的 defer 后缀，在 goto 点立即清理（C26 时机）。
+    auto gotoPosIt = gotoPositions_.find(gotoStmt.get());
+    auto targetPosIt = labelPositions_.find(gotoStmt->label);
+    if (gotoPosIt != gotoPositions_.end() &&
+        targetPosIt != labelPositions_.end()) {
+      const int sourcePos = gotoPosIt->second;
+      const int targetPos = targetPosIt->second;
+      const size_t siteCount =
+          std::min(deferExpressions_.size(), deferSiteScopes_.size());
+      for (size_t i = 0; i < siteCount; ++i) {
+        const auto &range = deferSiteScopes_[i];
+        if (range.first < 0) {
+          continue;
+        }
+        const bool sourceInScope =
+            sourcePos >= range.first && sourcePos < range.second;
+        const bool targetInScope =
+            targetPos >= range.first && targetPos < range.second;
+        if (sourceInScope && !targetInScope && i < deferStart) {
+          deferStart = i;
+          needCleanup = true;
+        }
+      }
+      // 析构项同样按词法作用域区间判断：回跳离开其作用域时在 goto 点清理。
+      for (size_t i = 0; i < destructorEntries_.size(); ++i) {
+        const auto &entry = destructorEntries_[i];
+        if (entry.scopeStart < 0) {
+          continue;
+        }
+        const bool sourceInScope = sourcePos >= entry.scopeStart &&
+                                   sourcePos < entry.scopeEnd;
+        const bool targetInScope = targetPos >= entry.scopeStart &&
+                                   targetPos < entry.scopeEnd;
+        if (sourceInScope && !targetInScope && i < dtorStart) {
+          dtorStart = i;
+          needCleanup = true;
+        }
+      }
+    }
+    if (needCleanup &&
+        (deferStart < deferExpressions_.size() ||
+         dtorStart < destructorEntries_.size())) {
       emitCombinedCleanup(deferStart, dtorStart, false);
     }
     auto it = labelBlocks_.find(gotoStmt->label);

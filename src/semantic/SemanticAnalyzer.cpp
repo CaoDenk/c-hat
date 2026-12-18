@@ -1031,6 +1031,7 @@ void SemanticAnalyzer::analyzeFunctionDecl(
   if (analyzeBody && funcDecl->body) {
     if (auto *stmt = dynamic_cast<ast::Statement *>(funcDecl->body.get())) {
       analyzeStatement(stmt, currentClassType);
+      checkDeferJumps(stmt);
     }
   }
 
@@ -3478,8 +3479,12 @@ SemanticAnalyzer::analyzeThrowStmt(ast::ThrowStmt *throwStmt) {
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeDeferStmt(ast::DeferStmt *deferStmt) {
   if (deferStmt->body) {
-    if (containsDeferControlFlow(deferStmt->body.get())) {
-      error("defer body cannot contain return/break/continue",
+    std::unordered_set<std::string> labelsInDefer;
+    collectDeferLocalLabels(deferStmt->body.get(), labelsInDefer);
+    if (containsDeferControlFlow(deferStmt->body.get(), 0, 0,
+                                 labelsInDefer)) {
+      error("defer body cannot contain control flow that exits the deferred "
+            "block (return/break/continue/goto/throw)",
             *deferStmt);
     }
     symbolTable.enterScope();
@@ -7056,63 +7061,289 @@ std::shared_ptr<types::Type> SemanticAnalyzer::instantiateTemplateType(
 }
 
 // 检测 defer 体内是否包含不允许的控制流。
-bool SemanticAnalyzer::containsDeferControlFlow(ast::Statement *stmt) {
+// 检测 defer 体内是否包含逃出 deferred block 的控制转移。
+// C26 TS 25755 只禁止 "exit S"：defer 体内自己循环里的 break/continue
+// 不逃出 S，合法；嵌套 defer 由嵌套节点自己的 analyzeDeferStmt 检查。
+bool SemanticAnalyzer::containsDeferControlFlow(
+    ast::Statement *stmt, int loopDepth, int tryDepth,
+    const std::unordered_set<std::string> &labelsInDefer) {
   if (!stmt) {
     return false;
   }
-  switch (stmt->getType()) {
-  case ast::NodeType::ReturnStmt:
-  case ast::NodeType::BreakStmt:
-  case ast::NodeType::ContinueStmt:
+  if (dynamic_cast<ast::ReturnStmt *>(stmt)) {
     return true;
-  case ast::NodeType::CompoundStmt: {
-    auto *compound = static_cast<ast::CompoundStmt *>(stmt);
+  }
+  if (dynamic_cast<ast::BreakStmt *>(stmt) ||
+      dynamic_cast<ast::ContinueStmt *>(stmt)) {
+    return loopDepth == 0;
+  }
+  if (auto *gotoStmt = dynamic_cast<ast::GotoStmt *>(stmt)) {
+    return labelsInDefer.find(gotoStmt->label) == labelsInDefer.end();
+  }
+  if (dynamic_cast<ast::ThrowStmt *>(stmt)) {
+    // 只有在 defer 体内自身 try 的保护范围内抛出才不逃出 S。
+    return tryDepth == 0;
+  }
+  if (dynamic_cast<ast::DeferStmt *>(stmt)) {
+    return false;
+  }
+  if (auto *compound = dynamic_cast<ast::CompoundStmt *>(stmt)) {
     for (auto &node : compound->statements) {
       if (auto *child = dynamic_cast<ast::Statement *>(node.get())) {
-        if (containsDeferControlFlow(child)) {
+        if (containsDeferControlFlow(child, loopDepth, tryDepth,
+                                     labelsInDefer)) {
           return true;
         }
       }
     }
     return false;
   }
-  case ast::NodeType::IfStmt: {
-    auto *ifStmt = static_cast<ast::IfStmt *>(stmt);
-    return containsDeferControlFlow(ifStmt->thenBranch.get()) ||
-           containsDeferControlFlow(ifStmt->elseBranch.get());
+  if (auto *ifStmt = dynamic_cast<ast::IfStmt *>(stmt)) {
+    return containsDeferControlFlow(ifStmt->thenBranch.get(), loopDepth,
+                                    tryDepth, labelsInDefer) ||
+           containsDeferControlFlow(ifStmt->elseBranch.get(), loopDepth,
+                                    tryDepth, labelsInDefer);
   }
-  case ast::NodeType::WhileStmt:
-    return containsDeferControlFlow(
-        static_cast<ast::WhileStmt *>(stmt)->body.get());
-  case ast::NodeType::DoWhileStmt:
-    return containsDeferControlFlow(
-        static_cast<ast::DoWhileStmt *>(stmt)->body.get());
-  case ast::NodeType::ForStmt:
-    return containsDeferControlFlow(
-        static_cast<ast::ForStmt *>(stmt)->body.get());
-  case ast::NodeType::TryStmt: {
-    auto *tryStmt = static_cast<ast::TryStmt *>(stmt);
-    if (containsDeferControlFlow(tryStmt->tryBlock.get())) {
+  if (auto *whileStmt = dynamic_cast<ast::WhileStmt *>(stmt)) {
+    return containsDeferControlFlow(whileStmt->body.get(), loopDepth + 1,
+                                    tryDepth, labelsInDefer);
+  }
+  if (auto *doWhile = dynamic_cast<ast::DoWhileStmt *>(stmt)) {
+    return containsDeferControlFlow(doWhile->body.get(), loopDepth + 1,
+                                    tryDepth, labelsInDefer);
+  }
+  if (auto *forStmt = dynamic_cast<ast::ForStmt *>(stmt)) {
+    return containsDeferControlFlow(forStmt->body.get(), loopDepth + 1,
+                                    tryDepth, labelsInDefer);
+  }
+  if (auto *tryStmt = dynamic_cast<ast::TryStmt *>(stmt)) {
+    if (containsDeferControlFlow(tryStmt->tryBlock.get(), loopDepth,
+                                 tryDepth + 1, labelsInDefer)) {
       return true;
     }
     for (const auto &catchStmt : tryStmt->catchStmts) {
-      if (catchStmt && containsDeferControlFlow(catchStmt->body.get())) {
+      if (catchStmt && containsDeferControlFlow(catchStmt->body.get(),
+                                                 loopDepth, tryDepth,
+                                                 labelsInDefer)) {
         return true;
       }
     }
     return false;
   }
-  case ast::NodeType::MatchStmt: {
-    auto *matchStmt = static_cast<ast::MatchStmt *>(stmt);
+  if (auto *catchStmt = dynamic_cast<ast::CatchStmt *>(stmt)) {
+    return containsDeferControlFlow(catchStmt->body.get(), loopDepth,
+                                    tryDepth, labelsInDefer);
+  }
+  if (auto *matchStmt = dynamic_cast<ast::MatchStmt *>(stmt)) {
     for (const auto &arm : matchStmt->arms) {
-      if (arm && containsDeferControlFlow(arm->body.get())) {
+      if (arm && containsDeferControlFlow(arm->body.get(), loopDepth,
+                                          tryDepth, labelsInDefer)) {
         return true;
       }
     }
     return false;
   }
-  default:
-    return false;
+  return false;
+}
+
+void SemanticAnalyzer::collectDeferLocalLabels(
+    ast::Statement *stmt, std::unordered_set<std::string> &labels) {
+  if (!stmt) {
+    return;
+  }
+  if (auto *labelStmt = dynamic_cast<ast::LabelStmt *>(stmt)) {
+    labels.insert(labelStmt->label);
+    return;
+  }
+  if (dynamic_cast<ast::DeferStmt *>(stmt)) {
+    // 嵌套 defer 的标签属于嵌套的 deferred block。
+    return;
+  }
+  if (auto *compound = dynamic_cast<ast::CompoundStmt *>(stmt)) {
+    for (auto &node : compound->statements) {
+      collectDeferLocalLabels(dynamic_cast<ast::Statement *>(node.get()),
+                              labels);
+    }
+  } else if (auto *ifStmt = dynamic_cast<ast::IfStmt *>(stmt)) {
+    collectDeferLocalLabels(ifStmt->thenBranch.get(), labels);
+    collectDeferLocalLabels(ifStmt->elseBranch.get(), labels);
+  } else if (auto *whileStmt = dynamic_cast<ast::WhileStmt *>(stmt)) {
+    collectDeferLocalLabels(whileStmt->body.get(), labels);
+  } else if (auto *doWhile = dynamic_cast<ast::DoWhileStmt *>(stmt)) {
+    collectDeferLocalLabels(doWhile->body.get(), labels);
+  } else if (auto *forStmt = dynamic_cast<ast::ForStmt *>(stmt)) {
+    collectDeferLocalLabels(forStmt->body.get(), labels);
+  } else if (auto *tryStmt = dynamic_cast<ast::TryStmt *>(stmt)) {
+    collectDeferLocalLabels(tryStmt->tryBlock.get(), labels);
+    for (const auto &catchStmt : tryStmt->catchStmts) {
+      if (catchStmt) {
+        collectDeferLocalLabels(catchStmt->body.get(), labels);
+      }
+    }
+  } else if (auto *catchStmt = dynamic_cast<ast::CatchStmt *>(stmt)) {
+    collectDeferLocalLabels(catchStmt->body.get(), labels);
+  } else if (auto *matchStmt = dynamic_cast<ast::MatchStmt *>(stmt)) {
+    for (const auto &arm : matchStmt->arms) {
+      if (arm) {
+        collectDeferLocalLabels(arm->body.get(), labels);
+      }
+    }
+  }
+}
+
+// 检查 goto 跳入 defer 语句体或其作用域（C26 TS 25755 constraints）。
+// 作用域按前序位置区间近似：
+//   D 的语句体区间 [bodyStart, bodyEnd)
+//   D 的作用域区间 [bodyEnd, enclosingBlockEnd)
+void SemanticAnalyzer::checkDeferJumps(ast::Statement *body) {
+  if (!body) {
+    return;
+  }
+  struct DeferScope {
+    const ast::DeferStmt *node = nullptr;
+    int bodyStart = 0;
+    int bodyEnd = 0;
+    int scopeStart = 0;
+    int scopeEnd = -1;
+  };
+  struct LabelPos {
+    int pos = 0;
+    const ast::LabelStmt *node = nullptr;
+  };
+  struct GotoPos {
+    int pos = 0;
+    std::string label;
+    const ast::GotoStmt *node = nullptr;
+  };
+  struct BlockFrame {
+    int end = -1;
+    std::vector<size_t> defers;
+  };
+
+  int counter = 0;
+  std::vector<DeferScope> defers;
+  std::unordered_map<std::string, LabelPos> labels;
+  std::vector<GotoPos> gotos;
+  std::vector<BlockFrame> frames;
+
+  auto visit = [&](auto &&self, ast::Statement *stmt) -> void {
+    if (!stmt) {
+      return;
+    }
+    const int pos = counter++;
+
+    if (auto *labelStmt = dynamic_cast<ast::LabelStmt *>(stmt)) {
+      labels[labelStmt->label] = {pos, labelStmt};
+      return;
+    }
+    if (auto *gotoStmt = dynamic_cast<ast::GotoStmt *>(stmt)) {
+      gotos.push_back({pos, gotoStmt->label, gotoStmt});
+      return;
+    }
+    if (auto *deferStmt = dynamic_cast<ast::DeferStmt *>(stmt)) {
+      DeferScope info;
+      info.node = deferStmt;
+      info.bodyStart = pos;
+      if (deferStmt->body) {
+        self(self, deferStmt->body.get());
+      }
+      info.bodyEnd = counter;
+      info.scopeStart = counter;
+      info.scopeEnd = counter;
+      const size_t index = defers.size();
+      defers.push_back(info);
+      if (!frames.empty()) {
+        frames.back().defers.push_back(index);
+      }
+      return;
+    }
+    if (auto *compound = dynamic_cast<ast::CompoundStmt *>(stmt)) {
+      frames.push_back({});
+      for (auto &node : compound->statements) {
+        if (auto *child = dynamic_cast<ast::Statement *>(node.get())) {
+          self(self, child);
+        }
+      }
+      BlockFrame frame = std::move(frames.back());
+      frames.pop_back();
+      frame.end = counter;
+      for (size_t index : frame.defers) {
+        if (index < defers.size()) {
+          defers[index].scopeEnd = frame.end;
+        }
+      }
+      return;
+    }
+    if (auto *ifStmt = dynamic_cast<ast::IfStmt *>(stmt)) {
+      self(self, ifStmt->thenBranch.get());
+      self(self, ifStmt->elseBranch.get());
+      return;
+    }
+    if (auto *whileStmt = dynamic_cast<ast::WhileStmt *>(stmt)) {
+      self(self, whileStmt->body.get());
+      return;
+    }
+    if (auto *doWhile = dynamic_cast<ast::DoWhileStmt *>(stmt)) {
+      self(self, doWhile->body.get());
+      return;
+    }
+    if (auto *forStmt = dynamic_cast<ast::ForStmt *>(stmt)) {
+      self(self, forStmt->body.get());
+      return;
+    }
+    if (auto *tryStmt = dynamic_cast<ast::TryStmt *>(stmt)) {
+      self(self, tryStmt->tryBlock.get());
+      for (const auto &catchStmt : tryStmt->catchStmts) {
+        if (catchStmt) {
+          self(self, catchStmt->body.get());
+        }
+      }
+      return;
+    }
+    if (auto *catchStmt = dynamic_cast<ast::CatchStmt *>(stmt)) {
+      self(self, catchStmt->body.get());
+      return;
+    }
+    if (auto *matchStmt = dynamic_cast<ast::MatchStmt *>(stmt)) {
+      for (const auto &arm : matchStmt->arms) {
+        if (arm) {
+          self(self, arm->body.get());
+        }
+      }
+      return;
+    }
+  };
+
+  visit(visit, body);
+
+  for (const auto &jump : gotos) {
+    auto labelIt = labels.find(jump.label);
+    if (labelIt == labels.end()) {
+      continue;
+    }
+    const int sourcePos = jump.pos;
+    const int targetPos = labelIt->second.pos;
+    for (const auto &d : defers) {
+      const bool sourceInBody =
+          sourcePos >= d.bodyStart && sourcePos < d.bodyEnd;
+      const bool targetInBody =
+          targetPos >= d.bodyStart && targetPos < d.bodyEnd;
+      if (targetInBody && !sourceInBody) {
+        error("goto cannot jump into a defer statement", *jump.node);
+        break;
+      }
+      if (d.scopeEnd >= 0) {
+        const bool sourceInScope =
+            sourcePos >= d.scopeStart && sourcePos < d.scopeEnd;
+        const bool targetInScope =
+            targetPos >= d.scopeStart && targetPos < d.scopeEnd;
+        if (targetInScope && !sourceInScope) {
+          error("goto cannot jump into the scope of a defer statement",
+                *jump.node);
+          break;
+        }
+      }
+    }
   }
 }
 

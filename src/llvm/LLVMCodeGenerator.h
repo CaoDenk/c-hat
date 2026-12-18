@@ -8,6 +8,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -148,9 +149,44 @@ private:
   void emitDestructorCleanup(bool consumeEntries);
   void emitDestructorCleanupFrom(size_t startIndex, bool consumeEntries);
   void emitSingleDefer(size_t index, bool consumeExpressions);
+  // defer 体内部的嵌套 defer 是 deferred block 自己的局部清理项，
+  // 不进入函数级 defer 列表，在所在块结束时按 LIFO 执行。
+  struct LocalDeferEntry {
+    std::unique_ptr<ast::Expression> expr;
+    std::unique_ptr<ast::Statement> stmt;
+    llvm::AllocaInst *flag = nullptr;
+  };
+  void emitLocalDeferCleanup(std::vector<LocalDeferEntry> &entries);
   void emitSingleDestructor(size_t index);
   void emitCombinedCleanup(size_t deferStart, size_t destructorStart,
                            bool consumeExpressions);
+
+  // ---- 共享清理块 ----
+  // 每个函数只生成一条 return 清理链：所有 return 与函数体正常落出都
+  // 跳到同一组块，避免 O(出口 × 清理项) 的重复展开。
+  void beginCleanupFunction(llvm::Function *function);
+  llvm::BasicBlock *getReturnCleanupBlock();
+  bool finishCleanupFunction(llvm::Function *function,
+                             llvm::BasicBlock *fallthroughBB,
+                             llvm::Value *prevHandlerToRestore,
+                             const std::function<void()> &beforeRet = nullptr);
+  // 把返回值写入返回槽并跳到共享清理链；值为空表示 void / sret 已写槽。
+  void emitReturnThroughCleanup(llvm::Value *value, llvm::Type *returnType);
+  // 循环出口共享清理块：break/continue 跳到这些块，块内容在循环体
+  // 生成完之后一次性补齐。
+  struct LoopCleanupFrame {
+    llvm::BasicBlock *breakCleanup = nullptr;
+    llvm::BasicBlock *continueCleanup = nullptr;
+    llvm::BasicBlock *breakTarget = nullptr;
+    llvm::BasicBlock *continueTarget = nullptr;
+    size_t deferMarker = 0;
+    size_t dtorMarker = 0;
+  };
+  void materializeLoopCleanup(llvm::Function *function,
+                              LoopCleanupFrame &frame);
+  // 恢复 return 处的全局异常 handler（离开 try/函数时调用）。
+  void restoreExceptionHandlers();
+
   void maybeRegisterDestructor(ast::VariableDecl *varDecl,
                                llvm::Value *storage);
   void registerDestructorForType(llvm::Value *storage,
@@ -174,6 +210,9 @@ private:
   llvm::Value *
   generateMatchStmt(std::unique_ptr<ast::MatchStmt> matchStmt); // 异常处理
   llvm::Value *generateTryStmt(std::unique_ptr<ast::TryStmt> tryStmt);
+  // 统一生成 setjmp 调用（Windows x64 需显式传入隐藏的 Frame 参数）。
+  llvm::CallInst *emitSetjmpCall(llvm::Value *jmpBuf,
+                                 const llvm::Twine &name);
   llvm::Value *generateThrowStmt(std::unique_ptr<ast::ThrowStmt> throwStmt);
   void checkExceptionAfterCall();
 
@@ -285,10 +324,44 @@ private:
   const c_hat::semantic::SemanticModel *semanticModel_ = nullptr;
   std::vector<std::unique_ptr<ast::Expression>> deferExpressions_;
   std::vector<std::unique_ptr<ast::Statement>> deferStatements_;
+  // 与 deferExpressions_ 平行：每个 defer 的词法作用域区间 [start, end)。
+  std::vector<std::pair<int, int>> deferSiteScopes_;
+  // defer 作用域定位数据，用于 goto 退出 defer 时的 C26 时机清理。
+  std::unordered_map<const ast::GotoStmt *, int> gotoPositions_;
+  std::unordered_map<std::string, int> labelPositions_;
+  std::unordered_map<const ast::DeferStmt *, std::pair<int, int>> deferScopeRanges_;
   // 与 deferExpressions_ 平行：每个 defer 是否在运行时真正注册过。
   std::vector<llvm::AllocaInst *> deferFlags_;
+  // 正在生成 defer 体时，嵌套 defer 注册到当前局部作用域栈，不污染函数级列表。
+  int deferBodyGenerationDepth_ = 0;
+  std::vector<std::vector<LocalDeferEntry>> localDeferScopes_;
   // 每个词法块在 deferExpressions_ 中的起始位置；块退出时只执行本层 defer。
   std::vector<size_t> deferScopeMarkers_;
+  // 与 deferScopeMarkers_ 平行：当前活跃词法作用域的 ID（用于 goto 清理路径）。
+  std::vector<int> activeScopeIds_;
+  std::unordered_map<const ast::Statement *, int> scopeIdMap_;
+  int nextScopeId_ = 0;
+  // 函数体是否是块语句：块本身在正常落出时已执行本层清理，函数收尾无需再展开一份。
+  bool functionBodyIsCompound_ = false;
+
+  // ---- 共享清理块状态 ----
+  // 当前函数的返回值槽：所有 return 先写槽，再由统一出口 load 后 ret。
+  llvm::AllocaInst *returnSlot_ = nullptr;
+  // 共享的 return 清理链：ret.cleanup（执行全部清理项）→ ret.exit（ret）。
+  llvm::BasicBlock *returnCleanupBB_ = nullptr;
+  llvm::BasicBlock *returnExitBB_ = nullptr;
+  bool returnCleanupNeeded_ = false;
+  // 创建共享清理链时所属的函数，用于识别嵌套函数体（lambda）。
+  llvm::Function *returnCleanupOwner_ = nullptr;
+  // 生成函数体顶层块时抑制其落出清理：该层由函数收尾的共享链统一负责。
+  bool suppressTopScopeCleanup_ = false;
+  // 与 breakTargets_ 平行：每层循环的共享 break/continue 清理块。
+  std::vector<LoopCleanupFrame> loopCleanupFrames_;
+  // 与 deferExpressions_ 平行：注册该 defer 时的词法绑定快照。
+  // 共享清理链在函数末尾才生成 defer 体，必须按注册点的绑定解析变量，
+  // 否则同名变量被后续声明遮蔽时会解析到错误的内存。
+  std::vector<std::shared_ptr<std::unordered_map<std::string, llvm::Value *>>>
+      deferBindings_;
   struct DestructorEntry {
     llvm::Value *storage = nullptr;
     std::string functionName;
@@ -296,8 +369,13 @@ private:
     size_t sequence = 0;
     llvm::ArrayType *arrayType = nullptr;
     size_t elementCount = 0;
+    int scopeStart = -1;
+    int scopeEnd = -1;
   };
   std::vector<DestructorEntry> destructorEntries_;
+  std::pair<int, int> currentVarScope_{-1, -1};
+  std::unordered_map<const ast::VariableStmt *, std::pair<int, int>>
+      variableScopeRanges_;
   std::vector<size_t> destructorScopeMarkers_;
   std::vector<size_t> deferSequence_;
   size_t nextCleanupSequence_ = 0;
@@ -308,7 +386,7 @@ private:
   };
   std::vector<TryCleanupMarker> tryCleanupMarkers_;
   std::unordered_map<std::string, std::vector<bool>> functionOutParams_;
-  std::unordered_map<std::string, int> labelScopeDepths_;
+  std::unordered_map<std::string, std::vector<int>> labelScopeDepths_;
   // 与 breakTargets_ 平行：break/continue 跳出循环体时要清理的 defer 起点。
   std::vector<size_t> loopDeferMarkers_;
   // 每层 try 保存的“上一层 handler”地址；return 时用于恢复全局 handler。

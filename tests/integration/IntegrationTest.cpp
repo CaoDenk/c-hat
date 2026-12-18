@@ -642,6 +642,10 @@ TEST_CASE("Integration: unified cleanup order", "[integration][raii][defer]") {
       "}\n") == 32);
 }
 
+#ifndef _WIN32
+// gettimeofday 是 POSIX 接口，Windows CRT 未导出同名符号，JIT 无法解析。
+// Windows 下的 out 参数/结构体传址已由后续 "Integration: out parameters"
+// 等用例覆盖。
 TEST_CASE("Integration: FFI out reference", "[integration][ffi][out]") {
   REQUIRE(compileAndRun(
       "struct Timeval { long tv_sec; long tv_usec; }\n"
@@ -653,6 +657,7 @@ TEST_CASE("Integration: FFI out reference", "[integration][ffi][out]") {
       "    return 0;\n"
       "}\n") == 42);
 }
+#endif
 
 TEST_CASE("Integration: out parameters", "[integration][out]") {
   REQUIRE(compileAndRun(
@@ -1659,6 +1664,120 @@ TEST_CASE("Integration: block-scoped defer", "[integration][defer]") {
       "    var x = f(b);\n"
       "    return b->value + x;\n"
       "}\n") == 7);
+}
+
+TEST_CASE("Integration: nested defer recursive LIFO", "[integration][defer]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; Box(int v) { value = v; } }\n"
+      "func f(Box^ b) -> void {\n"
+      "    defer {\n"
+      "        defer b->value = b->value * 10 + 1;\n"
+      "        b->value = b->value * 10 + 2;\n"
+      "    }\n"
+      "    b->value = 3;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box(0);\n"
+      "    f(b);\n"
+      "    return b->value;\n"
+      "}\n") == 321);
+}
+
+TEST_CASE("Integration: defer bare substatement scopes", "[integration][defer]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    {\n"
+      "        if (true) defer r = r + 1;\n"
+      "        r = 10;\n"
+      "    }\n"
+      "    return r;\n"
+      "}\n") == 10);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    foreach (var i : 0..3)\n"
+      "        defer r = r + 1;\n"
+      "    return r + 39;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: goto sibling block defer cleanup", "[integration][goto][defer]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; Box(int v) { value = v; } }\n"
+      "func f(Box^ b) -> void {\n"
+      "    {\n"
+      "        defer b->value = b->value + 1;\n"
+      "        goto done;\n"
+      "    }\n"
+      "    {\n"
+      "    done:\n"
+      "        b->value = b->value * 10;\n"
+      "    }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box(1);\n"
+      "    f(b);\n"
+      "    return b->value;\n"
+      "}\n") == 20);
+}
+
+TEST_CASE("Integration: goto backward defer timing", "[integration][goto][defer]") {
+  REQUIRE(compileAndRun(
+      "class Box { int value; Box(int v) { value = v; } }\n"
+      "func f(Box^ b) -> void {\n"
+      "    var i = 0;\n"
+      "start:\n"
+      "    i = i + 1;\n"
+      "    defer b->value = b->value * 10 + i;\n"
+      "    if (i < 3) goto start;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box(0);\n"
+      "    f(b);\n"
+      "    return b->value;\n"
+      "}\n") == 123);
+}
+
+TEST_CASE("Integration: goto backward destructor timing", "[integration][goto]") {
+  REQUIRE(compileAndRun(
+      "class Box {\n"
+      "    int value;\n"
+      "}\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = p->value * 10 + 7; }\n"
+      "}\n"
+      "func f(Box^ p) -> void {\n"
+      "    var i = 0;\n"
+      "start:\n"
+      "    i = i + 1;\n"
+      "    C c = C(p);\n"
+      "    if (i < 3) goto start;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    f(b);\n"
+      "    return b->value;\n"
+      "}\n") == 777);
+}
+
+TEST_CASE("Integration: defer scope constraints rejected", "[integration][defer]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    goto target;\n"
+      "    defer { var x = 1; }\n"
+      "target:\n"
+      "    return 0;\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    defer { return 0; }\n"
+      "    return 1;\n"
+      "}\n") == -2);
 }
 
 TEST_CASE("Integration: defer unwinds intermediate frames", "[integration][exception][defer]") {

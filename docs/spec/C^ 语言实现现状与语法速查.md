@@ -345,7 +345,7 @@ extern "C" {
 
 | 功能 | 现状 |
 |---|---|
-| `defer` | 已按块级作用域执行；正常退出、return、throw、break、continue、goto 跳出块时执行本层 defer；支持 `defer expr;` 与 `defer { ... }`；同块 goto 回跳按动态注册次数执行；defer 体内禁止 return/break/continue |
+| `defer` | 块级作用域，语义以 C26 defer TS 25755 为基线：正常退出、return、throw、break、continue、goto 跳出块时执行本层 defer；支持 `defer expr;`、`defer { ... }` 与嵌套 defer（在 deferred block 结束时递归 LIFO）；defer 体内禁止逃出 deferred block 的 return/break/continue/goto/throw，但允许 defer 内部循环自己的 break/continue；禁止 goto 跳入 defer 语句体或其后作用域；if/循环/match 的无花括号子语句按独立块处理；goto 清理按作用域栈 LCA 计算（兄弟块跳转正确清理）；同块 goto 回跳到 defer 之前按词法位置区间识别被离开的 defer 并在 goto 点立即执行，符合 C26 时机（清理代码已按作用域树共享为 `ret.cleanup` 与每层循环的 `loop.*.cleanup`） |
 | `out T&` | 已实现标量/固定数组/POD struct/普通 class、带析构对象、late let 首次初始化及 return 路径检查；FFI out 待扩展 |
 | `[value; N]` | 已实现整数字面量 N、标量/指针元素；编译期常量与复杂元素待扩展 |
 | `late` 数组整体赋值 | 已实现：整体赋值/批量初始化后可用；逐元素写入仍报未初始化 |
@@ -402,19 +402,28 @@ extern "C" {
 ### 异常实现限制（v1）
 
 - 当前用 `setjmp` / `longjmp` 传播异常，不是文档里描述的零开销表驱动模型。
+- Windows x64 的 UCRT `_setjmp` 有一个隐藏的 `Frame` 参数，`longjmp` 会拿它和 CET shadow stack 指针比较：不一致时走 `RtlUnwind` 逐帧展开，而 LLVM 生成的函数（prologue 可能是 `lea rbp,[rsp+N]`）无法可靠提供精确目标帧，嵌套 try 会报 `STATUS_BAD_STACK`。生成代码固定传 `null`，让 `_longjmp` 始终走"直接恢复寄存器并跳转"的快速路径；defer/析构清理本来就由生成代码显式完成，不依赖 unwind 回调。
+- 该实现已在三条路径验证：CLI `--run`（JIT）、原生 exe（内嵌 lld-link）、Catch2 集成测试；嵌套 try、跨函数 throw、catch 内重抛均正常。
 - `catch (T e)` 按书写顺序匹配：数值类型精确匹配；类指针支持派生类到基类匹配；接口指针支持实现类/子接口匹配；`catch (...)` 接受所有异常。
 - 类/接口指针抛出时记录对象 vtable；带 vtable 的对象按动态类型匹配，不再局限于 throw 的静态指针类型。无 vtable 的类仍退化为静态类型标签。
 - 仍不做隐式数值转换匹配（例如 `throw 1` 不会命中 `catch (long e)`）。
 - 含 `defer` 的函数会安装函数级清理帧。throw 所在函数以及异常穿过的、含 defer 的中间函数会执行已注册的 defer（LIFO）；运行时 flag 避免执行未进入分支的 defer。
 - `defer` 已按块级作用域执行：正常块退出、return、throw 会执行本层 defer；循环体内 defer 每轮执行。
+- 嵌套 `defer` 在 deferred block 结束时递归 LIFO 执行；defer 体内的嵌套 defer 不进入函数级 defer 列表。
+- `if`/循环/`match` 分支不带花括号的单条子语句按独立块处理，其中的 defer 在子语句结束时执行（循环体每轮执行）。
+- `goto` 清理基于活跃词法作用域栈与目标 label 作用域路径的最近公共祖先计算，可正确清理兄弟块和被离开的内层块。
+- 同一块内 `goto` 回跳到 defer/带析构变量声明之前时，按词法位置区间判断已离开作用域的 defer 和析构项，并在 `goto` 点立即执行清理（之后再次经过声明/defer 时重新注册）。
+- 语义层按 C26 TS 25755 约束：禁止逃出 defer 体的 `return/break/continue/goto/throw`（defer 体内自身循环的 `break/continue` 和自身 `try` 捕获的 `throw` 除外）；`goto` 不能跳入 defer 语句体，也不能从外部跳入 defer 语句之后的作用域。
 - `throw` 只清理到最近 try 的清理起点；catch 之外的 defer/析构会等到真正离开作用域时执行。
+- 清理代码按作用域树共享，不再在每个出口克隆展开：函数级只有一条 `ret.cleanup`（按 LIFO 执行全部清理项）→ `ret.exit`（`load` 返回槽并 `ret`）链路，所有 `return` 与函数体正常落出都汇入它；每层循环的 `break`/`continue` 各共用一个 `loop.*.cleanup` 块。5 个 defer + 7 个出口的函数现在只生成 10 份清理块（异常链 5 + 共享链 5），此前是 40 份以上。清理项仍由运行时 flag 保护，语义等价。`throw` 与 `goto` 仍按需内联展开（出口稀疏）。
+- 共享链在函数末尾才生成 defer 体，因此注册 defer 时会快照当时的词法绑定（`deferBindings_`）；同名变量被后续声明遮蔽时仍解析到注册点可见的那一份，稍后才声明的变量按当前绑定兜底。
 - 栈上 class 值与整体赋值的 `late` 对象会自动析构；数组元素和堆对象的完整 RAII 仍待实现。
 - 异常值按 64 位字传递，适合 int/char/bool/指针/类指针；结构体按值异常尚未完整支持。
 - 嵌套 try / `catch (...)` / catch 内再次 throw 已可用。
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 66 个 JIT/端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块）。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 70 个 JIT/端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块，共 176 条断言）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 

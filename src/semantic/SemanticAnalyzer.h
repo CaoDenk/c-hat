@@ -472,7 +472,15 @@ private:
 
   // 检测语句中是否包含 await 或 yield
   bool containsAwaitOrYield(ast::Statement *stmt);
-  bool containsDeferControlFlow(ast::Statement *stmt);
+  // defer 体只禁止逃出 deferred block 的控制转移：
+  // return / 逃出 defer 的 break、continue / 跳到 defer 外的 goto / 逃出 defer 的 throw。
+  bool containsDeferControlFlow(
+      ast::Statement *stmt, int loopDepth, int tryDepth,
+      const std::unordered_set<std::string> &labelsInDefer);
+  void collectDeferLocalLabels(ast::Statement *stmt,
+                               std::unordered_set<std::string> &labels);
+  // 检查 goto 是否跳入 defer 语句体或其作用域（C26 TS 25755 约束）。
+  void checkDeferJumps(ast::Statement *body);
   bool containsAwaitOrYield(ast::Expression *expr);
 
   // 检查类型是否符合 CoroutineHandle 接口

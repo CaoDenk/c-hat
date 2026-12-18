@@ -6,10 +6,8 @@
 
 设计灵感来源于 Go 语言的 `defer` 和 C++ 的 `ScopeGuard` 模式，但在语义上进行了更严格的界定，以适应 C^ 的高性能系统编程需求。
 
-> ⚠️ **实现现状（v1）**：当前 codegen 按**函数级**收集 defer，而不是本文描述的块级作用域。
-> 函数正常返回或异常离开函数时，已注册的 defer 按 LIFO 执行；含 defer 的中间函数也会在异常穿过时执行清理。
-> 循环内注册的 defer 在函数退出时只执行一次；同函数 try 捕获异常时，defer 可能在 throw 点提前执行。
-> 运行时 flag 用于避免执行未进入分支的 defer。详见《实现现状与语法速查》。
+> **实现现状**：codegen 已改为共享清理块（作用域树）：每个函数只生成一条 `ret.cleanup → ret.exit` 清理链，所有 `return` 与函数体正常落出都汇入同一组块；每层循环的 `break`/`continue` 各共用一个清理块，块内容在循环体生成完后一次补齐。清理项由运行时 flag 保护，因此共享块与"在出口处按 LIFO 展开"语义等价，但清理代码从 O(出口×defer) 降为 O(循环数+1)。块级作用域、return、throw、break、continue、goto 跳出块均已支持，嵌套 defer 在 deferred block 结束时递归 LIFO 执行。
+> 语义约束按 C26 defer TS（ISO/DIS TS 25755）对齐：defer 体内禁止逃出 deferred block 的 `return/break/continue/goto/throw`，但允许内部循环自己的 `break/continue` 和内部 try 捕获的 `throw`；`goto` 禁止跳入 defer 语句体或其作用域。if/循环/match 分支的不带花括号子语句已按独立块处理；goto 清理按活跃作用域栈的最近公共祖先计算，同一块内回跳到 defer/带析构的变量声明之前时，按词法位置区间识别被离开的 defer 和析构项，并在 goto 点立即清理（C26 时机）。函数体为块语句且正常落出时，由函数收尾的共享清理链统一负责，块本身不再重复展开一份 cleanup。共享清理块/作用域树重构已完成：`return` 统一到 `ret.cleanup`（执行全部清理项）→ `ret.exit`（`load` 返回槽后 `ret`），`break`/`continue` 统一到每层循环的 `loop.break.cleanup`/`loop.continue.cleanup`；defer 体在函数末尾才生成，因此注册 defer 时会快照当时的名词绑定（`deferBindings_`），避免同名变量被后续声明遮蔽后解析到错误的内存。`throw` 与 `goto` 仍按需内联展开（出口稀疏，共享收益有限）。详见《实现现状与语法速查》。
 
 ## 2. 设计规范
 
