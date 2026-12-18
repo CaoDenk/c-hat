@@ -4556,10 +4556,10 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
         llvm::dyn_cast<llvm::AllocaInst>(lhsPtr);
     if (targetAlloca) {
       targetType = targetAlloca->getAllocatedType();
-    } else if (leftRefTarget) {
-      targetType = leftRefTarget;
     } else if (leftSemanticTarget) {
       targetType = leftSemanticTarget;
+    } else if (leftRefTarget) {
+      targetType = leftRefTarget;
     }
 
     // 固定数组整体赋值：数组字面量直接写入目标存储。
@@ -5953,13 +5953,12 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
     llvm::Value *length = nullptr;
   };
 
-  std::shared_ptr<types::Type> objectSemanticType;
-  if (semanticModel_) {
-    objectSemanticType =
-        semanticModel_->getExpressionType(subscriptExpr->object.get());
-  }
-  auto semanticElementType = [&]() -> std::shared_ptr<types::Type> {
-    auto type = objectSemanticType;
+  auto semanticElementType = [&](ast::Expression *expr)
+      -> std::shared_ptr<types::Type> {
+    if (!semanticModel_ || !expr) {
+      return nullptr;
+    }
+    auto type = semanticModel_->getExpressionType(expr);
     while (type && type->isReference()) {
       auto reference = std::dynamic_pointer_cast<types::ReferenceType>(type);
       type = reference ? reference->getBaseType() : nullptr;
@@ -5982,8 +5981,8 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
     }
     return nullptr;
   };
-  auto applySemanticElementType = [&](ArrayBase &base) {
-    auto elementType = semanticElementType();
+  auto applySemanticElementType = [&](ArrayBase &base, ast::Expression *expr) {
+    auto elementType = semanticElementType(expr);
     if (!elementType) {
       return;
     }
@@ -6028,7 +6027,7 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
                                 "element_ptr");
   };
 
-  getBase = [&](ast::Expression *expr) -> ArrayBase {
+  auto buildBase = [&](ast::Expression *expr) -> ArrayBase {
     ArrayBase result;
 
     // 标识符必须取 alloca 本身，否则 a[0] = x 会写到临时数组。
@@ -6241,6 +6240,14 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
     return result;
   };
 
+  // 每个下标基址都先按 semantic 的表达式类型校正元素类型，
+  // 避免指针（尤其嵌套下标/指针指向结构体）依赖 i32 猜测。
+  getBase = [&](ast::Expression *expr) -> ArrayBase {
+    ArrayBase result = buildBase(expr);
+    applySemanticElementType(result, expr);
+    return result;
+  };
+
   // 切片区间：a[start..end] 半开，a[start..=end] 闭区间。
   bool rangeInclusive = false;
   if (auto *range = dynamic_cast<ast::BinaryExpr *>(subscriptExpr->index.get());
@@ -6248,7 +6255,6 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
                 range->op == ast::BinaryExpr::Op::RangeInclusive)) {
     rangeInclusive = range->op == ast::BinaryExpr::Op::RangeInclusive;
     ArrayBase base = getBase(subscriptExpr->object.get());
-    applySemanticElementType(base);
     if (!base.ptr || !base.elementType) {
       error("Invalid array base in slice expression");
       return nullptr;
@@ -6315,7 +6321,6 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
   }
 
   ArrayBase base = getBase(subscriptExpr->object.get());
-  applySemanticElementType(base);
   if (!base.ptr || (!base.elementType && !base.tupleType)) {
     error("Invalid array base in subscript");
     return nullptr;

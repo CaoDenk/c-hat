@@ -968,6 +968,23 @@ TEST_CASE("Integration: semantic expression types", "[integration][types]") {
       "    if (y > 41.0) { return 42; }\n"
       "    return 0;\n"
       "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    double[2][2] a = [[0.0, 0.0], [0.0, 0.0]];\n"
+      "    a[1][0] = 41.5;\n"
+      "    if (a[1][0] > 41.4) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    double a = 41.5;\n"
+      "    double& r = &a;\n"
+      "    r = r + 0.5;\n"
+      "    if (a > 41.9) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
 }
 
 TEST_CASE("Integration: tuple access and destructuring", "[integration][tuple]") {
