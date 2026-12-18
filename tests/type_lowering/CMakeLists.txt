@@ -1,0 +1,5 @@
+find_package(Catch2 3 REQUIRED)
+
+add_executable(type_lowering_catch2_test TypeLoweringTest.cpp)
+target_include_directories(type_lowering_catch2_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(type_lowering_catch2_test PRIVATE Catch2::Catch2WithMain types llvm_codegen)

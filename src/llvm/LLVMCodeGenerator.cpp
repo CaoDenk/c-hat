@@ -417,7 +417,13 @@ llvm::Value *fromExceptionWord(llvm::IRBuilder<> *builder,
 } // namespace
 
 LLVMCodeGenerator::LLVMCodeGenerator(const std::string &moduleName)
-    : generator_(moduleName) {}
+    : generator_(moduleName), typeLowering_(*generator_.getContext()) {
+  typeLowering_.setNamedStructResolver(
+      [this](const std::string &name) -> llvm::StructType * {
+        auto it = structTypes_.find(name);
+        return it == structTypes_.end() ? nullptr : it->second;
+      });
+}
 
 void LLVMCodeGenerator::collectInterfaceInfo(ast::Program &program) {
   std::unordered_map<std::string, ast::InterfaceDecl *> interfaceDecls;
@@ -3293,261 +3299,33 @@ LLVMCodeGenerator::createEntryAlloca(llvm::Type *type,
   return entryBuilder.CreateAlloca(type, nullptr, name);
 }
 
+// ADR 008：以下 wrapper 仅做转发，类型降低规则的唯一实现是 TypeLowering。
 llvm::StructType *LLVMCodeGenerator::getOrCreateInterfaceFatType(
     const std::string &interfaceName) {
-  auto it = interfaceFatTypes_.find(interfaceName);
-  if (it != interfaceFatTypes_.end()) {
-    return it->second;
-  }
-  llvm::Type *ptrType = llvm::PointerType::get(context(), 0);
-  auto *fatType = llvm::StructType::create(
-      context(), {ptrType, ptrType}, interfaceName + "__fat");
-  interfaceFatTypes_[interfaceName] = fatType;
-  return fatType;
+  return typeLowering_.getOrCreateInterfaceFatType(interfaceName);
 }
 
-llvm::StructType *
-LLVMCodeGenerator::getOrCreateSliceType(llvm::Type *elementType) {
-  if (!elementType) {
-    elementType = llvm::Type::getInt32Ty(context());
-  }
-  auto existing = sliceTypesByElement_.find(elementType);
-  if (existing != sliceTypesByElement_.end()) {
-    return existing->second;
-  }
-
-  std::string suffix = "int";
-  if (elementType->isIntegerTy(1)) {
-    suffix = "bool";
-  } else if (elementType->isIntegerTy(8)) {
-    suffix = "byte";
-  } else if (elementType->isIntegerTy(16)) {
-    suffix = "short";
-  } else if (elementType->isIntegerTy(32)) {
-    suffix = "int";
-  } else if (elementType->isIntegerTy(64)) {
-    suffix = "long";
-  } else if (elementType->isFloatTy()) {
-    suffix = "float";
-  } else if (elementType->isDoubleTy()) {
-    suffix = "double";
-  } else if (elementType->isPointerTy()) {
-    suffix = "ptr";
-  } else if (auto *structType = llvm::dyn_cast<llvm::StructType>(elementType)) {
-    suffix = structType->hasName() ? structType->getName().str() : "struct";
-    for (char &c : suffix) {
-      if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') {
-        c = '_';
-      }
-    }
-  }
-
-  std::string name = "Slice_" + suffix;
-  if (sliceTypes_.find(name) != sliceTypes_.end()) {
-    name += "_" + std::to_string(sliceTypes_.size());
-  }
-  llvm::StructType *sliceType = llvm::StructType::create(
-      context(),
-      {llvm::PointerType::getUnqual(context()),
-       llvm::Type::getInt64Ty(context())},
-      name);
-  sliceTypes_[name] = sliceType;
-  sliceTypesByElement_[elementType] = sliceType;
-  sliceElementTypes_[sliceType] = elementType;
-  return sliceType;
+llvm::StructType *LLVMCodeGenerator::getOrCreateSliceType(
+    llvm::Type *elementType) {
+  return typeLowering_.getOrCreateSliceType(elementType);
 }
 
-llvm::Type *
-LLVMCodeGenerator::getSliceElementType(llvm::StructType *sliceType) {
-  if (!sliceType) {
-    return llvm::Type::getInt32Ty(context());
-  }
-  auto it = sliceElementTypes_.find(sliceType);
-  if (it != sliceElementTypes_.end()) {
-    return it->second;
-  }
-  std::string name = sliceType->hasName() ? sliceType->getName().str() : "";
-  if (name.find("byte") != std::string::npos) {
-    return llvm::Type::getInt8Ty(context());
-  }
-  if (name.find("double") != std::string::npos) {
-    return llvm::Type::getDoubleTy(context());
-  }
-  if (name.find("float") != std::string::npos) {
-    return llvm::Type::getFloatTy(context());
-  }
-  if (name.find("long") != std::string::npos) {
-    return llvm::Type::getInt64Ty(context());
-  }
-  if (name.find("short") != std::string::npos) {
-    return llvm::Type::getInt16Ty(context());
-  }
-  if (name.find("bool") != std::string::npos) {
-    return llvm::Type::getInt1Ty(context());
-  }
-  if (name.find("ptr") != std::string::npos) {
-    return llvm::PointerType::getUnqual(context());
-  }
-  return llvm::Type::getInt32Ty(context());
+llvm::Type *LLVMCodeGenerator::getSliceElementType(
+    llvm::StructType *sliceType) {
+  return typeLowering_.getSliceElementType(sliceType);
 }
 
 bool LLVMCodeGenerator::isSliceStructType(llvm::Type *type) {
-  auto *structType = llvm::dyn_cast_or_null<llvm::StructType>(type);
-  if (!structType) {
-    return false;
-  }
-  if (sliceElementTypes_.find(structType) != sliceElementTypes_.end()) {
-    return true;
-  }
-  if (!structType->hasName()) {
-    return false;
-  }
-  return structType->getName().str().rfind("Slice_", 0) == 0;
+  return typeLowering_.isSliceStructType(type);
 }
 
 llvm::Type *LLVMCodeGenerator::lowerSemanticType(
     const std::shared_ptr<types::Type> &type) {
-  if (!type) {
-    return nullptr;
-  }
-
-  if (auto *readonlyType = dynamic_cast<types::ReadonlyType *>(type.get())) {
-    return lowerSemanticType(readonlyType->getBaseType());
-  }
-  if (auto *nullableType = dynamic_cast<types::NullableType *>(type.get())) {
-    llvm::Type *baseType = lowerSemanticType(nullableType->getBaseType());
-    if (!baseType) {
-      return nullptr;
-    }
-    return llvm::StructType::get(context(), {baseType,
-                                            llvm::Type::getInt1Ty(context())});
-  }
-  if (auto *enumType = dynamic_cast<types::EnumType *>(type.get())) {
-    return llvm::Type::getInt32Ty(context());
-  }
-  if (auto *primitiveType = dynamic_cast<types::PrimitiveType *>(type.get())) {
-    switch (primitiveType->getKind()) {
-    case types::PrimitiveType::Kind::Void:
-      return llvm::Type::getVoidTy(context());
-    case types::PrimitiveType::Kind::Bool:
-      return llvm::Type::getInt1Ty(context());
-    case types::PrimitiveType::Kind::Byte:
-    case types::PrimitiveType::Kind::SByte:
-      return llvm::Type::getInt8Ty(context());
-    case types::PrimitiveType::Kind::Short:
-    case types::PrimitiveType::Kind::UShort:
-      return llvm::Type::getInt16Ty(context());
-    case types::PrimitiveType::Kind::Int:
-    case types::PrimitiveType::Kind::UInt:
-    case types::PrimitiveType::Kind::Char:
-      return llvm::Type::getInt32Ty(context());
-    case types::PrimitiveType::Kind::Long:
-    case types::PrimitiveType::Kind::ULong:
-      return llvm::Type::getInt64Ty(context());
-    case types::PrimitiveType::Kind::Float:
-      return llvm::Type::getFloatTy(context());
-    case types::PrimitiveType::Kind::Double:
-      return llvm::Type::getDoubleTy(context());
-    case types::PrimitiveType::Kind::Fp16:
-      return llvm::Type::getHalfTy(context());
-    case types::PrimitiveType::Kind::Bf16:
-      return llvm::Type::getBFloatTy(context());
-    }
-  }
-  if (auto *pointerType = dynamic_cast<types::PointerType *>(type.get())) {
-    llvm::Type *pointeeType = lowerSemanticType(pointerType->getPointeeType());
-    if (!pointeeType) {
-      pointeeType = llvm::Type::getInt8Ty(context());
-    }
-    return llvm::PointerType::getUnqual(context());
-  }
-  if (auto *referenceType = dynamic_cast<types::ReferenceType *>(type.get())) {
-    llvm::Type *baseType = lowerSemanticType(referenceType->getBaseType());
-    if (!baseType) {
-      baseType = llvm::Type::getInt8Ty(context());
-    }
-    return llvm::PointerType::getUnqual(context());
-  }
-  if (auto *arrayType = dynamic_cast<types::ArrayType *>(type.get())) {
-    llvm::Type *elementType = lowerSemanticType(arrayType->getElementType());
-    if (!elementType) {
-      elementType = llvm::Type::getInt32Ty(context());
-    }
-    return llvm::ArrayType::get(elementType, arrayType->getSize());
-  }
-  if (auto *sliceType = dynamic_cast<types::SliceType *>(type.get())) {
-    llvm::Type *elementType = lowerSemanticType(sliceType->getElementType());
-    if (!elementType) {
-      elementType = llvm::Type::getInt32Ty(context());
-    }
-    return getOrCreateSliceType(elementType);
-  }
-  if (auto *tupleType = dynamic_cast<types::TupleType *>(type.get())) {
-    std::vector<llvm::Type *> elementTypes;
-    for (const auto &elementType : tupleType->getElementTypes()) {
-      llvm::Type *llvmElementType = lowerSemanticType(elementType);
-      if (llvmElementType) {
-        elementTypes.push_back(llvmElementType);
-      }
-    }
-    return llvm::StructType::get(context(), elementTypes);
-  }
-  if (auto *literalViewType =
-          dynamic_cast<types::LiteralViewType *>(type.get())) {
-    return getLiteralViewType();
-  }
-  if (auto *classType = dynamic_cast<types::ClassType *>(type.get())) {
-    auto it = structTypes_.find(classType->getName());
-    if (it != structTypes_.end()) {
-      return it->second;
-    }
-    if (classType->getName() == "string") {
-      return getLiteralViewType();
-    }
-    return nullptr;
-  }
-  if (auto *interfaceType =
-          dynamic_cast<types::InterfaceType *>(type.get())) {
-    return getOrCreateInterfaceFatType(interfaceType->getName());
-  }
-  if (auto *functionType = dynamic_cast<types::FunctionType *>(type.get())) {
-    llvm::Type *returnType = lowerSemanticType(functionType->getReturnType());
-    if (!returnType) {
-      returnType = llvm::Type::getVoidTy(context());
-    }
-    std::vector<llvm::Type *> paramTypes;
-    for (const auto &paramType : functionType->getParameterTypes()) {
-      llvm::Type *llvmParamType = lowerSemanticType(paramType);
-      if (llvmParamType) {
-        paramTypes.push_back(llvmParamType);
-      }
-    }
-    return llvm::PointerType::getUnqual(context());
-  }
-  if (auto *unionType = dynamic_cast<types::UnionType *>(type.get())) {
-    const auto &members = unionType->getMemberTypes();
-    if (!members.empty()) {
-      return lowerSemanticType(members.front());
-    }
-    return nullptr;
-  }
-  return nullptr;
+  return typeLowering_.lower(type);
 }
 
-// 辅助函数：获取 literalview 类型
 llvm::Type *LLVMCodeGenerator::getLiteralViewType() {
-  if (literalViewType_) {
-    return literalViewType_;
-  }
-
-  // 创建 literalview 类型：包含指针和长度
-  std::vector<llvm::Type *> fields;
-  fields.push_back(
-      llvm::PointerType::get(llvm::Type::getInt8Ty(context()), 0)); // ptr
-  fields.push_back(llvm::Type::getInt64Ty(context()));              // len
-  literalViewType_ = llvm::StructType::create(context(), fields, "literalview");
-
-  return literalViewType_;
+  return typeLowering_.getLiteralViewType();
 }
 
 // 生成命名空间声明
@@ -4308,12 +4086,7 @@ llvm::Type *LLVMCodeGenerator::generateType(ast::Type *type) {
     }
   }
 
-  // 检查类型缓存
-  auto it = typeCache_.find(type);
-  if (it != typeCache_.end()) {
-    return it->second;
-  }
-
+  // 类型缓存由 TypeLowering 按规范化语义类型维护，不再以 AST 指针为 key（ADR 008）。
   llvm::Type *llvmType = nullptr;
 
   if (auto *primitiveType = dynamic_cast<ast::PrimitiveType *>(type)) {
@@ -4340,8 +4113,8 @@ llvm::Type *LLVMCodeGenerator::generateType(ast::Type *type) {
       llvmType = llvm::Type::getVoidTy(context());
       break;
     default:
-      llvmType = llvm::Type::getInt32Ty(context());
-      break;
+      error("Unsupported primitive type in codegen", type);
+      return nullptr;
     }
   } else if (auto *genericType = dynamic_cast<ast::GenericType *>(type)) {
     // 泛型单态化后的结构体名：Box<int> -> Box__int
@@ -4362,7 +4135,8 @@ llvm::Type *LLVMCodeGenerator::generateType(ast::Type *type) {
     if (structIt != structTypes_.end()) {
       llvmType = structIt->second;
     } else {
-      llvmType = llvm::Type::getInt32Ty(context());
+      error("Unknown generic type in codegen: " + specializedName, type);
+      return nullptr;
     }
   } else if (auto *namedType = dynamic_cast<ast::NamedType *>(type)) {
     // 检查是否是结构体类型
@@ -4371,9 +4145,11 @@ llvm::Type *LLVMCodeGenerator::generateType(ast::Type *type) {
       llvmType = structIt->second;
     } else if (interfaceNames_.count(namedType->name) > 0) {
       llvmType = getOrCreateInterfaceFatType(namedType->name);
-    } else {
-      // 如果不是结构体类型，暂时使用 int 作为默认类型
+    } else if (enumTypes_.count(namedType->name) > 0) {
       llvmType = llvm::Type::getInt32Ty(context());
+    } else {
+      error("Unknown named type in codegen: " + namedType->name, type);
+      return nullptr;
     }
   } else if (auto *sliceType = dynamic_cast<ast::SliceType *>(type)) {
     // 生成切片类型：{ element*, i32 len }
@@ -4403,16 +4179,13 @@ llvm::Type *LLVMCodeGenerator::generateType(ast::Type *type) {
     // 生成指针类型
     llvm::Type *pointeeType = generateType(pointerType->baseType.get());
     if (!pointeeType) {
-      pointeeType = llvm::Type::getInt8Ty(context());
+      return nullptr;
     }
     llvmType = llvm::PointerType::get(pointeeType, 0);
   } else {
-    // 对于其他类型，暂时使用 int 作为默认类型
-    llvmType = llvm::Type::getInt32Ty(context());
+    error("Unsupported type in codegen: " + type->toString(), type);
+    return nullptr;
   }
-
-  // 将类型添加到缓存中
-  typeCache_[type] = llvmType;
 
   return llvmType;
 }
@@ -5604,12 +5377,12 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
         llvm::Type *ptrType = llvm::PointerType::get(context(), 0);
         llvm::Value *vptr = nullptr;
         if (member->interfaceValueDispatch) {
-          auto fatIt = interfaceFatTypes_.find(className);
-          if (fatIt == interfaceFatTypes_.end()) {
+          llvm::StructType *fatType =
+              typeLowering_.findInterfaceFatType(className);
+          if (!fatType) {
             error("Interface fat type not found: " + className);
             return nullptr;
           }
-          llvm::StructType *fatType = fatIt->second;
           llvm::Value *dataField =
               builder()->CreateStructGEP(fatType, thisPtr, 0, "iface.data.ptr");
           llvm::Value *tableField =

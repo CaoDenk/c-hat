@@ -1,6 +1,7 @@
 add_library(llvm_codegen STATIC
     LLVMIRGenerator.cpp
     LLVMCodeGenerator.cpp
+    TypeLowering.cpp
 )
 
 target_include_directories(llvm_codegen PUBLIC

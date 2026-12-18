@@ -9,6 +9,7 @@ add_subdirectory(defer)
 add_subdirectory(new_delete)
 add_subdirectory(tuple)
 add_subdirectory(types)
+add_subdirectory(type_lowering)
 add_subdirectory(lambda)
 add_subdirectory(variadic)
 add_subdirectory(property)
@@ -71,6 +72,7 @@ set(C_HAT_TEST_TARGETS
     static_catch2_test
     string_literal_catch2_test
     tuple_catch2_test
+    type_lowering_catch2_test
     variadic_catch2_test
 )
 

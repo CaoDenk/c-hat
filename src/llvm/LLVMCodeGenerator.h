@@ -4,6 +4,7 @@
 #include "../semantic/SemanticModel.h"
 #include "../semantic/SymbolTable.h"
 #include "LLVMIRGenerator.h"
+#include "TypeLowering.h"
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
@@ -70,6 +71,7 @@ public:
 
 private:
   LLVMIRGenerator generator_;
+  TypeLowering typeLowering_;
 
   bool currentFunctionHasTry_ = false;
   llvm::GlobalVariable *currentJmpBuf_ = nullptr;
@@ -342,7 +344,6 @@ private:
   // 状态管理
   llvm::Function *currentFunction_ = nullptr;
   std::string currentClassName_;
-  llvm::StructType *literalViewType_ = nullptr;
   std::unordered_map<std::string, llvm::Value *> namedValues_;
   std::unordered_set<std::string> referenceValues_;
   std::unordered_map<std::string, llvm::Type *> referencePointeeTypes_;
@@ -428,9 +429,6 @@ private:
   std::unordered_map<std::string, llvm::StructType *> structTypes_;
   std::unordered_set<std::string> structValueTypes_;
   std::unordered_map<std::string, std::string> classBaseNames_;
-  std::unordered_map<std::string, llvm::StructType *> sliceTypes_;
-  std::unordered_map<llvm::Type *, llvm::StructType *> sliceTypesByElement_;
-  std::unordered_map<llvm::StructType *, llvm::Type *> sliceElementTypes_;
   std::unordered_map<std::string, std::unordered_map<std::string, unsigned>>
       structInfo_;
   std::unordered_map<std::string, llvm::Function *> functions_;
@@ -458,7 +456,6 @@ private:
   // 接口动态派发：接口方法使用固定的全局槽位区域。
   std::unordered_set<std::string> interfaceNames_;
   std::unordered_map<std::string, unsigned> interfaceMethodSlots_;
-  std::unordered_map<std::string, llvm::StructType *> interfaceFatTypes_;
   std::vector<std::string> interfaceMethods_;
   unsigned interfaceBaseSlot_ = 0;
   std::unordered_map<std::string, std::unordered_set<std::string>>
@@ -485,9 +482,6 @@ private:
 
   // 异常处理
   llvm::FunctionCallee personalityFunc_;
-
-  // 类型缓存，用于提高代码生成效率
-  std::unordered_map<ast::Type *, llvm::Type *> typeCache_;
 
   // 循环 break/continue 目标
   std::vector<llvm::BasicBlock *> breakTargets_;
