@@ -21,7 +21,10 @@ public:
     for (const auto &arg : args) {
       clonedArgs.push_back(arg->clone());
     }
-    return std::make_unique<CallExpr>(callee->clone(), std::move(clonedArgs));
+    auto cloned =
+        std::make_unique<CallExpr>(callee->clone(), std::move(clonedArgs));
+    cloned->resolvedMangledName = resolvedMangledName;
+    return cloned;
   }
 
   std::unique_ptr<Expression> callee;

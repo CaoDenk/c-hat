@@ -95,8 +95,13 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
     for (const auto &arg : call->args) {
       args.push_back(cloneExprImpl(arg.get(), subst));
     }
-    return std::make_unique<CallExpr>(cloneExprImpl(call->callee.get(), subst),
-                                      std::move(args));
+    auto cloned = std::make_unique<CallExpr>(
+        cloneExprImpl(call->callee.get(), subst), std::move(args));
+    // defer 体生成时会克隆 AST：必须带上语义分析填好的重载解析结果，
+    // 否则代码生成只能按 LLVM 实参类型兜底拼名（如 say@ptr），找不到
+    // byte!^ 等精确 mangled 名。
+    cloned->resolvedMangledName = call->resolvedMangledName;
+    return cloned;
   }
   if (auto *member = dynamic_cast<const MemberExpr *>(expr)) {
     auto cloned = std::make_unique<MemberExpr>(
@@ -104,6 +109,9 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
         member->isPointerMember);
     cloned->structName = member->structName;
     cloned->memberIndex = member->memberIndex;
+    cloned->resolvedGlobalName = member->resolvedGlobalName;
+    cloned->virtualDispatch = member->virtualDispatch;
+    cloned->interfaceValueDispatch = member->interfaceValueDispatch;
     return cloned;
   }
   if (auto *subscript = dynamic_cast<const SubscriptExpr *>(expr)) {

@@ -430,7 +430,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 77 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块，共 223 条断言）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 79 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块，共 226 条断言）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 
@@ -490,3 +490,4 @@ cmake --build build -j
 - Windows：对象文件 `.obj`，可执行文件 `.exe`，默认 `lld-link` / `link.exe`。
 - Linux/macOS：对象文件 `.o`，可执行文件无扩展名，默认用 `$CXX` 或 `c++` 链接。
 - Linux 上生成的当前是非 PIC 目标文件，链接时自动加 `-no-pie`。
+

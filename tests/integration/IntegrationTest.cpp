@@ -1976,6 +1976,51 @@ TEST_CASE("Integration: block-scoped defer", "[integration][defer]") {
       "}\n") == 7);
 }
 
+TEST_CASE("Integration: deferred call keeps resolved mangled name",
+          "[integration][defer]") {
+  // 回归：清理链/块级清理生成 defer 体时会克隆 AST，克隆 CallExpr 曾丢掉
+  // 语义分析填好的 resolvedMangledName，导致 tag("str") 按 LLVM 实参类型
+  // 兜底拼成 tag@ptr 并报 Unknown function，defer 体被静默清空。
+  REQUIRE(compileAndRun(
+      "func tag(byte!^ s) -> int { return 3; }\n"
+      "func tag(int x) -> int { return 9; }\n"
+      "func main() -> int {\n"
+      "    var r = 0;\n"
+      "    {\n"
+      "        defer r = tag(\"str\");\n"
+      "    }\n"
+      "    return r;\n"
+      "}\n") == 3);
+
+  REQUIRE(compileAndRun(
+      "class Box { int value; Box(int v) { value = v; } }\n"
+      "func mark(byte!^ s, Box^ b) -> void { b->value = b->value * 10 + 7; }\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box(1);\n"
+      "    {\n"
+      "        defer { mark(\"body\", b); }\n"
+      "    }\n"
+      "    return b->value;\n"
+      "}\n") == 17);
+}
+
+TEST_CASE("Integration: null literal lowers to null pointer",
+          "[integration][pointer]") {
+  // null 曾落进 generateLiteral 默认分支生成 i32 0：存进指针 alloca 只写低
+  // 4 字节（高 4 字节是栈垃圾），实参位置还会被 coerceCallArgument 当成按
+  // 引用传参包成 call.ref.tmp，传进去的是栈上临时变量地址而非空指针。
+  REQUIRE(compileAndRun(
+      "func check(void^ p) -> int {\n"
+      "    if (p == null) { return 7; }\n"
+      "    return 0;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    int^ p = null;\n"
+      "    if (p == null && check(null) == 7) { return 42; }\n"
+      "    return 1;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: nested defer recursive LIFO", "[integration][defer]") {
   REQUIRE(compileAndRun(
       "class Box { int value; Box(int v) { value = v; } }\n"

@@ -202,6 +202,11 @@ C^ 是一门强 RAII 语言（支持析构函数），为什么还需要 `defer`
 
 `defer` 体到函数末尾才生成，因此注册时会快照当时的词法绑定（`deferBindings_`），
 生成时以快照优先、当前绑定兜底，避免同名变量被后续声明遮蔽后解析到错误内存。
+defer 体生成时会克隆原始 AST（`ast::cloneExprWithSubst` / `cloneStmtWithSubst`），
+克隆必须保留语义分析填好的注解（`CallExpr::resolvedMangledName`、`MemberExpr`
+的 `structName`/`memberIndex`/`resolvedGlobalName`/虚派发标志），否则代码生成
+退回按 LLVM 实参类型兜底的 mangled 名（`byte!^` 参数变成 `@ptr`）而报
+`Unknown function`，defer 体被静默清空。
 
 ## 7. 异常路径后端：setjmp 与 SEH
 
@@ -266,4 +271,5 @@ JIT 走不到 SEH 路径，所以只有在原生产物上跑才是真验证。
 `Integration: SEH async keeps nested try/catch nesting`（嵌套 throw/catch
 重抛得 2516）、`Integration: --eh model resolution matrix`（纯函数
 `resolveEhModel` 单测非 Windows 构建显式 `--eh=seh` 报错、`auto` 回落
-setjmp 等分支）。当前集成测试共 77 个用例 / 223 条断言。
+setjmp 等分支）。当前集成测试共 79 个用例 / 226 条断言（含 `defer` 体克隆保留
+重载解析名 `resolvedMangledName`、`null` 字面量生成空指针两个回归用例）。

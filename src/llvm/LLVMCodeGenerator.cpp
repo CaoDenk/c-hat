@@ -4450,6 +4450,12 @@ LLVMCodeGenerator::generateLiteral(std::unique_ptr<ast::Literal> literal) {
     return llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()),
                                   literal->value.empty() ? 0
                                                          : literal->value[0]);
+  case ast::Literal::Type::Null:
+    // null 必须生成空指针常量：默认分支的 i32 0 存进指针 alloca 只写 4 字节，
+    // 作为实参还会被 coerceCallArgument 当成“按引用传参”包成 call.ref.tmp，
+    // 结果传进去的是栈上临时变量的地址而不是空指针。
+    return llvm::ConstantPointerNull::get(
+        llvm::PointerType::get(context(), 0));
   case ast::Literal::Type::String: {
     std::string strValue = literal->value;
     if (strValue.size() >= 2 && strValue.front() == '"' &&
