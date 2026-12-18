@@ -1955,6 +1955,113 @@ TEST_CASE("Integration: defer throwing during return cleanup",
 #endif
 }
 
+TEST_CASE("Integration: destructor throwing during cleanup",
+          "[integration][exception][defer]") {
+  // 正常块退出时析构抛异常：被本 try 捕获，析构只执行一次。
+  // b=0 → 析构记 7 → catch 记 e=5 → 7*10+5 = 75；若析构重跑一次得 775。
+  const std::string normalCase =
+      "class Box { int value; }\n"
+      "class D {\n"
+      "public:\n"
+      "    Box^ p;\n"
+      "    D(Box^ q) { p = q; }\n"
+      "    ~D() { p->value = p->value * 10 + 7; throw 5; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    try {\n"
+      "        { D d = D(b); }\n"
+      "    } catch (int e) {\n"
+      "        b->value = b->value * 10 + e;\n"
+      "    }\n"
+      "    return b->value;\n"
+      "}\n";
+  REQUIRE(compileAndRun(normalCase) == 75);
+#ifdef _WIN32
+  REQUIRE(compileNativeAndRun(normalCase, "", "dtor_normal_throw") == 75);
+  REQUIRE(compileNativeAndRun(normalCase, "--eh=setjmp",
+                              "dtor_normal_throw_setjmp") == 75);
+#endif
+
+  // return 清理里的析构抛异常：不被本 try 捕获，由调用者 try 接住，只跑一次。
+  const std::string returnCase =
+      "class Box { int value; }\n"
+      "class D {\n"
+      "public:\n"
+      "    Box^ p;\n"
+      "    D(Box^ q) { p = q; }\n"
+      "    ~D() { p->value = p->value * 10 + 7; throw 5; }\n"
+      "}\n"
+      "func inner(Box^ b) -> int {\n"
+      "    try {\n"
+      "        D d = D(b);\n"
+      "        return 88;\n"
+      "    } catch (int e) {\n"
+      "        b->value = b->value * 10 + 100 + e;\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    try {\n"
+      "        var x = inner(b);\n"
+      "    } catch (int e) {\n"
+      "        b->value = b->value * 10 + e;\n"
+      "    }\n"
+      "    return b->value;\n"
+      "}\n";
+  REQUIRE(compileAndRun(returnCase) == 75);
+#ifdef _WIN32
+  REQUIRE(compileNativeAndRun(returnCase, "", "dtor_return_throw") == 75);
+  REQUIRE(compileNativeAndRun(returnCase, "--eh=setjmp",
+                              "dtor_return_throw_setjmp") == 75);
+#endif
+
+  // 异常展开期间 defer/析构再抛异常：不允许二次异常，两后端统一 terminate
+  // （abort 的退出码 0xC0000409），不能替换原异常或逃进本 try 的 catch。
+  const std::string deferDuringUnwind =
+      "func boom() -> void { throw 5; }\n"
+      "func main() -> int {\n"
+      "    try {\n"
+      "        defer boom();\n"
+      "        throw 1;\n"
+      "    } catch (int e) {\n"
+      "        return e;\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n";
+  const std::string dtorDuringUnwind =
+      "class D {\n"
+      "public:\n"
+      "    int v;\n"
+      "    D() { v = 0; }\n"
+      "    ~D() { throw 5; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    try {\n"
+      "        D d = D();\n"
+      "        throw 1;\n"
+      "    } catch (int e) {\n"
+      "        return e;\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n";
+#ifdef _WIN32
+  REQUIRE(static_cast<uint32_t>(compileNativeAndRun(
+              deferDuringUnwind, "", "defer_double_throw")) == 0xC0000409u);
+  REQUIRE(static_cast<uint32_t>(compileNativeAndRun(
+              deferDuringUnwind, "--eh=setjmp",
+              "defer_double_throw_setjmp")) == 0xC0000409u);
+  REQUIRE(static_cast<uint32_t>(compileNativeAndRun(
+              dtorDuringUnwind, "", "dtor_double_throw")) == 0xC0000409u);
+  REQUIRE(static_cast<uint32_t>(compileNativeAndRun(
+              dtorDuringUnwind, "--eh=setjmp",
+              "dtor_double_throw_setjmp")) == 0xC0000409u);
+#endif
+}
+
 TEST_CASE("Integration: block-scoped defer", "[integration][defer]") {
   REQUIRE(compileAndRun(
       "func main() -> int {\n"

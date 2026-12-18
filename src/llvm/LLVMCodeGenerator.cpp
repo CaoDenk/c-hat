@@ -259,6 +259,16 @@ llvm::GlobalVariable *getExceptionHandlerGlobal(llvm::Module *module) {
           llvm::PointerType::getUnqual(module->getContext())));
 }
 
+// 异常展开状态：throw 把异常交给 handler / SEH 之前置 true，匹配到 catch
+// 进入 catch 体时复位。展开期间 defer/析构再抛异常会看到它为 true，直接
+// terminate（不允许二次异常），两个后端用同一套判定。
+llvm::GlobalVariable *getExceptionUnwindingGlobal(llvm::Module *module) {
+  return getOrCreateGlobal(
+      module, "c_hat_exception_unwinding",
+      llvm::Type::getInt1Ty(module->getContext()),
+      llvm::ConstantInt::getFalse(module->getContext()));
+}
+
 // 把任意标量压成 i64，存进全局异常槽。
 // 递归检查语句树中是否包含 defer。只有包含 defer 的函数才需要安装
 // 函数级 setjmp 清理帧，避免给所有函数增加开销。
@@ -8228,6 +8238,10 @@ llvm::Value *setjmpResult =
       }
 
       builder()->SetInsertPoint(bodyBB);
+      // 真正匹配到 catch 并进入 catch 体：本次展开结束，允许 catch 体内
+      // 正常抛出新的异常。
+      builder()->CreateStore(llvm::ConstantInt::getFalse(context()),
+                             getExceptionUnwindingGlobal(module()));
       std::string paramName;
       llvm::Value *previousBinding = nullptr;
       bool hadPreviousBinding = false;
@@ -8721,6 +8735,10 @@ llvm::Value *LLVMCodeGenerator::generateTryStmtSeh(
       }
 
       builder()->SetInsertPoint(bodyBB);
+      // 真正匹配到 catch 并进入 catch 体：本次展开结束，允许 catch 体内
+      // 正常抛出新的异常。
+      builder()->CreateStore(llvm::ConstantInt::getFalse(context()),
+                             getExceptionUnwindingGlobal(module()));
       std::string paramName;
       llvm::Value *previousBinding = nullptr;
       bool hadPreviousBinding = false;
@@ -8778,7 +8796,28 @@ llvm::Value *LLVMCodeGenerator::generateThrowStmt(
   auto *excValue = getExceptionValueGlobal(module());
   auto *excType = getExceptionTypeGlobal(module());
   auto *excHandler = getExceptionHandlerGlobal(module());
+  auto *excUnwinding = getExceptionUnwindingGlobal(module());
   llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
+
+  // 异常展开期间（defer / 析构里）再次抛出：不允许二次异常，直接 terminate。
+  llvm::BasicBlock *throwProceedBB =
+      llvm::BasicBlock::Create(context(), "throw.proceed", func);
+  llvm::BasicBlock *doubleThrowBB =
+      llvm::BasicBlock::Create(context(), "throw.double", func);
+  llvm::Value *unwindingNow =
+      builder()->CreateLoad(llvm::Type::getInt1Ty(context()), excUnwinding,
+                            "throw.unwinding");
+  builder()->CreateCondBr(unwindingNow, doubleThrowBB, throwProceedBB);
+
+  builder()->SetInsertPoint(doubleThrowBB);
+  builder()->CreateCall(
+      module()->getOrInsertFunction("abort",
+                                    llvm::FunctionType::get(
+                                        llvm::Type::getVoidTy(context()), false)),
+      {});
+  builder()->CreateUnreachable();
+
+  builder()->SetInsertPoint(throwProceedBB);
 
   // 无表达式的 `throw;` 是重新抛出：保留当前异常值和类型标签，
   // 这样外层具体类型的 catch 仍能匹配原始异常。
@@ -8815,6 +8854,9 @@ llvm::Value *LLVMCodeGenerator::generateThrowStmt(
     auto *excVTable = getExceptionVTableGlobal(module());
     builder()->CreateStore(dynamicVTable, excVTable);
   }
+
+  // 从抛出点开始进入异常展开状态，直到某个 catch 体真正开始执行才复位。
+  builder()->CreateStore(llvm::ConstantInt::getTrue(context()), excUnwinding);
 
   // SEH：抛出点不做任何清理，交给最近区域的 landing pad 在展开时执行；
   // 没有 handler 时由系统继续向外抛，未捕获则进程终止。
@@ -9239,6 +9281,12 @@ void LLVMCodeGenerator::emitSingleDestructor(size_t i) {
     builder()->CreateBr(thenBB);
   }
   builder()->SetInsertPoint(thenBB);
+  // 与 defer 相同：先消费析构标志再调用析构函数。析构函数抛异常时若清理链
+  // 被外层 catch / 清理区域接住后再次进入，已执行过的析构不会重跑。
+  if (entry.flag) {
+    builder()->CreateStore(llvm::ConstantInt::getFalse(context()),
+                           entry.flag);
+  }
   if (entry.arrayType && entry.elementCount > 0) {
     for (size_t e = 0; e < entry.elementCount; ++e) {
       llvm::Value *elementPtr = builder()->CreateGEP(
@@ -9250,11 +9298,6 @@ void LLVMCodeGenerator::emitSingleDestructor(size_t i) {
     }
   } else {
     builder()->CreateCall(dtorIt->second, {entry.storage});
-  }
-  if (entry.flag && builder()->GetInsertBlock() &&
-      !builder()->GetInsertBlock()->getTerminator()) {
-    builder()->CreateStore(llvm::ConstantInt::getFalse(context()),
-                           entry.flag);
   }
   if (builder()->GetInsertBlock() &&
       !builder()->GetInsertBlock()->getTerminator()) {

@@ -260,6 +260,18 @@ SEH 后端的形态：
    try 正常落出时 defer 在 `llvm.seh.try.end()` 之前执行，抛异常仍由本 try 的
    catch 捕获。另：try 体里无终止符的块必须在接线 `ret.cleanup` 之后再做
    `call → invoke` 转换，否则最后一块会被整块漏掉。
+8. 析构清理与异常展开期间禁止二次异常：`emitSingleDestructor` 与 defer 一样
+   先把析构标志清掉再调用析构（此前析构抛异常后标志仍为 true，SEH 会在返回
+   清理里把析构再跑一次得 775，setjmp 第二次因 handler 已恢复变成 abort）。
+   新增模块内全局 `c_hat_exception_unwinding`（i1）：`throw` 生成时先检查它，
+   已为 true 就直接调用 `abort`（terminate，Windows 退出码 `0xC0000409`）；
+   正常抛出在进入清理/RaiseException 前置 true，只有匹配到 catch 并进入
+   catch 体时才复位为 false。因此异常展开期间 defer/析构再次抛异常在两后端都
+   统一 terminate（此前 setjmp 会让新异常替换原异常并被同层 try 捕获，SEH
+   则是未处理异常 `0xE0000CA7`）。该标志只区分“当前是否处于展开状态”，不区分
+   清理项内部自捕获的 try：展开期间清理调用链上任何 `throw` 都会 terminate。
+   正常路径（块退出、return、try 正常落出）的 defer/析构抛异常仍按普通异常
+   传播：try 落出由本 try 捕获，return 清理向外传播。
 
 一条硬性限制：`llvm::Function::getPersonalityFn()` 在函数没有 personality 时
 只有 `assert` 保护，release 版 LLVM 会读不存在的 operand 槽直接崩溃，
@@ -280,6 +292,9 @@ JIT 走不到 SEH 路径，所以只有在原生产物上跑才是真验证。
 `resolveEhModel` 单测非 Windows 构建显式 `--eh=seh` 报错、`auto` 回落
 setjmp 等分支）、`Integration: defer throwing during return cleanup`（return
 清理里 defer 抛异常只执行一次且由调用者 try 捕获得 75；try 正常落出时 defer
-抛异常由本 try 捕获得 175；JIT 与原生 SEH 各跑一遍）。当前集成测试共 80 个
-用例 / 230 条断言（含 `defer` 体克隆保留重载解析名 `resolvedMangledName`、
-`null` 字面量生成空指针两个回归用例）。
+抛异常由本 try 捕获得 175；JIT 与原生 SEH 各跑一遍）、`Integration: destructor
+throwing during cleanup`（块退出析构抛异常被本 try 捕获 75、return 清理析构
+抛异常由调用者捕获 75，JIT/SEH/setjmp 一致；异常展开期间 defer 或析构再抛
+异常两后端都 terminate 0xC0000409）。当前集成测试共 81 个用例 / 240 条断言
+（含 `defer` 体克隆保留重载解析名 `resolvedMangledName`、`null` 字面量生成
+空指针两个回归用例）。
