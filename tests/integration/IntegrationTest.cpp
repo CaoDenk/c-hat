@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <llvm/Support/raw_ostream.h>
 #include <string>
 
 #ifndef _WIN32
@@ -60,6 +61,26 @@ static int compileAndRunWithModules(const std::string &source,
   if (!codeGen.verifyIR()) return -3;
   if (!codeGen.hasJIT()) return -4;
   return codeGen.runJIT("main");
+}
+
+// 只生成 IR 不执行：用于检查异常后端生成的代码形态。
+static std::string compileToIR(const std::string &source, bool seh) {
+  parser::Parser parser(source);
+  auto program = parser.parseProgram();
+  if (!program) return "";
+  semantic::SemanticAnalyzer analyzer("", false);
+  analyzer.analyze(*program);
+  if (analyzer.hasError()) return "";
+  llvm_codegen::LLVMCodeGenerator codeGen("seh_module");
+  codeGen.setSemanticModel(&analyzer.getSemanticModel());
+  codeGen.setSehExceptionModel(seh);
+  codeGen.generate(std::move(program));
+  if (!codeGen.verifyIR()) return "";
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  codeGen.getModule()->print(os, nullptr);
+  os.flush();
+  return text;
 }
 
 TEST_CASE("Integration: global variables", "[integration][global]") {
@@ -1434,6 +1455,44 @@ TEST_CASE("Integration: catch type matching", "[integration][exception]") {
       "    catch (ErrorB^ e) { return e->code + 2; }\n"
       "    return 0;\n"
       "}\n") == 7);
+}
+
+TEST_CASE("Integration: SEH exception model IR shape",
+          "[integration][exception][seh]") {
+  const std::string source =
+      "func boom(int n) -> void { throw n; }\n"
+      "func main() -> int {\n"
+      "    int r = 0;\n"
+      "    try {\n"
+      "        defer r = r + 1;\n"
+      "        boom(3);\n"
+      "    } catch (int e) {\n"
+      "        r = e;\n"
+      "    }\n"
+      "    return r;\n"
+      "}\n";
+
+  // SEH 后端：personality + invoke + catchswitch/catchpad/catchret，
+  // 不再安装 setjmp 帧。
+  const std::string sehIR = compileToIR(source, true);
+  REQUIRE_FALSE(sehIR.empty());
+  REQUIRE(sehIR.find("personality ptr @__C_specific_handler") !=
+          std::string::npos);
+  REQUIRE(sehIR.find("unwind label %catch.lpad") != std::string::npos);
+  REQUIRE(sehIR.find("catchswitch within none") != std::string::npos);
+  REQUIRE(sehIR.find("catchpad within") != std::string::npos);
+  REQUIRE(sehIR.find("catchret from") != std::string::npos);
+  REQUIRE(sehIR.find("llvm.eh.exceptioncode") != std::string::npos);
+  REQUIRE(sehIR.find("@RaiseException") != std::string::npos);
+  REQUIRE(sehIR.find("_setjmp") == std::string::npos);
+  REQUIRE(sehIR.find("longjmp") == std::string::npos);
+
+  // 默认 setjmp 后端保持不变。
+  const std::string setjmpIR = compileToIR(source, false);
+  REQUIRE_FALSE(setjmpIR.empty());
+  REQUIRE(setjmpIR.find("_setjmp") != std::string::npos);
+  REQUIRE(setjmpIR.find("__C_specific_handler") == std::string::npos);
+  REQUIRE(setjmpIR.find("catchswitch") == std::string::npos);
 }
 
 TEST_CASE("Integration: catch base class and interface",
