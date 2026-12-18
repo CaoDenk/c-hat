@@ -4,6 +4,7 @@
 #include "../src/semantic/SemanticAnalyzer.h"
 #include "../src/semantic/ModuleLoader.h"
 #include "../src/llvm/LLVMCodeGenerator.h"
+#include "../src/EhModel.h"
 #include <catch2/catch_test_macros.hpp>
 #include <csignal>
 #include <cstdio>
@@ -1538,6 +1539,36 @@ TEST_CASE("Integration: SEH exception model IR shape",
   REQUIRE(setjmpIR.find("catchswitch") == std::string::npos);
 }
 
+TEST_CASE("Integration: --eh model resolution matrix",
+          "[integration][exception][seh]") {
+  // 非 Windows 构建显式 --eh=seh 必须报错，--eh=auto 回落 setjmp。
+  auto nonWinSeh = resolveEhModel("seh", false, false);
+  REQUIRE_FALSE(nonWinSeh.useSeh);
+  REQUIRE(nonWinSeh.error.find("Windows x64") != std::string::npos);
+  auto nonWinAuto = resolveEhModel("auto", false, false);
+  REQUIRE(nonWinAuto.error.empty());
+  REQUIRE_FALSE(nonWinAuto.useSeh);
+  REQUIRE_FALSE(resolveEhModel("setjmp", false, false).useSeh);
+  REQUIRE(resolveEhModel("setjmp", false, false).error.empty());
+  // Windows：原生产物 auto→seh，JIT 回落 setjmp；显式 seh+JIT 报错。
+  auto winAuto = resolveEhModel("auto", false, true);
+  REQUIRE(winAuto.error.empty());
+  REQUIRE(winAuto.useSeh);
+  REQUIRE_FALSE(resolveEhModel("auto", true, true).useSeh);
+  REQUIRE(resolveEhModel("auto", true, true).error.empty());
+  REQUIRE(resolveEhModel("seh", false, true).useSeh);
+  REQUIRE(resolveEhModel("seh", false, true).error.empty());
+  auto sehJit = resolveEhModel("seh", true, true);
+  REQUIRE_FALSE(sehJit.useSeh);
+  REQUIRE(sehJit.error.find("--run") != std::string::npos);
+  REQUIRE(resolveEhModel("setjmp", false, true).error.empty());
+  // 非法取值直接报错。
+  auto bogus = resolveEhModel("bogus", false, true);
+  REQUIRE_FALSE(bogus.useSeh);
+  REQUIRE(bogus.error.find("bogus") != std::string::npos);
+  REQUIRE_FALSE(resolveEhModel("bogus", false, false).error.empty());
+}
+
 #ifdef _WIN32
 // 用真实编译器进程生成原生 exe 再运行：JIT 走不到 SEH 路径（.pdata 由 PE
 // 加载器注册），只有原生产物才能验证真实的栈展开。flags 为空即默认 --eh。
@@ -1626,6 +1657,92 @@ TEST_CASE("Integration: native exe unwinds through SEH by default",
 
   REQUIRE(compileNativeAndRun(source, "--eh=seh", "seh_explicit") == 103);
   REQUIRE(compileNativeAndRun(source, "--eh=setjmp", "setjmp_explicit") == 103);
+}
+
+TEST_CASE("Integration: SEH async unwinds hardware access violation",
+          "[integration][exception][seh][native][async]") {
+  // 非本语言抛出的硬件异常（空指针解引用 → 0xC0000005）也必须穿帧：
+  // 普通 call 上的故障不在 .pdata 的 IP→state 表里，靠模块标志 eh-asynch
+  // 让代码生成给含可能出错指令的整块打状态区间，才会落进 SEH landing pad。
+  const std::string singleFrame =
+      "extern \"C\" { func ExitProcess(int code) -> void; }\n"
+      "func main() -> int {\n"
+      "    defer ExitProcess(41);\n"
+      "    int^ p = null;\n"
+      "    var v = p^;\n"
+      "    return 0;\n"
+      "}\n";
+  std::string asyncLog;
+  REQUIRE(compileNativeAndRun(singleFrame, "--dump-ir", "seh_async_av",
+                              &asyncLog) == 41);
+  REQUIRE(asyncLog.find("eh-asynch") != std::string::npos);
+  REQUIRE(asyncLog.find("llvm.seh.try.begin") != std::string::npos);
+
+  // 多层 try / 函数级 defer 的展开顺序：内层 try defer(2) → 内层函数 defer(1)
+  // → 外层 try defer(4) → 外层函数 defer(3)，累计成退出码 2143。
+  const std::string multiFrame =
+      "extern \"C\" { func ExitProcess(int code) -> void; }\n"
+      "class Box { int value; }\n"
+      "func inner(Box^ b) -> void {\n"
+      "    defer b->value = b->value * 10 + 1;\n"
+      "    try {\n"
+      "        defer b->value = b->value * 10 + 2;\n"
+      "        int^ p = null;\n"
+      "        var v = p^;\n"
+      "        b->value = 99;\n"
+      "    } catch (...) {\n"
+      "        b->value = 999;\n"
+      "    }\n"
+      "    b->value = 998;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    defer ExitProcess(b->value);\n"
+      "    defer b->value = b->value * 10 + 3;\n"
+      "    try {\n"
+      "        defer b->value = b->value * 10 + 4;\n"
+      "        inner(b);\n"
+      "        b->value = 997;\n"
+      "    } catch (...) {\n"
+      "        b->value = 996;\n"
+      "    }\n"
+      "    b->value = 995;\n"
+      "    return 0;\n"
+      "}\n";
+  std::string orderLog;
+  REQUIRE(compileNativeAndRun(multiFrame, "--dump-ir", "seh_async_av_order",
+                              &orderLog) == 2143);
+  // try 正常出口也要用 invoke 调 seh.try.end（退状态回父级）。
+  REQUIRE(orderLog.find("llvm.seh.try.end") != std::string::npos);
+}
+
+TEST_CASE("Integration: SEH async keeps nested try/catch nesting",
+          "[integration][exception][seh][native][async]") {
+  // 异步状态下嵌套 try 的 catchswitch 通过 unwind 目标建立父子状态：
+  // 内层 try defer(2) → catch(int e) 记 5 → throw 6 → 外层 try defer(1)
+  // → 外层 catch e=6：251*10+6 = 2516。
+  const std::string source =
+      "class Box { int value; }\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    try {\n"
+      "        defer b->value = b->value * 10 + 1;\n"
+      "        try {\n"
+      "            defer b->value = b->value * 10 + 2;\n"
+      "            throw 5;\n"
+      "        } catch (int e) {\n"
+      "            b->value = b->value * 10 + e;\n"
+      "            throw e + 1;\n"
+      "        }\n"
+      "        b->value = b->value * 10 + 9;\n"
+      "    } catch (int e) {\n"
+      "        return b->value * 10 + e;\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n";
+  REQUIRE(compileNativeAndRun(source, "", "seh_async_nested") == 2516);
 }
 #endif
 

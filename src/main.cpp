@@ -4,6 +4,7 @@
 #include "semantic/ModuleLoader.h"
 #include "llvm/LLVMCodeGenerator.h"
 #include "Diagnostics.h"
+#include "EhModel.h"
 #include <argparse/argparse.hpp>
 #include <cstdlib>
 #include <filesystem>
@@ -283,34 +284,19 @@ int main(int argc, char *argv[]) {
     }
     c_hat::llvm_codegen::LLVMCodeGenerator codeGen("c_hat_module");
     codeGen.setSemanticModel(&semanticAnalyzer.getSemanticModel());
-    bool useSeh = false;
-    if (ehModel == "seh") {
-      useSeh = true;
-    } else if (ehModel == "setjmp") {
-      useSeh = false;
-    } else if (ehModel == "auto") {
-      // 原生产物由 PE 加载器自动注册 .pdata，Windows 上默认走 SEH 真栈展开；
-      // JIT 无法注册 .pdata，只能继续用 setjmp。
+    auto ehResolution = c_hat::resolveEhModel(
+        ehModel, runJIT,
 #ifdef _WIN32
-      useSeh = !runJIT;
+        true
 #else
-      useSeh = false;
+        false
 #endif
-    } else {
-      std::println("Error: --eh 取值为 auto、setjmp 或 seh，收到 '{}'",
-                   ehModel);
+    );
+    if (!ehResolution.error.empty()) {
+      std::println("{}", ehResolution.error);
       return 1;
     }
-    if (useSeh) {
-      if (runJIT) {
-        std::println("Error: --eh=seh 需要原生产物；JIT 无法注册 .pdata，"
-                     "请去掉 --run 或改用 --eh=setjmp");
-        return 1;
-      }
-#ifndef _WIN32
-      std::println("Error: --eh=seh 只支持 Windows x64（__C_specific_handler）");
-      return 1;
-#endif
+    if (ehResolution.useSeh) {
       codeGen.setSehExceptionModel(true);
     }
     codeGen.generate(std::move(program));

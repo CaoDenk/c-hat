@@ -599,6 +599,12 @@ std::vector<std::string> LLVMCodeGenerator::exceptionClassNamesForCatch(
 }
 
 void LLVMCodeGenerator::generate(std::unique_ptr<ast::Program> program) {
+  // SEH 后端打开异步展开（等价于 MSVC /EHa）：LLVM 会把每个基本块里可能
+  // 出错指令的 IP 区间映射到状态表（llvm.seh.try.begin/end 维护状态），
+  // 访问违例、除零这类非 call 触发的硬件异常才能走到 landing pad。
+  if (sehExceptionModel_) {
+    module()->addModuleFlag(llvm::Module::Warning, "eh-asynch", 1);
+  }
   collectInterfaceInfo(*program);
 
   // 先添加内置类型 literalview 到 structTypes_
@@ -8283,6 +8289,28 @@ llvm::Value *setjmpResult =
 namespace {
 // C^ 自定义 SEH 异常码（0xE0000000 起为微软保留的用户自定义区间）。
 constexpr uint32_t kCHatExceptionCode = 0xE0000CA7u;
+
+// 给 catchswitch 接上 unwind 目标（异步状态表据此建立父子状态）。
+// unwind to caller 的 catchswitch 根本没预留 unwind 目标操作数，
+// setUnwindDest 会断言失败或覆盖 handler 槽，只能重建一条同形状的指令。
+llvm::CatchSwitchInst *sehAttachUnwindDest(llvm::CatchSwitchInst *cs,
+                                           llvm::BasicBlock *unwindDest) {
+  if (cs->hasUnwindDest()) {
+    cs->setUnwindDest(unwindDest);
+    return cs;
+  }
+  llvm::CatchSwitchInst *replacement = llvm::CatchSwitchInst::Create(
+      cs->getParentPad(), unwindDest, cs->getNumHandlers(), cs->getName(),
+      cs);
+  for (auto it = cs->handler_begin(); it != cs->handler_end(); ++it) {
+    llvm::BasicBlock *handlerBB = *it;
+    replacement->addHandler(handlerBB);
+    auto *pad = llvm::cast<llvm::CatchPadInst>(handlerBB->getFirstNonPHI());
+    pad->setCatchSwitch(replacement);
+  }
+  cs->eraseFromParent();
+  return replacement;
+}
 } // namespace
 
 void LLVMCodeGenerator::ensureSehPersonality(llvm::Function *function) {
@@ -8420,11 +8448,28 @@ llvm::BasicBlock *LLVMCodeGenerator::emitSehLandingPad(
 
 bool LLVMCodeGenerator::emitSehFunctionCleanupRegion(
     llvm::Function *function) {
-  if (!function) {
+  if (!function || function->empty()) {
     return false;
   }
   llvm::Type *i32Ty = llvm::Type::getInt32Ty(context());
   llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
+
+  // 异步展开（模块标志 eh-asynch）按基本块状态表派发异常：入口块末尾放一个
+  // invoke llvm.seh.try.begin()，整函数才进入“函数清理区域”状态，访存/除法
+  // 这类非 call 指令上的硬件异常（访问违例、除零）才会落到 fn.lpad。
+  // 静态 alloca 必须留在入口块，所以把 alloca 之后的指令切到 fn.body。
+  llvm::BasicBlock *entryBB = &function->getEntryBlock();
+  llvm::Instruction *splitBefore = nullptr;
+  for (auto &inst : *entryBB) {
+    if (llvm::isa<llvm::AllocaInst>(inst)) {
+      splitBefore = inst.getNextNode();
+    }
+  }
+  if (!splitBefore) {
+    splitBefore = &entryBB->front();
+  }
+  llvm::BasicBlock *bodyStartBB =
+      entryBB->splitBasicBlock(splitBefore, "fn.body");
 
   // 此刻共享清理链尚未生成，函数里的块就是函数体。
   std::vector<llvm::BasicBlock *> body;
@@ -8436,6 +8481,28 @@ bool LLVMCodeGenerator::emitSehFunctionCleanupRegion(
   llvm::Value *padToken = nullptr;
   llvm::BasicBlock *lpadBB =
       emitSehLandingPad(function, "fn", dispatchBB, padToken);
+
+  entryBB->getTerminator()->eraseFromParent();
+  builder()->SetInsertPoint(entryBB);
+  builder()->CreateInvoke(
+      llvm::Intrinsic::getDeclaration(module(), llvm::Intrinsic::seh_try_begin),
+      bodyStartBB, lpadBB);
+
+  // 函数内其余顶层 catchswitch（try 区域的 landing pad）挂到本区域下：
+  // 同步语义不变（catchpad 体只有 catchret，不可能抛异常），但异步状态表
+  // 能沿 catchswitch 的 unwind 目标建立父子状态，内层区域的
+  // SEHUnwindMap[state].ToState 会指回函数级状态。
+  for (auto *bb : body) {
+    auto *term = bb->getTerminator();
+    if (!term) {
+      continue;
+    }
+    if (auto *cs = llvm::dyn_cast<llvm::CatchSwitchInst>(term)) {
+      if (!cs->getUnwindDest()) {
+        sehAttachUnwindDest(cs, lpadBB);
+      }
+    }
+  }
 
   // funclet 内部的块不能改调用：invoke 的 unwind 目标必须落在同一个
   // funclet 的 pad 上，跨 funclet 会直接让 IR 非法。
@@ -8494,10 +8561,12 @@ llvm::Value *LLVMCodeGenerator::generateTryStmtSeh(
     before.insert(&bb);
   }
 
+  llvm::BasicBlock *beginBB =
+      llvm::BasicBlock::Create(context(), "try.begin", func);
   llvm::BasicBlock *tryBB =
       llvm::BasicBlock::Create(context(), "trybody", func);
   llvm::BasicBlock *endBB = llvm::BasicBlock::Create(context(), "tryend");
-  builder()->CreateBr(tryBB);
+  builder()->CreateBr(beginBB);
   builder()->SetInsertPoint(tryBB);
 
   // try 块内的 defer/析构在异常路径上由本区域的 landing pad 执行。
@@ -8506,9 +8575,7 @@ llvm::Value *LLVMCodeGenerator::generateTryStmtSeh(
   tryCleanupMarkers_.push_back({deferStart, dtorStart});
   generateStatement(std::move(tryStmt->tryBlock));
   tryCleanupMarkers_.pop_back();
-  if (!builder()->GetInsertBlock()->getTerminator()) {
-    builder()->CreateBr(endBB);
-  }
+  llvm::BasicBlock *fallthroughBB = builder()->GetInsertBlock();
 
   std::vector<llvm::BasicBlock *> region;
   for (auto &bb : *func) {
@@ -8521,6 +8588,35 @@ llvm::Value *LLVMCodeGenerator::generateTryStmtSeh(
   llvm::Value *padToken = nullptr;
   llvm::BasicBlock *lpadBB =
       emitSehLandingPad(func, "catch", dispatchBB, padToken);
+
+  // 异步展开：try.begin 把 try 区域标成“本 try 状态”，正常出口的
+  // try.end 把状态还回父状态（没有父区域时即 -1）。这样 try 块里
+  // 访存/除法指令上的硬件异常也会进入 catch.lpad。
+  llvm::Function *tryBeginFn = llvm::Intrinsic::getDeclaration(
+      module(), llvm::Intrinsic::seh_try_begin);
+  llvm::Function *tryEndFn = llvm::Intrinsic::getDeclaration(
+      module(), llvm::Intrinsic::seh_try_end);
+  builder()->SetInsertPoint(beginBB);
+  builder()->CreateInvoke(tryBeginFn, tryBB, lpadBB);
+  if (!fallthroughBB->getTerminator()) {
+    builder()->SetInsertPoint(fallthroughBB);
+    builder()->CreateInvoke(tryEndFn, endBB, lpadBB);
+  }
+
+  // 嵌套在本 try 块内的 try 区域：其 landing pad 的 unwind 目标挂到本层
+  // lpad，异步状态表据此把内层状态的父状态指到本层。
+  for (auto *bb : region) {
+    auto *term = bb->getTerminator();
+    if (!term) {
+      continue;
+    }
+    if (auto *cs = llvm::dyn_cast<llvm::CatchSwitchInst>(term)) {
+      if (!cs->getUnwindDest()) {
+        sehAttachUnwindDest(cs, lpadBB);
+      }
+    }
+  }
+
   convertCallsToInvokes(region, lpadBB);
 
   // 分发：先确认是本语言抛出的异常（RaiseException 带自定义码），
@@ -9273,17 +9369,20 @@ bool LLVMCodeGenerator::finishCleanupFunction(llvm::Function *function,
     return false;
   }
 
-  // SEH：把整函数当成 catch-all 区域，异常穿过时先跑本函数的清理。
-  if (sehExceptionModel_ && hasCleanup) {
-    emitSehFunctionCleanupRegion(function);
-  }
-
+  // 先准备好共享清理链的入口块（只创建不插入函数），并让正常落出块接上
+  // 终止指令：SEH 区域转换按“已终止的块”扫描并改写调用，落出块没终止符
+  // 就会被整块漏掉（void 函数最后一句是调用、没有 return 时就是这种情况）。
   getReturnCleanupBlock();
 
   // 正常落出路径同样汇入共享清理链。
   if (fallthroughBB && !fallthroughBB->getTerminator()) {
     builder()->SetInsertPoint(fallthroughBB);
     builder()->CreateBr(returnCleanupBB_);
+  }
+
+  // SEH：把整函数当成 catch-all 区域，异常穿过时先跑本函数的清理。
+  if (sehExceptionModel_ && hasCleanup) {
+    emitSehFunctionCleanupRegion(function);
   }
 
   function->insert(function->end(), returnCleanupBB_);

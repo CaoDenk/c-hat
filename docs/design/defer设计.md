@@ -233,6 +233,21 @@ SEH 后端的形态：
    重新 `RaiseException` 不会被本帧二次捕获。
 5. `throw` 只写异常全局 + `RaiseException` + `unreachable`，不在抛出点内联任何
    清理——清理交由最近区域的 dispatch 完成。
+6. 异步展开（硬件 / 非本语言异常）：模块加 `!{i32 2, !"eh-asynch", i32 1}`。
+   默认 SEH 状态表只覆盖 `invoke` 调用指令自身的 PC 区间，访问违例（空指针
+   解引用 → 0xC0000005）这类在普通指令上触发的故障不会落进 landing pad；
+   开 `eh-asynch` 后 LLVM 按基本块输出 IP→state 区间。为此函数入口用
+   `invoke llvm.seh.try.begin()` 进入函数级清理状态（alloca 留在入口块），
+   每层 try 在 try 体前 `invoke llvm.seh.try.begin()`、正常落出时
+   `invoke llvm.seh.try.end()` 退回父状态；嵌套 try 的内层 `catchswitch`
+   通过 `unwind` 目标挂到外层 landing pad，形成父子状态链。LLVM 18 的
+   `CatchSwitchInst::setUnwindDest` 只对创建时带 unwind 目标的实例有效，
+   `unwind to caller` 的必须重建同形状 `catchswitch` 并改 catchpad 的父引用。
+   外部异常码仍不进 `catch (...)`（dispatch 见到非本语言码就带原码重抛），
+   但各层 try defer / 函数级 defer / 析构会按展开顺序执行。
+7. 已知边角：try 体内直接 `return` 的路径走 `ret.cleanup` 而不经过
+   `llvm.seh.try.end`，该链上的异步状态可能仍是本 try 的状态；且 try 体里
+   无终止符的块在接线 `ret.cleanup` 之后才做 `call → invoke` 转换，顺序不能反。
 
 一条硬性限制：`llvm::Function::getPersonalityFn()` 在函数没有 personality 时
 只有 `assert` 保护，release 版 LLVM 会读不存在的 operand 槽直接崩溃，
@@ -244,3 +259,11 @@ default` 用真实编译器进程（路径由 CMake 通过 `C_HAT_COMPILER_EXE` 
 `--eh`、`--eh=seh`、`--eh=setjmp` 三者退出码都是 103；默认那次还带
 `--dump-ir` 断言 IR 含 `__C_specific_handler`/`catchswitch` 且没有 `_setjmp`。
 JIT 走不到 SEH 路径，所以只有在原生产物上跑才是真验证。
+
+异步展开的用例：`Integration: SEH async unwinds hardware access violation`
+（空指针 AV + defer 退出 41；多层 try / 函数级 defer 的执行顺序累计成退出码
+2143；`--dump-ir` 断言含 `eh-asynch` 与 `llvm.seh.try.begin/end`）、
+`Integration: SEH async keeps nested try/catch nesting`（嵌套 throw/catch
+重抛得 2516）、`Integration: --eh model resolution matrix`（纯函数
+`resolveEhModel` 单测非 Windows 构建显式 `--eh=seh` 报错、`auto` 回落
+setjmp 等分支）。当前集成测试共 77 个用例 / 223 条断言。
