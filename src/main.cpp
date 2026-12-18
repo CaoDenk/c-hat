@@ -132,9 +132,10 @@ int main(int argc, char *argv[]) {
       .default_value(false)
       .implicit_value(true);
   argParser.add_argument("--eh")
-      .help("Exception model: setjmp (default, JIT-compatible) or seh "
+      .help("Exception model: auto (default: seh for native Windows "
+            "executables, setjmp for JIT and non-Windows), setjmp, or seh "
             "(Windows x64 invoke/landingpad + __C_specific_handler, native only)")
-      .default_value(std::string("setjmp"));
+      .default_value(std::string("auto"));
   argParser.add_argument("--stdlib-path")
       .help("Path to the standard library")
       .default_value(std::string(""));
@@ -282,12 +283,34 @@ int main(int argc, char *argv[]) {
     }
     c_hat::llvm_codegen::LLVMCodeGenerator codeGen("c_hat_module");
     codeGen.setSemanticModel(&semanticAnalyzer.getSemanticModel());
+    bool useSeh = false;
     if (ehModel == "seh") {
+      useSeh = true;
+    } else if (ehModel == "setjmp") {
+      useSeh = false;
+    } else if (ehModel == "auto") {
+      // 原生产物由 PE 加载器自动注册 .pdata，Windows 上默认走 SEH 真栈展开；
+      // JIT 无法注册 .pdata，只能继续用 setjmp。
+#ifdef _WIN32
+      useSeh = !runJIT;
+#else
+      useSeh = false;
+#endif
+    } else {
+      std::println("Error: --eh 取值为 auto、setjmp 或 seh，收到 '{}'",
+                   ehModel);
+      return 1;
+    }
+    if (useSeh) {
       if (runJIT) {
         std::println("Error: --eh=seh 需要原生产物；JIT 无法注册 .pdata，"
-                     "请去掉 --run 或用默认 --eh=setjmp");
+                     "请去掉 --run 或改用 --eh=setjmp");
         return 1;
       }
+#ifndef _WIN32
+      std::println("Error: --eh=seh 只支持 Windows x64（__C_specific_handler）");
+      return 1;
+#endif
       codeGen.setSehExceptionModel(true);
     }
     codeGen.generate(std::move(program));

@@ -1,4 +1,4 @@
-// SEH 后端行为验证（原生产物，--eh=seh）
+// SEH 后端行为验证（原生产物；Windows 上 --eh 默认即 seh）
 //   期望退出码 308
 int g_defer_ran = 0;
 

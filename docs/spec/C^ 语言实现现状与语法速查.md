@@ -401,12 +401,12 @@ extern "C" {
 
 ### 异常实现限制（v1）
 
-- 有两条后端，用 `--eh` 选择，默认 `setjmp`：
-  - `--eh=setjmp`（默认，JIT 唯一可选）：`_setjmp` 帧 + 全局 handler 链 + `longjmp` 传播异常，不是文档里描述的零开销表驱动模型。
-  - `--eh=seh`（仅原生产物）：`invoke` + `landingpad` + Windows `__C_specific_handler` personality，由系统做真栈展开。JIT 无法注册 `.pdata`，所以 `--eh=seh` 与 `--run` 互斥（编译器直接报错）。
+- 有两条后端，用 `--eh` 选择，默认 `auto`（Windows 原生产物选 `seh`，`--run` 的 JIT 与非 Windows 构建选 `setjmp`）；也可显式 `--eh=setjmp` / `--eh=seh`，其他取值编译器报错退出 1：
+  - `--eh=setjmp`（JIT 唯一可选）：`_setjmp` 帧 + 全局 handler 链 + `longjmp` 传播异常，不是文档里描述的零开销表驱动模型。
+  - `--eh=seh`（仅 Windows x64 原生产物）：`invoke` + `landingpad` + Windows `__C_specific_handler` personality，由系统做真栈展开。JIT 无法注册 `.pdata`，所以 `--eh=seh` 与 `--run` 互斥（编译器直接报错）；非 Windows 构建也直接报错。
 - Windows x64 的 UCRT `_setjmp` 有一个隐藏的 `Frame` 参数，`longjmp` 会拿它和 CET shadow stack 指针比较：不一致时走 `RtlUnwind` 逐帧展开，而 LLVM 生成的函数（prologue 可能是 `lea rbp,[rsp+N]`）无法可靠提供精确目标帧，嵌套 try 会报 `STATUS_BAD_STACK`。生成代码固定传 `null`，让 `_longjmp` 始终走"直接恢复寄存器并跳转"的快速路径；defer/析构清理本来就由生成代码显式完成，不依赖 unwind 回调。系统强制开启 CET 影子栈时这条快速路径仍可能触发 `RtlUnwind` 崩溃——这正是引入 SEH 后端的原因。
 - SEH 后端要点：try 区域内的可抛调用转成 `invoke`（intrinsic 与 `nounwind` 调用不转）；landing pad 是 catch-all（`catchswitch within none` → `catchpad [ptr null]` → `catchret`），真正处理代码在 `catchret` 之后的普通块，因此清理代码不需要 `"funclet"` bundle；dispatch 用 `llvm.eh.exceptioncode` 区分本语言异常（`0xE0000CA7`）与外部异常，外部异常原码继续抛；含 defer/析构的函数整体是一个 catch-all 区域，异常穿过时执行清理后用原码重抛。
-- 该实现已在四条路径验证：CLI `--run`（JIT，setjmp）、原生 exe（内嵌 lld-link，setjmp/SEH 两套）、Catch2 集成测试；嵌套 try、跨函数 throw、catch 内重抛均正常。
+- 该实现已在四条路径验证：CLI `--run`（JIT，setjmp）、原生 exe（内嵌 lld-link，默认 SEH / 显式 setjmp 两套）、Catch2 集成测试；嵌套 try、跨函数 throw、catch 内重抛均正常。Windows 上集成测试有一条原生用例会调真实编译器进程生成 exe 再运行（`-DC_HAT_COMPILER_EXE` 由 CMake 注入，默认 `--eh` 走 SEH 且退出码 103 与 `--eh=seh`/`--eh=setjmp` 一致），非 Windows 构建该用例不编译。
 - 原生 SEH 产物在 PE 头里能看到 `.pdata` + Exception Directory，展开由 PE 加载器自动注册，无需手工 `RtlAddFunctionTable`。
 - `catch (T e)` 按书写顺序匹配：数值类型精确匹配；类指针支持派生类到基类匹配；接口指针支持实现类/子接口匹配；`catch (...)` 接受所有异常。
 - 类/接口指针抛出时记录对象 vtable；带 vtable 的对象按动态类型匹配，不再局限于 throw 的静态指针类型。无 vtable 的类仍退化为静态类型标签。
@@ -428,7 +428,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 71 个 JIT/端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块，共 190 条断言）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 74 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块，共 199 条断言）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 
@@ -476,7 +476,8 @@ cmake --build build -j
 ```bash
 ./build/src/c_hat_compiler hello.ch --run          # JIT，直接跑
 ./build/src/c_hat_compiler hello.ch                # 生成 hello.o，再链接成 hello
-./build/src/c_hat_compiler hello.ch --eh=seh       # 原生 exe，异常走 SEH 表驱动展开
+./build/src/c_hat_compiler hello.ch --eh=seh       # 强制 SEH（Windows 原生默认已是 seh，显式写可用于跨平台脚本）
+./build/src/c_hat_compiler hello.ch --eh=setjmp    # 强制 setjmp/longjmp 后端
 ./build/src/c_hat_compiler hello.ch --emit-llvm    # 生成 hello.ll
 ./build/src/c_hat_compiler hello.ch --emit-asm     # 生成 hello.s
 ./build/src/c_hat_compiler hello.ch --dump-ir --no-verify  # 调试非法 IR

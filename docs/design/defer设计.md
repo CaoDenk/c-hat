@@ -205,14 +205,16 @@ C^ 是一门强 RAII 语言（支持析构函数），为什么还需要 `defer`
 
 ## 7. 异常路径后端：setjmp 与 SEH
 
-`--eh` 选择异常实现，默认 `setjmp`：
+`--eh` 选择异常实现，默认 `auto`：Windows 原生产物自动选 `seh`，
+`--run`（JIT）与非 Windows 构建选 `setjmp`。也可以显式指定
+`--eh=setjmp` / `--eh=seh`，其他取值直接报错退出。
 
-* `--eh=setjmp`（默认，JIT 唯一可用）：`_setjmp` 帧 + 全局 handler 链 + `longjmp`。
+* `--eh=setjmp`（JIT 唯一可用）：`_setjmp` 帧 + 全局 handler 链 + `longjmp`。
   快，但 `longjmp` 是"跳转"而非"展开"，系统强制开启 CET 影子栈时会走
   `RtlUnwind` 并崩溃，且不会逐个栈帧调用清理。
-* `--eh=seh`（仅原生产物）：LLVM `invoke` + `landingpad` + Windows
+* `--eh=seh`（仅 Windows x64 原生产物）：LLVM `invoke` + `landingpad` + Windows
   `__C_specific_handler` personality，由系统做真栈展开。JIT 无法注册
-  `.pdata`，所以与 `--run` 互斥。
+  `.pdata`，所以与 `--run` 互斥；非 Windows 构建也直接报错。
 
 SEH 后端的形态：
 
@@ -235,3 +237,10 @@ SEH 后端的形态：
 一条硬性限制：`llvm::Function::getPersonalityFn()` 在函数没有 personality 时
 只有 `assert` 保护，release 版 LLVM 会读不存在的 operand 槽直接崩溃，
 必须先用 `hasPersonalityFn()` 判断。
+
+验证：`tests/integration` 的 `Integration: native exe unwinds through SEH by
+default` 用真实编译器进程（路径由 CMake 通过 `C_HAT_COMPILER_EXE` 注入）把
+`seh_unwind` 的双层异常 + defer + 析构源码编译成原生 exe 再运行，要求默认
+`--eh`、`--eh=seh`、`--eh=setjmp` 三者退出码都是 103；默认那次还带
+`--dump-ir` 断言 IR 含 `__C_specific_handler`/`catchswitch` 且没有 `_setjmp`。
+JIT 走不到 SEH 路径，所以只有在原生产物上跑才是真验证。

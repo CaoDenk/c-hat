@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <llvm/Support/raw_ostream.h>
@@ -1536,6 +1537,97 @@ TEST_CASE("Integration: SEH exception model IR shape",
   REQUIRE(setjmpIR.find("__C_specific_handler") == std::string::npos);
   REQUIRE(setjmpIR.find("catchswitch") == std::string::npos);
 }
+
+#ifdef _WIN32
+// 用真实编译器进程生成原生 exe 再运行：JIT 走不到 SEH 路径（.pdata 由 PE
+// 加载器注册），只有原生产物才能验证真实的栈展开。flags 为空即默认 --eh。
+static int compileNativeAndRun(const std::string &source,
+                               const std::string &flags,
+                               const std::string &caseName,
+                               std::string *compileLog = nullptr) {
+  namespace fs = std::filesystem;
+  fs::path dir = fs::temp_directory_path() / ("c_hat_native_" + caseName);
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  fs::path src = dir / "case.ch";
+  fs::path exe = dir / "case.exe";
+  fs::path log = dir / "compile.log";
+  {
+    std::ofstream out(src, std::ios::binary | std::ios::trunc);
+    out << source;
+  }
+  fs::remove(exe, ec);
+  fs::remove(log, ec);
+
+  // 命令以 cd 开头，system() 交给 cmd /c 时不会被剥引号；先切到临时目录，
+  // 编译器顺手生成的 <stem>.obj 也就落在临时目录里。
+  std::string compileCmd = "cd /d \"" + dir.string() + "\" && \"" +
+                           std::string(C_HAT_COMPILER_EXE) + "\" \"" +
+                           src.string() + "\" " + flags + " -o \"" +
+                           exe.string() + "\" > \"" + log.string() + "\" 2>&1";
+  int compileRc = std::system(compileCmd.c_str());
+  if (compileLog) {
+    std::ifstream in(log, std::ios::binary);
+    compileLog->assign(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+  }
+  if (compileRc != 0 || !fs::exists(exe)) return -1000 - compileRc;
+
+  return std::system(("cmd /c \"\"" + exe.string() + "\"\"").c_str());
+}
+#endif
+
+#ifdef _WIN32
+TEST_CASE("Integration: native exe unwinds through SEH by default",
+          "[integration][exception][seh][native]") {
+  // 双层异常 + defer + 析构（同 examples/seh_unwind.ch）：
+  // 默认 --eh=auto 在 Windows 原生产物上必须选 seh，行为与显式 --eh=seh、
+  // --eh=setjmp 完全一致（退出码 103，b->value == 7291）。
+  const std::string source =
+      "class Box { int value; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    ~C() { p->value = p->value * 10 + 9; }\n"
+      "}\n"
+      "func inner(Box^ b, int n) -> void {\n"
+      "    defer b->value = b->value * 10 + 7;\n"
+      "    throw n;\n"
+      "}\n"
+      "func work(Box^ b) -> int {\n"
+      "    defer b->value = b->value * 10 + 1;\n"
+      "    {\n"
+      "        C c = C(b);\n"
+      "        try {\n"
+      "            defer b->value = b->value * 10 + 2;\n"
+      "            inner(b, 3);\n"
+      "        } catch (int e) {\n"
+      "            throw e + 100;\n"
+      "        }\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    int r = 0;\n"
+      "    try { work(b); } catch (int e) { r = e; }\n"
+      "    if (b->value != 7291) { return 90; }\n"
+      "    return r;\n"
+      "}\n";
+
+  // 默认即 SEH：IR 里能看到 personality/landingpad，且没有 setjmp 帧。
+  std::string defaultLog;
+  REQUIRE(compileNativeAndRun(source, "--dump-ir", "seh_default", &defaultLog) ==
+          103);
+  REQUIRE(defaultLog.find("__C_specific_handler") != std::string::npos);
+  REQUIRE(defaultLog.find("catchswitch") != std::string::npos);
+  REQUIRE(defaultLog.find("_setjmp") == std::string::npos);
+
+  REQUIRE(compileNativeAndRun(source, "--eh=seh", "seh_explicit") == 103);
+  REQUIRE(compileNativeAndRun(source, "--eh=setjmp", "setjmp_explicit") == 103);
+}
+#endif
 
 TEST_CASE("Integration: catch base class and interface",
           "[integration][exception][oop]") {
