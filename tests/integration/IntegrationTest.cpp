@@ -1457,6 +1457,48 @@ TEST_CASE("Integration: catch type matching", "[integration][exception]") {
       "}\n") == 7);
 }
 
+TEST_CASE("Integration: block scope restores outer binding",
+          "[integration][scope]") {
+  // 块内同名变量不能把外层绑定永久改掉（否则块外的赋值写进失效 alloca）。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var y = 7;\n"
+      "    {\n"
+      "        var y = 99;\n"
+      "        y = 100;\n"
+      "    }\n"
+      "    y = y + 1;\n"
+      "    return y;\n"
+      "}\n") == 8);
+}
+
+TEST_CASE("Integration: defer reads current value",
+          "[integration][defer][capture]") {
+  // 引用语义：defer 读到清理时刻的最新值，不是注册时的值。
+  REQUIRE(compileAndRun(
+      "var seen = 0;\n"
+      "func probe() -> void {\n"
+      "    var x = 1;\n"
+      "    defer seen = x;\n"
+      "    x = 42;\n"
+      "}\n"
+      "func main() -> int { probe(); return seen; }\n") == 42);
+
+  // 同名变量被内层块遮蔽时，外层 defer 仍读外层变量。
+  REQUIRE(compileAndRun(
+      "var seen = 0;\n"
+      "func probe() -> void {\n"
+      "    var y = 7;\n"
+      "    defer seen = y;\n"
+      "    {\n"
+      "        var y = 99;\n"
+      "        y = 100;\n"
+      "    }\n"
+      "    y = y + 1;\n"
+      "}\n"
+      "func main() -> int { probe(); return seen; }\n") == 8);
+}
+
 TEST_CASE("Integration: SEH exception model IR shape",
           "[integration][exception][seh]") {
   const std::string source =

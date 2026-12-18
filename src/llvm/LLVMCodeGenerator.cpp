@@ -7216,6 +7216,10 @@ llvm::Value *LLVMCodeGenerator::generateCompoundStmt(
   deferScopeMarkers_.push_back(deferMarker);
   const size_t destructorMarker = destructorEntries_.size();
   destructorScopeMarkers_.push_back(destructorMarker);
+  // 块作用域：块内声明的新变量不应泄漏到外层，块内同名变量也不能把
+  // 外层的绑定永久改掉。否则 `{ int y = 99; } y = y + 1;` 会把外层的
+  // 名字指向块内那个已失效的 alloca，外层变量被静默冻结。
+  std::unordered_map<std::string, llvm::Value *> outerBindings = namedValues_;
 
   for (size_t i = 0; i < compoundStmt->statements.size(); ++i) {
     auto &stmt = compoundStmt->statements[i];
@@ -7268,6 +7272,8 @@ llvm::Value *LLVMCodeGenerator::generateCompoundStmt(
   if (!destructorScopeMarkers_.empty()) {
     destructorScopeMarkers_.pop_back();
   }
+  // 清理代码生成完之后再撤掉块内绑定：defer 体要能看到本块的名字。
+  namedValues_ = std::move(outerBindings);
   return nullptr;
 }
 
