@@ -21,6 +21,12 @@ class LLVMCodeGenerator {
 public:
   explicit LLVMCodeGenerator(const std::string &moduleName);
   void setSemanticModel(const c_hat::semantic::SemanticModel *model) { semanticModel_ = model; }
+  // 异常实现模型：
+  //   false（默认）setjmp/longjmp —— JIT 与原生都可用；
+  //   true         Windows x64 SEH（invoke/landingpad + __C_specific_handler），
+  //                依赖 PE 加载器注册 .pdata，仅原生 exe 可用。
+  void setSehExceptionModel(bool enable) { sehExceptionModel_ = enable; }
+  bool usesSehExceptionModel() const { return sehExceptionModel_; }
   ~LLVMCodeGenerator() = default;
 
   llvm::Module *getModule() { return generator_.getModule(); }
@@ -186,6 +192,25 @@ private:
                               LoopCleanupFrame &frame);
   // 恢复 return 处的全局异常 handler（离开 try/函数时调用）。
   void restoreExceptionHandlers();
+
+  // ---- Windows SEH 后端（invoke/landingpad + __C_specific_handler）----
+  llvm::Value *generateTryStmtSeh(std::unique_ptr<ast::TryStmt> tryStmt);
+  void ensureSehPersonality(llvm::Function *function);
+  llvm::FunctionCallee getRaiseExceptionFn();
+  // 以 C^ 异常码抛出一个 SEH 异常；调用方负责终止块。
+  // code 为空时用 kCHatExceptionCode，否则沿用传入的异常码（用于原样
+  // 继续向外抛非本语言的异常）。
+  void emitSehRaise(llvm::Value *code = nullptr);
+  // 把区域内的普通 call 改成 invoke，异常边指向 lpad；返回是否改过。
+  bool convertCallsToInvokes(llvm::ArrayRef<llvm::BasicBlock *> blocks,
+                             llvm::BasicBlock *lpad);
+  // 为一个 catch-all 区域生成 landing pad + catchret 分发块。
+  llvm::BasicBlock *emitSehLandingPad(llvm::Function *function,
+                                      const std::string &prefix,
+                                      llvm::BasicBlock *&dispatchBB,
+                                      llvm::Value *&padToken);
+  // 整函数作为 catch-all 区域：异常穿过时执行清理后继续向外抛。
+  bool emitSehFunctionCleanupRegion(llvm::Function *function);
 
   void maybeRegisterDestructor(ast::VariableDecl *varDecl,
                                llvm::Value *storage);
@@ -362,6 +387,9 @@ private:
   // 否则同名变量被后续声明遮蔽时会解析到错误的内存。
   std::vector<std::shared_ptr<std::unordered_map<std::string, llvm::Value *>>>
       deferBindings_;
+
+  // true 时异常走 SEH（invoke/landingpad），不再安装 setjmp 帧。
+  bool sehExceptionModel_ = false;
   struct DestructorEntry {
     llvm::Value *storage = nullptr;
     std::string functionName;

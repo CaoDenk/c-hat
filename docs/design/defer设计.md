@@ -166,3 +166,50 @@ C^ 是一门强 RAII 语言（支持析构函数），为什么还需要 `defer`
 `defer` 块中的代码**不应抛出异常**。如果 `defer` 是在栈展开（Stack Unwinding）过程中被调用的（即因为另一个异常而退出作用域），此时若 `defer` 内部再次抛出异常，将导致程序强制终止（类似 C++ 的 `std::terminate`）。
 
 编译器会对 `defer` 块进行 `noexcept` 推导检查，并在可能抛出异常时发出警告。
+
+## 6. 清理代码的生成策略
+
+实现上清理只有**一份**，不存在"每个出口复制一遍 defer 体"的膨胀：
+
+| 结构 | 共享块 | 说明 |
+| :--- | :--- | :--- |
+| 函数返回 | `ret.cleanup` / `ret.exit` | 所有 `return` 与函数落出都 `br` 到同一块，`ret` 只在 `ret.exit` 出现一次 |
+| 循环 | `loop.break.cleanup` / `loop.continue.cleanup` | 惰性创建，块内容在循环体生成完后由 `materializeLoopCleanup` 一次补齐；`for` 的 `continue` 走 `forstep`（先跑 `update` 再回条件） |
+| 异常（setjmp 后端） | 每层 try 一个清理点 | `longjmp` 回到 `_setjmp` 帧后按标记区间执行 |
+| 异常（SEH 后端） | 每层 try 一个 landing pad + 函数级 catch-all 区域 | 见下节 |
+
+`defer` 体到函数末尾才生成，因此注册时会快照当时的词法绑定（`deferBindings_`），
+生成时以快照优先、当前绑定兜底，避免同名变量被后续声明遮蔽后解析到错误内存。
+
+## 7. 异常路径后端：setjmp 与 SEH
+
+`--eh` 选择异常实现，默认 `setjmp`：
+
+* `--eh=setjmp`（默认，JIT 唯一可用）：`_setjmp` 帧 + 全局 handler 链 + `longjmp`。
+  快，但 `longjmp` 是"跳转"而非"展开"，系统强制开启 CET 影子栈时会走
+  `RtlUnwind` 并崩溃，且不会逐个栈帧调用清理。
+* `--eh=seh`（仅原生产物）：LLVM `invoke` + `landingpad` + Windows
+  `__C_specific_handler` personality，由系统做真栈展开。JIT 无法注册
+  `.pdata`，所以与 `--run` 互斥。
+
+SEH 后端的形态：
+
+1. try 区域内的可抛调用改成 `invoke ... unwind label %catch.lpad`；
+   intrinsic 与带 `nounwind` 的调用不转换。
+2. `catch.lpad` 是 catch-all：`catchswitch within none [label %catch.pad] unwind to caller`
+   → `catchpad [ptr null]` → `catchret` 到 `catch.dispatch`。**真正的处理代码在
+   `catchret` 之后的普通块里**，所以 defer/析构里的调用不需要 `"funclet"` bundle
+   （这是选 SEH catch-all 而不是 C++ `__CxxFrameHandler3` 的原因）。
+3. `catch.dispatch` 先用 `llvm.eh.exceptioncode` 判断是不是本语言异常
+   （`RaiseException(0xE0000CA7, …)`）：不是就带着原异常码继续抛，是就执行
+   try 块作用域的 defer/析构，再按既有类型标签/vtable 规则匹配 catch。
+4. 含 defer 或栈对象析构的函数整体是一个 catch-all 区域：异常穿过时先
+   `emitCombinedCleanup(0, 0, false)`（flag 已消费的 defer 不会重跑），
+   再用原异常码 `RaiseException` 继续向外抛。已实测：从 handler funclet 里
+   重新 `RaiseException` 不会被本帧二次捕获。
+5. `throw` 只写异常全局 + `RaiseException` + `unreachable`，不在抛出点内联任何
+   清理——清理交由最近区域的 dispatch 完成。
+
+一条硬性限制：`llvm::Function::getPersonalityFn()` 在函数没有 personality 时
+只有 `assert` 保护，release 版 LLVM 会读不存在的 operand 槽直接崩溃，
+必须先用 `hasPersonalityFn()` 判断。

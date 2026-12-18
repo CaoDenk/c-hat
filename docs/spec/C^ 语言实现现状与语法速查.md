@@ -401,9 +401,13 @@ extern "C" {
 
 ### 异常实现限制（v1）
 
-- 当前用 `setjmp` / `longjmp` 传播异常，不是文档里描述的零开销表驱动模型。
-- Windows x64 的 UCRT `_setjmp` 有一个隐藏的 `Frame` 参数，`longjmp` 会拿它和 CET shadow stack 指针比较：不一致时走 `RtlUnwind` 逐帧展开，而 LLVM 生成的函数（prologue 可能是 `lea rbp,[rsp+N]`）无法可靠提供精确目标帧，嵌套 try 会报 `STATUS_BAD_STACK`。生成代码固定传 `null`，让 `_longjmp` 始终走"直接恢复寄存器并跳转"的快速路径；defer/析构清理本来就由生成代码显式完成，不依赖 unwind 回调。
-- 该实现已在三条路径验证：CLI `--run`（JIT）、原生 exe（内嵌 lld-link）、Catch2 集成测试；嵌套 try、跨函数 throw、catch 内重抛均正常。
+- 有两条后端，用 `--eh` 选择，默认 `setjmp`：
+  - `--eh=setjmp`（默认，JIT 唯一可选）：`_setjmp` 帧 + 全局 handler 链 + `longjmp` 传播异常，不是文档里描述的零开销表驱动模型。
+  - `--eh=seh`（仅原生产物）：`invoke` + `landingpad` + Windows `__C_specific_handler` personality，由系统做真栈展开。JIT 无法注册 `.pdata`，所以 `--eh=seh` 与 `--run` 互斥（编译器直接报错）。
+- Windows x64 的 UCRT `_setjmp` 有一个隐藏的 `Frame` 参数，`longjmp` 会拿它和 CET shadow stack 指针比较：不一致时走 `RtlUnwind` 逐帧展开，而 LLVM 生成的函数（prologue 可能是 `lea rbp,[rsp+N]`）无法可靠提供精确目标帧，嵌套 try 会报 `STATUS_BAD_STACK`。生成代码固定传 `null`，让 `_longjmp` 始终走"直接恢复寄存器并跳转"的快速路径；defer/析构清理本来就由生成代码显式完成，不依赖 unwind 回调。系统强制开启 CET 影子栈时这条快速路径仍可能触发 `RtlUnwind` 崩溃——这正是引入 SEH 后端的原因。
+- SEH 后端要点：try 区域内的可抛调用转成 `invoke`（intrinsic 与 `nounwind` 调用不转）；landing pad 是 catch-all（`catchswitch within none` → `catchpad [ptr null]` → `catchret`），真正处理代码在 `catchret` 之后的普通块，因此清理代码不需要 `"funclet"` bundle；dispatch 用 `llvm.eh.exceptioncode` 区分本语言异常（`0xE0000CA7`）与外部异常，外部异常原码继续抛；含 defer/析构的函数整体是一个 catch-all 区域，异常穿过时执行清理后用原码重抛。
+- 该实现已在四条路径验证：CLI `--run`（JIT，setjmp）、原生 exe（内嵌 lld-link，setjmp/SEH 两套）、Catch2 集成测试；嵌套 try、跨函数 throw、catch 内重抛均正常。
+- 原生 SEH 产物在 PE 头里能看到 `.pdata` + Exception Directory，展开由 PE 加载器自动注册，无需手工 `RtlAddFunctionTable`。
 - `catch (T e)` 按书写顺序匹配：数值类型精确匹配；类指针支持派生类到基类匹配；接口指针支持实现类/子接口匹配；`catch (...)` 接受所有异常。
 - 类/接口指针抛出时记录对象 vtable；带 vtable 的对象按动态类型匹配，不再局限于 throw 的静态指针类型。无 vtable 的类仍退化为静态类型标签。
 - 仍不做隐式数值转换匹配（例如 `throw 1` 不会命中 `catch (long e)`）。
@@ -417,6 +421,7 @@ extern "C" {
 - `throw` 只清理到最近 try 的清理起点；catch 之外的 defer/析构会等到真正离开作用域时执行。
 - 清理代码按作用域树共享，不再在每个出口克隆展开：函数级只有一条 `ret.cleanup`（按 LIFO 执行全部清理项）→ `ret.exit`（`load` 返回槽并 `ret`）链路，所有 `return` 与函数体正常落出都汇入它；每层循环的 `break`/`continue` 各共用一个 `loop.*.cleanup` 块。5 个 defer + 7 个出口的函数现在只生成 10 份清理块（异常链 5 + 共享链 5），此前是 40 份以上。清理项仍由运行时 flag 保护，语义等价。`throw` 与 `goto` 仍按需内联展开（出口稀疏）。
 - 共享链在函数末尾才生成 defer 体，因此注册 defer 时会快照当时的词法绑定（`deferBindings_`）；同名变量被后续声明遮蔽时仍解析到注册点可见的那一份，稍后才声明的变量按当前绑定兜底。
+- `for` 循环有独立的 `forstep` 块执行 `update`：正常落出和 `continue` 都先走 `forstep` 再回条件块（此前 `continue` 直跳条件块会跳过 `update`，循环体里有 defer 时直接死循环）。
 - 栈上 class 值与整体赋值的 `late` 对象会自动析构；数组元素和堆对象的完整 RAII 仍待实现。
 - 异常值按 64 位字传递，适合 int/char/bool/指针/类指针；结构体按值异常尚未完整支持。
 - 嵌套 try / `catch (...)` / catch 内再次 throw 已可用。
@@ -471,6 +476,7 @@ cmake --build build -j
 ```bash
 ./build/src/c_hat_compiler hello.ch --run          # JIT，直接跑
 ./build/src/c_hat_compiler hello.ch                # 生成 hello.o，再链接成 hello
+./build/src/c_hat_compiler hello.ch --eh=seh       # 原生 exe，异常走 SEH 表驱动展开
 ./build/src/c_hat_compiler hello.ch --emit-llvm    # 生成 hello.ll
 ./build/src/c_hat_compiler hello.ch --emit-asm     # 生成 hello.s
 ./build/src/c_hat_compiler hello.ch --dump-ir --no-verify  # 调试非法 IR

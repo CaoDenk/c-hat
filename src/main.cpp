@@ -131,6 +131,10 @@ int main(int argc, char *argv[]) {
       .help("Run the program directly using JIT (no linking required)")
       .default_value(false)
       .implicit_value(true);
+  argParser.add_argument("--eh")
+      .help("Exception model: setjmp (default, JIT-compatible) or seh "
+            "(Windows x64 invoke/landingpad + __C_specific_handler, native only)")
+      .default_value(std::string("setjmp"));
   argParser.add_argument("--stdlib-path")
       .help("Path to the standard library")
       .default_value(std::string(""));
@@ -175,6 +179,7 @@ int main(int argc, char *argv[]) {
   bool emitObj = argParser.get<bool>("--emit-obj");
   bool emitAsm = argParser.get<bool>("--emit-asm");
   bool runJIT = argParser.get<bool>("--run");
+  const std::string ehModel = argParser.get<std::string>("--eh");
   std::string stdlibPath = argParser.get<std::string>("--stdlib-path");
   std::vector<std::string> modulePaths =
       argParser.get<std::vector<std::string>>("--module-path");
@@ -277,6 +282,14 @@ int main(int argc, char *argv[]) {
     }
     c_hat::llvm_codegen::LLVMCodeGenerator codeGen("c_hat_module");
     codeGen.setSemanticModel(&semanticAnalyzer.getSemanticModel());
+    if (ehModel == "seh") {
+      if (runJIT) {
+        std::println("Error: --eh=seh 需要原生产物；JIT 无法注册 .pdata，"
+                     "请去掉 --run 或用默认 --eh=setjmp");
+        return 1;
+      }
+      codeGen.setSehExceptionModel(true);
+    }
     codeGen.generate(std::move(program));
     if (verbose) {
       std::println("LLVM IR generated.");

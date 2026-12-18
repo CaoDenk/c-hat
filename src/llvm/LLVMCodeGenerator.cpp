@@ -9,6 +9,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Type.h>
 #include <stdexcept>
@@ -1632,8 +1633,8 @@ llvm::Value *LLVMCodeGenerator::generateFunctionDecl(
 
   // 含 defer 的函数安装自己的 setjmp 清理帧。这样异常穿过本函数
   // （即使本函数没有 try）时，longjmp 会先回到这里执行 defer，
-  // 再继续向外传播。
-  if (hasDefer) {
+  // 再继续向外传播。SEH 模式下改由函数级 catch-all 区域负责。
+  if (hasDefer && !sehExceptionModel_) {
     llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
     auto *excHandler = getExceptionHandlerGlobal(module());
     auto *jmpBuf = builder()->CreateAlloca(
@@ -1675,7 +1676,7 @@ llvm::Value *setjmpResult =
 
     // 先为异常路径生成清理块，再生成正常返回路径，避免正常路径
     // 消费掉 defer AST 后异常清理块无节点可生成。
-    if (hasDefer) {
+    if (hasDefer && !sehExceptionModel_) {
       exceptionHandlerStack_.pop_back();
       llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
       auto *excHandler = getExceptionHandlerGlobal(module());
@@ -1721,7 +1722,7 @@ llvm::Value *setjmpResult =
     builder()->SetInsertPoint(lastBlock);
     const bool exitEmitted = finishCleanupFunction(
         function, lastBlock,
-        hasDefer ? functionPrevHandler : nullptr);
+        ((hasDefer && !sehExceptionModel_) ? functionPrevHandler : nullptr));
 
     if (!exitEmitted && !lastBlock->getTerminator()) {
       // 为已初始化的 late 变量调用析构函数
@@ -1732,7 +1733,7 @@ llvm::Value *setjmpResult =
         }
       }
 
-      if (hasDefer) {
+      if (hasDefer && !sehExceptionModel_) {
         auto *excHandler = getExceptionHandlerGlobal(module());
         builder()->CreateStore(functionPrevHandler, excHandler);
       }
@@ -2115,7 +2116,7 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
     llvm::Value *functionPrevHandler = nullptr;
     llvm::BasicBlock *functionCleanupBB = nullptr;
 
-    if (hasDefer) {
+    if (hasDefer && !sehExceptionModel_) {
       llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
       auto *excHandler = getExceptionHandlerGlobal(module());
       auto *jmpBuf = builder()->CreateAlloca(
@@ -2159,7 +2160,7 @@ llvm::Value *setjmpResult =
           lastBlock = &function->back();
         }
 
-        if (hasDefer) {
+        if (hasDefer && !sehExceptionModel_) {
           exceptionHandlerStack_.pop_back();
           llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
           auto *excHandler = getExceptionHandlerGlobal(module());
@@ -2268,7 +2269,7 @@ llvm::Value *setjmpResult =
         builder()->SetInsertPoint(fallthroughBB);
         const bool exitEmitted = finishCleanupFunction(
             function, fallthroughBB,
-            hasDefer ? functionPrevHandler : nullptr);
+            (hasDefer && !sehExceptionModel_) ? functionPrevHandler : nullptr);
 
         if (!exitEmitted && !fallthroughBB->getTerminator()) {
           // 为已初始化的 late 变量调用析构函数
@@ -2279,7 +2280,7 @@ llvm::Value *setjmpResult =
             }
           }
 
-          if (hasDefer) {
+          if (hasDefer && !sehExceptionModel_) {
             auto *excHandler = getExceptionHandlerGlobal(module());
             builder()->CreateStore(functionPrevHandler, excHandler);
           }
@@ -3058,7 +3059,7 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
     llvm::Value *functionPrevHandler = nullptr;
     llvm::BasicBlock *functionCleanupBB = nullptr;
 
-    if (hasDefer) {
+    if (hasDefer && !sehExceptionModel_) {
       llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
       auto *excHandler = getExceptionHandlerGlobal(module());
       auto *jmpBuf = builder()->CreateAlloca(
@@ -3100,7 +3101,7 @@ llvm::Value *setjmpResult =
         lastBlock = &function->back();
       }
 
-      if (hasDefer) {
+      if (hasDefer && !sehExceptionModel_) {
         exceptionHandlerStack_.pop_back();
         llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
         auto *excHandler = getExceptionHandlerGlobal(module());
@@ -3208,7 +3209,7 @@ llvm::Value *setjmpResult =
       builder()->SetInsertPoint(lastBlock);
       const bool exitEmitted = finishCleanupFunction(
           function, lastBlock,
-          hasDefer ? functionPrevHandler : nullptr,
+          (hasDefer && !sehExceptionModel_) ? functionPrevHandler : nullptr,
           isDestructor ? std::function<void()>(emitFieldDestructors)
                        : std::function<void()>());
 
@@ -3221,7 +3222,7 @@ llvm::Value *setjmpResult =
           }
         }
 
-        if (hasDefer) {
+        if (hasDefer && !sehExceptionModel_) {
           auto *excHandler = getExceptionHandlerGlobal(module());
           builder()->CreateStore(functionPrevHandler, excHandler);
         }
@@ -7754,6 +7755,9 @@ LLVMCodeGenerator::generateForStmt(std::unique_ptr<ast::ForStmt> forStmt) {
   llvm::BasicBlock *condBB =
       llvm::BasicBlock::Create(context(), "forcond", func);
   llvm::BasicBlock *bodyBB = llvm::BasicBlock::Create(context(), "forbody");
+  // 步进块：正常落出与 continue 都在这里执行 update，再回到条件块。
+  // continue 直接跳 condBB 会跳过 update，for 循环就变成死循环。
+  llvm::BasicBlock *stepBB = llvm::BasicBlock::Create(context(), "forstep");
   llvm::BasicBlock *afterBB = llvm::BasicBlock::Create(context(), "forafter");
 
   // 生成初始化
@@ -7788,10 +7792,10 @@ LLVMCodeGenerator::generateForStmt(std::unique_ptr<ast::ForStmt> forStmt) {
   func->insert(func->end(), bodyBB);
   builder()->SetInsertPoint(bodyBB);
   breakTargets_.push_back(afterBB);
-  continueTargets_.push_back(condBB);
+  continueTargets_.push_back(stepBB);
   loopDeferMarkers_.push_back(deferExpressions_.size());
   loopDestructorMarkers_.push_back(destructorEntries_.size());
-  loopCleanupFrames_.push_back({nullptr, nullptr, afterBB, condBB,
+  loopCleanupFrames_.push_back({nullptr, nullptr, afterBB, stepBB,
                                 loopDeferMarkers_.back(),
                                 loopDestructorMarkers_.back()});
   generateStatement(wrapSubstatementScope(std::move(forStmt->body)));
@@ -7805,6 +7809,14 @@ LLVMCodeGenerator::generateForStmt(std::unique_ptr<ast::ForStmt> forStmt) {
   if (bodyEndBB) {
     builder()->SetInsertPoint(bodyEndBB);
   }
+  if (builder()->GetInsertBlock() &&
+      !builder()->GetInsertBlock()->getTerminator()) {
+    builder()->CreateBr(stepBB);
+  }
+
+  // 步进块：执行 update 后回到条件块。
+  func->insert(func->end(), stepBB);
+  builder()->SetInsertPoint(stepBB);
   if (forStmt->update) {
     generateExpression(std::move(forStmt->update));
   }
@@ -8031,6 +8043,9 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
 // 异常会继续向外交给上一层 handler。
 llvm::Value *
 LLVMCodeGenerator::generateTryStmt(std::unique_ptr<ast::TryStmt> tryStmt) {
+  if (sehExceptionModel_) {
+    return generateTryStmtSeh(std::move(tryStmt));
+  }
   llvm::Function *func = builder()->GetInsertBlock()->getParent();
   auto *excValue = getExceptionValueGlobal(module());
   auto *excType = getExceptionTypeGlobal(module());
@@ -8248,6 +8263,406 @@ llvm::Value *setjmpResult =
   return nullptr;
 }
 
+// ---- Windows SEH 后端 ----
+// 与 setjmp/longjmp 的差别：
+//   * try 区域内的 call 改成 invoke，异常边指向本区域 landing pad；
+//   * landing pad 是 __C_specific_handler 的 catch-all（catchswitch +
+//     catchpad），pad 里只有 catchret，真正的分发在 pad 外的普通块里，
+//     因此 defer/析构里的调用不需要 funclet bundle；
+//   * throw 变成 RaiseException(C^ 异常码)，栈展开由系统完成；
+//   * 异常穿过含 defer 的函数时，整函数作为 catch-all 区域执行清理后
+//     再次 RaiseException 继续向外传播。
+// 依赖 PE 加载器注册 .pdata，因此只在原生产物上可用（JIT 走 setjmp）。
+
+namespace {
+// C^ 自定义 SEH 异常码（0xE0000000 起为微软保留的用户自定义区间）。
+constexpr uint32_t kCHatExceptionCode = 0xE0000CA7u;
+} // namespace
+
+void LLVMCodeGenerator::ensureSehPersonality(llvm::Function *function) {
+  // 注意：没有 personality 时不能调 getPersonalityFn()——它内部只有
+  // assert 保护，release 版 LLVM 会直接读不存在的 operand 槽并崩溃。
+  if (!function || function->hasPersonalityFn()) {
+    return;
+  }
+  llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
+  llvm::FunctionCallee personality = module()->getOrInsertFunction(
+      "__C_specific_handler",
+      llvm::FunctionType::get(llvm::Type::getInt32Ty(context()),
+                              {ptrTy, ptrTy, ptrTy, ptrTy}, false));
+  function->setPersonalityFn(
+      llvm::cast<llvm::Constant>(personality.getCallee()));
+}
+
+llvm::FunctionCallee LLVMCodeGenerator::getRaiseExceptionFn() {
+  llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
+  llvm::Type *i32Ty = llvm::Type::getInt32Ty(context());
+  return module()->getOrInsertFunction(
+      "RaiseException",
+      llvm::FunctionType::get(llvm::Type::getVoidTy(context()),
+                              {i32Ty, i32Ty, i32Ty, ptrTy}, false));
+}
+
+void LLVMCodeGenerator::emitSehRaise(llvm::Value *code) {
+  llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
+  llvm::Type *i32Ty = llvm::Type::getInt32Ty(context());
+  llvm::Value *exceptionCode =
+      code ? code
+           : llvm::ConstantInt::get(i32Ty, kCHatExceptionCode);
+  if (exceptionCode->getType() != i32Ty) {
+    exceptionCode = builder()->CreateIntCast(exceptionCode, i32Ty, false);
+  }
+  builder()->CreateCall(
+      getRaiseExceptionFn(),
+      {exceptionCode,
+       llvm::ConstantInt::get(i32Ty, 1), // EXCEPTION_NONCONTINUABLE
+       llvm::ConstantInt::get(i32Ty, 0),
+       llvm::ConstantPointerNull::get(ptrTy)});
+  builder()->CreateUnreachable();
+}
+
+bool LLVMCodeGenerator::convertCallsToInvokes(
+    llvm::ArrayRef<llvm::BasicBlock *> blocks, llvm::BasicBlock *lpad) {
+  bool changed = false;
+  std::vector<llvm::BasicBlock *> work(blocks.begin(), blocks.end());
+  std::unordered_set<llvm::BasicBlock *> seen(blocks.begin(), blocks.end());
+  for (size_t index = 0; index < work.size(); ++index) {
+    llvm::BasicBlock *cur = work[index];
+    while (cur && cur->getTerminator()) {
+      llvm::CallInst *target = nullptr;
+      for (auto &inst : *cur) {
+        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (!call) {
+          continue;
+        }
+        // catchpad/catchswitch 等 token 型指令不是普通调用。
+        if (call->getType()->isTokenTy()) {
+          continue;
+        }
+        // intrinsic（llvm.eh.*、llvm.dbg.* 等）不会抛异常。
+        if (llvm::isa<llvm::IntrinsicInst>(call)) {
+          continue;
+        }
+        if (call->hasFnAttr(llvm::Attribute::NoUnwind)) {
+          continue;
+        }
+        target = call;
+        break;
+      }
+      if (!target) {
+        break;
+      }
+      // 在 call 之后切块，把后半段搬进 continuation 块。
+      llvm::BasicBlock *cont = cur->splitBasicBlock(
+          target->getIterator()->getNextNode(), "invoke.cont");
+      llvm::Instruction *branch = cur->getTerminator();
+      branch->eraseFromParent();
+
+      std::vector<llvm::Value *> args(target->arg_begin(), target->arg_end());
+      // void 调用不能带名字，否则 LLVM 的 IR 校验器会报错。
+      std::string invokeName;
+      if (!target->getType()->isVoidTy() && target->hasName()) {
+        invokeName = (target->getName() + ".inv").str();
+      }
+      auto *invoke = llvm::InvokeInst::Create(
+          target->getFunctionType(), target->getCalledOperand(), cont, lpad,
+          args, invokeName, cur);
+      invoke->setCallingConv(target->getCallingConv());
+      invoke->setAttributes(target->getAttributes());
+      if (!target->getType()->isVoidTy()) {
+        target->replaceAllUsesWith(invoke);
+      }
+      target->eraseFromParent();
+      changed = true;
+      if (seen.insert(cont).second) {
+        work.push_back(cont);
+      }
+      cur = cont;
+    }
+  }
+  return changed;
+}
+
+llvm::BasicBlock *LLVMCodeGenerator::emitSehLandingPad(
+    llvm::Function *function, const std::string &prefix,
+    llvm::BasicBlock *&dispatchBB, llvm::Value *&padToken) {
+  llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
+  ensureSehPersonality(function);
+
+  llvm::BasicBlock *lpadBB =
+      llvm::BasicBlock::Create(context(), prefix + ".lpad");
+  llvm::BasicBlock *padBB =
+      llvm::BasicBlock::Create(context(), prefix + ".pad");
+  dispatchBB = llvm::BasicBlock::Create(context(), prefix + ".dispatch");
+
+  function->insert(function->end(), lpadBB);
+  builder()->SetInsertPoint(lpadBB);
+  auto *catchSwitch = builder()->CreateCatchSwitch(
+      llvm::ConstantTokenNone::get(context()), nullptr, 1, prefix + ".cs");
+  catchSwitch->addHandler(padBB);
+
+  function->insert(function->end(), padBB);
+  builder()->SetInsertPoint(padBB);
+  auto *catchPad = builder()->CreateCatchPad(
+      catchSwitch, {llvm::ConstantPointerNull::get(ptrTy)}, prefix + ".pad.tok");
+  padToken = catchPad;
+  function->insert(function->end(), dispatchBB);
+  builder()->CreateCatchRet(catchPad, dispatchBB);
+  builder()->SetInsertPoint(dispatchBB);
+  return lpadBB;
+}
+
+bool LLVMCodeGenerator::emitSehFunctionCleanupRegion(
+    llvm::Function *function) {
+  if (!function) {
+    return false;
+  }
+  llvm::Type *i32Ty = llvm::Type::getInt32Ty(context());
+  llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
+
+  // 此刻共享清理链尚未生成，函数里的块就是函数体。
+  std::vector<llvm::BasicBlock *> body;
+  for (auto &bb : *function) {
+    body.push_back(&bb);
+  }
+
+  llvm::BasicBlock *dispatchBB = nullptr;
+  llvm::Value *padToken = nullptr;
+  llvm::BasicBlock *lpadBB =
+      emitSehLandingPad(function, "fn", dispatchBB, padToken);
+
+  // funclet 内部的块不能改调用：invoke 的 unwind 目标必须落在同一个
+  // funclet 的 pad 上，跨 funclet 会直接让 IR 非法。
+  std::vector<llvm::BasicBlock *> convertible;
+  for (auto *bb : body) {
+    bool inFunclet = false;
+    for (auto &inst : *bb) {
+      if (llvm::isa<llvm::CatchPadInst>(inst) ||
+          llvm::isa<llvm::CatchSwitchInst>(inst) ||
+          llvm::isa<llvm::CleanupPadInst>(inst) ||
+          llvm::isa<llvm::CleanupReturnInst>(inst)) {
+        inFunclet = true;
+        break;
+      }
+    }
+    if (!inFunclet) {
+      convertible.push_back(bb);
+    }
+  }
+  convertCallsToInvokes(convertible, lpadBB);
+
+  // 异常穿过本函数：先把本函数的 defer/析构全部走一遍（flag 已消费的
+  // 不会再跑），再带着原始异常码继续向外抛。已实测：从 handler
+  // funclet 里重新 RaiseException 不会被本帧再次捕获。
+  builder()->SetInsertPoint(dispatchBB);
+  llvm::Function *exceptionCodeFn = llvm::Intrinsic::getDeclaration(
+      module(), llvm::Intrinsic::eh_exceptioncode);
+  llvm::Value *code =
+      builder()->CreateCall(exceptionCodeFn, {padToken}, "seh.code");
+  emitCombinedCleanup(0, 0, false);
+  if (!builder()->GetInsertBlock()->getTerminator()) {
+    builder()->CreateCall(
+        getRaiseExceptionFn(),
+        {code, llvm::ConstantInt::get(i32Ty, 1),
+         llvm::ConstantInt::get(i32Ty, 0),
+         llvm::ConstantPointerNull::get(ptrTy)});
+    builder()->CreateUnreachable();
+  }
+  return true;
+}
+
+llvm::Value *LLVMCodeGenerator::generateTryStmtSeh(
+    std::unique_ptr<ast::TryStmt> tryStmt) {
+  llvm::Function *func = builder()->GetInsertBlock()->getParent();
+  auto *excValue = getExceptionValueGlobal(module());
+  auto *excType = getExceptionTypeGlobal(module());
+  auto *excVTable = getExceptionVTableGlobal(module());
+  llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(context());
+  llvm::Type *i64Ty = llvm::Type::getInt64Ty(context());
+  llvm::Type *i32Ty = llvm::Type::getInt32Ty(context());
+
+  ensureSehPersonality(func);
+
+  std::unordered_set<llvm::BasicBlock *> before;
+  for (auto &bb : *func) {
+    before.insert(&bb);
+  }
+
+  llvm::BasicBlock *tryBB =
+      llvm::BasicBlock::Create(context(), "trybody", func);
+  llvm::BasicBlock *endBB = llvm::BasicBlock::Create(context(), "tryend");
+  builder()->CreateBr(tryBB);
+  builder()->SetInsertPoint(tryBB);
+
+  // try 块内的 defer/析构在异常路径上由本区域的 landing pad 执行。
+  const size_t deferStart = deferExpressions_.size();
+  const size_t dtorStart = destructorEntries_.size();
+  tryCleanupMarkers_.push_back({deferStart, dtorStart});
+  generateStatement(std::move(tryStmt->tryBlock));
+  tryCleanupMarkers_.pop_back();
+  if (!builder()->GetInsertBlock()->getTerminator()) {
+    builder()->CreateBr(endBB);
+  }
+
+  std::vector<llvm::BasicBlock *> region;
+  for (auto &bb : *func) {
+    if (!before.count(&bb) && &bb != endBB) {
+      region.push_back(&bb);
+    }
+  }
+
+  llvm::BasicBlock *dispatchBB = nullptr;
+  llvm::Value *padToken = nullptr;
+  llvm::BasicBlock *lpadBB =
+      emitSehLandingPad(func, "catch", dispatchBB, padToken);
+  convertCallsToInvokes(region, lpadBB);
+
+  // 分发：先确认是本语言抛出的异常（RaiseException 带自定义码），
+  // 再执行 try 块作用域的清理，最后按类型匹配 catch。
+  builder()->SetInsertPoint(dispatchBB);
+  llvm::Function *exceptionCodeFn = llvm::Intrinsic::getDeclaration(
+      module(), llvm::Intrinsic::eh_exceptioncode);
+  llvm::Value *code =
+      builder()->CreateCall(exceptionCodeFn, {padToken}, "seh.code");
+  llvm::Value *isOurs = builder()->CreateICmpEQ(
+      code, llvm::ConstantInt::get(i32Ty, kCHatExceptionCode), "seh.ours");
+
+  llvm::BasicBlock *cleanupBB =
+      llvm::BasicBlock::Create(context(), "catch.cleanup", func);
+  llvm::BasicBlock *foreignBB =
+      llvm::BasicBlock::Create(context(), "catch.foreign", func);
+  builder()->CreateCondBr(isOurs, cleanupBB, foreignBB);
+
+  builder()->SetInsertPoint(foreignBB);
+  // 不是本语言抛出的异常（SEH/硬件异常等）：原样继续向外抛。
+  emitSehRaise(code);
+
+  builder()->SetInsertPoint(cleanupBB);
+  emitCombinedCleanup(deferStart, dtorStart, false);
+
+  llvm::BasicBlock *catchBB =
+      llvm::BasicBlock::Create(context(), "catchdispatch", func);
+  if (!builder()->GetInsertBlock()->getTerminator()) {
+    builder()->CreateBr(catchBB);
+  }
+
+  auto emitRethrow = [&]() { emitSehRaise(); };
+
+  builder()->SetInsertPoint(catchBB);
+  if (tryStmt->catchStmts.empty()) {
+    emitRethrow();
+  } else {
+    llvm::Value *excWord =
+        builder()->CreateLoad(i64Ty, excValue, "exc.word");
+
+    llvm::BasicBlock *dispatchBB2 = catchBB;
+    for (size_t i = 0; i < tryStmt->catchStmts.size(); ++i) {
+      auto &catchStmt = *tryStmt->catchStmts[i];
+      builder()->SetInsertPoint(dispatchBB2);
+
+      llvm::BasicBlock *bodyBB =
+          llvm::BasicBlock::Create(context(), "catch.body", func);
+      llvm::BasicBlock *nextBB =
+          llvm::BasicBlock::Create(context(), "catch.next", func);
+
+      // 类型匹配逻辑与 setjmp 后端一致：数值类型精确匹配，catch (...)
+      // 接受全部，类/接口指针按类型标签与 vtable 匹配。
+      if (catchStmt.catchTag == 0) {
+        builder()->CreateBr(bodyBB);
+      } else {
+        llvm::Value *throwTag =
+            builder()->CreateLoad(i64Ty, excType, "exc.tag");
+        auto catchTags = exceptionTagsForCatch(catchStmt);
+        if (catchTags.empty()) {
+          catchTags.push_back(catchStmt.catchTag);
+        }
+        llvm::Value *matches = nullptr;
+        for (int tag : catchTags) {
+          llvm::Value *cmp = builder()->CreateICmpEQ(
+              throwTag, llvm::ConstantInt::get(i64Ty, tag), "catch.tag.match");
+          matches = matches ? builder()->CreateOr(matches, cmp, "catch.match")
+                            : cmp;
+        }
+
+        auto catchClasses = exceptionClassNamesForCatch(catchStmt);
+        bool hasVTableCandidates = false;
+        for (const auto &className : catchClasses) {
+          if (vtables_.count(className) > 0) {
+            hasVTableCandidates = true;
+            break;
+          }
+        }
+        if (hasVTableCandidates) {
+          llvm::Value *throwVTable =
+              builder()->CreateLoad(ptrTy, excVTable, "catch.vtable");
+          for (const auto &className : catchClasses) {
+            auto vtableIt = vtables_.find(className);
+            if (vtableIt == vtables_.end()) {
+              continue;
+            }
+            llvm::Value *vtablePtr = llvm::ConstantExpr::getBitCast(
+                vtableIt->second, ptrTy);
+            llvm::Value *cmp = builder()->CreateICmpEQ(
+                throwVTable, vtablePtr, "catch.vtable.match");
+            matches = matches ? builder()->CreateOr(matches, cmp,
+                                                    "catch.vtable.or")
+                              : cmp;
+          }
+        }
+        builder()->CreateCondBr(matches, bodyBB, nextBB);
+      }
+
+      builder()->SetInsertPoint(bodyBB);
+      std::string paramName;
+      llvm::Value *previousBinding = nullptr;
+      bool hadPreviousBinding = false;
+      if (catchStmt.param && !catchStmt.param->name.empty() &&
+          catchStmt.param->name != "...") {
+        paramName = catchStmt.param->name;
+        auto binding = namedValues_.find(paramName);
+        if (binding != namedValues_.end()) {
+          previousBinding = binding->second;
+          hadPreviousBinding = true;
+        }
+        llvm::Type *paramType = llvm::Type::getInt32Ty(context());
+        if (catchStmt.param->type) {
+          llvm::Type *generated = generateType(catchStmt.param->type.get());
+          if (generated) {
+            paramType = generated;
+          }
+        }
+        llvm::AllocaInst *catchAlloca =
+            createEntryAlloca(paramType, catchStmt.param->name);
+        builder()->CreateStore(
+            fromExceptionWord(builder(), excWord, paramType), catchAlloca);
+        namedValues_[catchStmt.param->name] = catchAlloca;
+      }
+
+      generateStatement(std::move(catchStmt.body));
+
+      if (!paramName.empty()) {
+        if (hadPreviousBinding) {
+          namedValues_[paramName] = previousBinding;
+        } else {
+          namedValues_.erase(paramName);
+        }
+      }
+
+      if (!builder()->GetInsertBlock()->getTerminator()) {
+        builder()->CreateBr(endBB);
+      }
+      dispatchBB2 = nextBB;
+    }
+
+    builder()->SetInsertPoint(dispatchBB2);
+    emitRethrow();
+  }
+
+  func->insert(func->end(), endBB);
+  builder()->SetInsertPoint(endBB);
+  return nullptr;
+}
+
 // 生成 throw 语句
 llvm::Value *LLVMCodeGenerator::generateThrowStmt(
     std::unique_ptr<ast::ThrowStmt> throwStmt) {
@@ -8291,6 +8706,16 @@ llvm::Value *LLVMCodeGenerator::generateThrowStmt(
     }
     auto *excVTable = getExceptionVTableGlobal(module());
     builder()->CreateStore(dynamicVTable, excVTable);
+  }
+
+  // SEH：抛出点不做任何清理，交给最近区域的 landing pad 在展开时执行；
+  // 没有 handler 时由系统继续向外抛，未捕获则进程终止。
+  if (sehExceptionModel_) {
+    emitSehRaise();
+    llvm::BasicBlock *deadBB =
+        llvm::BasicBlock::Create(context(), "throw.dead", func);
+    builder()->SetInsertPoint(deadBB);
+    return nullptr;
   }
 
   // throw 只清理到最近 try 的清理起点；catch 之外的 defer/析构
@@ -8841,6 +9266,12 @@ bool LLVMCodeGenerator::finishCleanupFunction(llvm::Function *function,
   if (!hasCleanup && !returnCleanupNeeded_) {
     return false;
   }
+
+  // SEH：把整函数当成 catch-all 区域，异常穿过时先跑本函数的清理。
+  if (sehExceptionModel_ && hasCleanup) {
+    emitSehFunctionCleanupRegion(function);
+  }
+
   getReturnCleanupBlock();
 
   // 正常落出路径同样汇入共享清理链。
