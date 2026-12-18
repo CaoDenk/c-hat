@@ -8979,6 +8979,15 @@ void LLVMCodeGenerator::emitSingleDefer(size_t i, bool consumeExpressions) {
   builder()->CreateCondBr(active, bodyBB, mergeBB);
 
   builder()->SetInsertPoint(bodyBB);
+  // 先消费一次注册计数再执行 defer 体：defer 体里抛出的异常若被外层 catch /
+  // 清理区域接住并再次进入清理链，已执行的这条 defer 不会重复运行。
+  llvm::Value *currentCount = builder()->CreateLoad(
+      llvm::Type::getInt64Ty(context()), flag, "defer.count.current");
+  llvm::Value *nextCount = builder()->CreateSub(
+      currentCount,
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), 1),
+      "defer.count.next");
+  builder()->CreateStore(nextCount, flag);
   localDeferScopes_.emplace_back();
   ++deferBodyGenerationDepth_;
   // 共享清理链可能远在注册点之后生成：临时恢复注册点的词法绑定，
@@ -9019,13 +9028,6 @@ void LLVMCodeGenerator::emitSingleDefer(size_t i, bool consumeExpressions) {
   --deferBodyGenerationDepth_;
   if (builder()->GetInsertBlock() &&
       !builder()->GetInsertBlock()->getTerminator()) {
-    llvm::Value *currentCount = builder()->CreateLoad(
-        llvm::Type::getInt64Ty(context()), flag, "defer.count.current");
-    llvm::Value *nextCount = builder()->CreateSub(
-        currentCount,
-        llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), 1),
-        "defer.count.next");
-    builder()->CreateStore(nextCount, flag);
     builder()->CreateBr(checkBB);
   }
   builder()->SetInsertPoint(mergeBB);

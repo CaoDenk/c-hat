@@ -406,7 +406,7 @@ extern "C" {
   - `--eh=seh`（仅 Windows x64 原生产物）：`invoke` + `landingpad` + Windows `__C_specific_handler` personality，由系统做真栈展开。JIT 无法注册 `.pdata`，所以 `--eh=seh` 与 `--run` 互斥（编译器直接报错）；非 Windows 构建也直接报错。
 - Windows x64 的 UCRT `_setjmp` 有一个隐藏的 `Frame` 参数，`longjmp` 会拿它和 CET shadow stack 指针比较：不一致时走 `RtlUnwind` 逐帧展开，而 LLVM 生成的函数（prologue 可能是 `lea rbp,[rsp+N]`）无法可靠提供精确目标帧，嵌套 try 会报 `STATUS_BAD_STACK`。生成代码固定传 `null`，让 `_longjmp` 始终走"直接恢复寄存器并跳转"的快速路径；defer/析构清理本来就由生成代码显式完成，不依赖 unwind 回调。系统强制开启 CET 影子栈时这条快速路径仍可能触发 `RtlUnwind` 崩溃——这正是引入 SEH 后端的原因。
 - SEH 后端要点：try 区域内的可抛调用转成 `invoke`（intrinsic 与 `nounwind` 调用不转）；landing pad 是 catch-all（`catchswitch within none` → `catchpad [ptr null]` → `catchret`），真正处理代码在 `catchret` 之后的普通块，因此清理代码不需要 `"funclet"` bundle；dispatch 用 `llvm.eh.exceptioncode` 区分本语言异常（`0xE0000CA7`）与外部异常，外部异常原码继续抛；含 defer/析构的函数整体是一个 catch-all 区域，异常穿过时执行清理后用原码重抛。
-- 异步 SEH（硬件 / 非本语言异常穿帧）：模块带 `"eh-asynch"=1`，函数入口与 try 体前用 `invoke llvm.seh.try.begin()`、try 正常落出用 `invoke llvm.seh.try.end()`，嵌套 try 的内层 `catchswitch` 以 `unwind` 目标挂到外层 pad。空指针访问违例（`0xC0000005`）这类在普通 load/store 上触发的故障会按基本块 IP 区间落进对应 landing pad，按展开顺序执行各层 try defer、函数级 defer 与析构；外部异常码仍不进入 `catch (...)`（dispatch 原码重抛）。已知边角：try 体内直接 `return` 的路径不经过 `seh.try.end`，返回清理链上的异步状态可能仍属本 try。
+- 异步 SEH（硬件 / 非本语言异常穿帧）：模块带 `"eh-asynch"=1`，函数入口与 try 体前用 `invoke llvm.seh.try.begin()`、try 正常落出用 `invoke llvm.seh.try.end()`，嵌套 try 的内层 `catchswitch` 以 `unwind` 目标挂到外层 pad。空指针访问违例（`0xC0000005`）这类在普通 load/store 上触发的故障会按基本块 IP 区间落进对应 landing pad，按展开顺序执行各层 try defer、函数级 defer 与析构；外部异常码仍不进入 `catch (...)`（dispatch 原码重抛）。返回清理与 defer 抛异常：共享清理链每条 defer 先把计数减一再执行 defer 体（抛异常后再次进入清理链不会重跑已执行的 defer）；try 体内直接 `return` 走 `ret.cleanup`（异步状态取父级），返回清理阶段 defer 抛出的异常不被本 try 捕获而是向外传播，未捕获时终止码与普通未捕获 throw 相同（setjmp 后端行为一致）；try 正常落出时 defer 在 `seh.try.end` 前执行，抛异常仍由本 try 捕获。
 - `--eh` 解析逻辑在 `src/EhModel.h` 的纯函数 `resolveEhModel(ehModel, runJIT, hostIsWindows)` 中，便于在 Windows 上单测非 Windows 分支：显式 `--eh=seh` 在非 Windows 构建必须报错，`auto` 回落 setjmp。
 - 该实现已在四条路径验证：CLI `--run`（JIT，setjmp）、原生 exe（内嵌 lld-link，默认 SEH / 显式 setjmp 两套）、Catch2 集成测试；嵌套 try、跨函数 throw、catch 内重抛均正常。Windows 上集成测试的原生用例会调真实编译器进程生成 exe 再运行（`-DC_HAT_COMPILER_EXE` 由 CMake 注入）：默认 `--eh` 走 SEH 与 `--eh=seh`/`--eh=setjmp` 退出码一致（103），另覆盖硬件 AV 穿帧（defer 退出 41）、多层 try/函数级 defer 展开顺序（2143）与嵌套 try/catch 嵌套语义（2516）；非 Windows 构建这些原生用例不编译。
 - 原生 SEH 产物在 PE 头里能看到 `.pdata` + Exception Directory，展开由 PE 加载器自动注册，无需手工 `RtlAddFunctionTable`。
@@ -430,7 +430,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 79 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块，共 226 条断言）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 80 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer 清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块，共 230 条断言）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 
@@ -490,4 +490,5 @@ cmake --build build -j
 - Windows：对象文件 `.obj`，可执行文件 `.exe`，默认 `lld-link` / `link.exe`。
 - Linux/macOS：对象文件 `.o`，可执行文件无扩展名，默认用 `$CXX` 或 `c++` 链接。
 - Linux 上生成的当前是非 PIC 目标文件，链接时自动加 `-no-pie`。
+
 

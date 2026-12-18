@@ -250,9 +250,16 @@ SEH 后端的形态：
    `unwind to caller` 的必须重建同形状 `catchswitch` 并改 catchpad 的父引用。
    外部异常码仍不进 `catch (...)`（dispatch 见到非本语言码就带原码重抛），
    但各层 try defer / 函数级 defer / 析构会按展开顺序执行。
-7. 已知边角：try 体内直接 `return` 的路径走 `ret.cleanup` 而不经过
-   `llvm.seh.try.end`，该链上的异步状态可能仍是本 try 的状态；且 try 体里
-   无终止符的块在接线 `ret.cleanup` 之后才做 `call → invoke` 转换，顺序不能反。
+7. 返回清理与 defer 抛异常：共享清理链里每条 defer 先把注册计数减一再执行
+   defer 体（`emitSingleDefer`）。defer 体抛异常后若异常被外层清理或调用者
+   catch 接住、再次进入清理链，已执行的这条 defer 不会重跑（此前计数在体后
+   才减，重入清理会重复执行同一条 defer 并最终变成未处理异常）。try 体内
+   `return` 直接 `br ret.cleanup`，ret.cleanup 的异步状态取父级：返回清理阶段
+   defer 抛出的异常不被本 try 捕获，而是向外传播（与 setjmp 后端先恢复 handler
+   再清理一致；未捕获时终止码与普通未捕获 throw 相同，不是 double-run）。
+   try 正常落出时 defer 在 `llvm.seh.try.end()` 之前执行，抛异常仍由本 try 的
+   catch 捕获。另：try 体里无终止符的块必须在接线 `ret.cleanup` 之后再做
+   `call → invoke` 转换，否则最后一块会被整块漏掉。
 
 一条硬性限制：`llvm::Function::getPersonalityFn()` 在函数没有 personality 时
 只有 `assert` 保护，release 版 LLVM 会读不存在的 operand 槽直接崩溃，
@@ -271,5 +278,8 @@ JIT 走不到 SEH 路径，所以只有在原生产物上跑才是真验证。
 `Integration: SEH async keeps nested try/catch nesting`（嵌套 throw/catch
 重抛得 2516）、`Integration: --eh model resolution matrix`（纯函数
 `resolveEhModel` 单测非 Windows 构建显式 `--eh=seh` 报错、`auto` 回落
-setjmp 等分支）。当前集成测试共 79 个用例 / 226 条断言（含 `defer` 体克隆保留
-重载解析名 `resolvedMangledName`、`null` 字面量生成空指针两个回归用例）。
+setjmp 等分支）、`Integration: defer throwing during return cleanup`（return
+清理里 defer 抛异常只执行一次且由调用者 try 捕获得 75；try 正常落出时 defer
+抛异常由本 try 捕获得 175；JIT 与原生 SEH 各跑一遍）。当前集成测试共 80 个
+用例 / 230 条断言（含 `defer` 体克隆保留重载解析名 `resolvedMangledName`、
+`null` 字面量生成空指针两个回归用例）。

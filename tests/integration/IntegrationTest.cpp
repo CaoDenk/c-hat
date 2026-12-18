@@ -1894,6 +1894,67 @@ TEST_CASE("Integration: defer on throw and return", "[integration][exception][de
       "}\n") == 8);
 }
 
+TEST_CASE("Integration: defer throwing during return cleanup",
+          "[integration][exception][defer]") {
+  // return 触发的清理里 defer 抛异常：defer 只执行一次（计数先消费再执行
+  // defer 体），异常不再被自己的 try 捕获，而是从调用者 try 里接住。
+  // boom: b = 0 → 7，throw 5；外层 catch 记 e=5 → 7*10+5 = 75。
+  // 若本 try 误捕获得 175，若 defer 重跑一次得 775。
+  const std::string returnCase =
+      "class Box { int value; }\n"
+      "func boom(Box^ b) -> void {\n"
+      "    b->value = b->value * 10 + 7;\n"
+      "    throw 5;\n"
+      "}\n"
+      "func inner(Box^ b) -> int {\n"
+      "    try {\n"
+      "        defer boom(b);\n"
+      "        return 88;\n"
+      "    } catch (int e) {\n"
+      "        b->value = b->value * 10 + 100 + e;\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    try {\n"
+      "        var x = inner(b);\n"
+      "    } catch (int e) {\n"
+      "        b->value = b->value * 10 + e;\n"
+      "    }\n"
+      "    return b->value;\n"
+      "}\n";
+  REQUIRE(compileAndRun(returnCase) == 75);
+#ifdef _WIN32
+  REQUIRE(compileNativeAndRun(returnCase, "", "defer_return_throw") == 75);
+#endif
+
+  // try 正常落出时 defer 抛异常仍被本 try 捕获：b=1→17 后 *10+5 = 175。
+  const std::string fallthroughCase =
+      "class Box { int value; }\n"
+      "func boom(Box^ b) -> void {\n"
+      "    b->value = b->value * 10 + 7;\n"
+      "    throw 5;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->value = 0;\n"
+      "    try {\n"
+      "        defer boom(b);\n"
+      "        b->value = b->value * 10 + 1;\n"
+      "    } catch (int e) {\n"
+      "        b->value = b->value * 10 + e;\n"
+      "    }\n"
+      "    return b->value;\n"
+      "}\n";
+  REQUIRE(compileAndRun(fallthroughCase) == 175);
+#ifdef _WIN32
+  REQUIRE(compileNativeAndRun(fallthroughCase, "", "defer_fallthrough_throw") ==
+          175);
+#endif
+}
+
 TEST_CASE("Integration: block-scoped defer", "[integration][defer]") {
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
