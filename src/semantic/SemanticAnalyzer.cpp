@@ -2547,9 +2547,10 @@ void SemanticAnalyzer::analyzeStructDecl(ast::StructDecl *structDecl) {
 
 void SemanticAnalyzer::analyzeEnumDecl(ast::EnumDecl *enumDecl) {
   ModulePrefixGuard moduleGuard(currentModulePrefix_, enumDecl->modulePrefix);
-  // 枚举底层使用 int 类型
+  // 枚举底层使用 int 类型；符号类型直接是 EnumType（不是 ClassType），
+  // 否则模块内/跨模块按名字查符号时会得到错误的 ClassType，codegen 无法降低。
   auto intType = types::TypeFactory::getPrimitiveType(types::PrimitiveType::Kind::Int);
-  auto enumType = std::make_shared<types::ClassType>(enumDecl->name);
+  auto enumType = std::make_shared<types::EnumType>(enumDecl->name, intType);
   auto enumSymbol = std::make_shared<ClassSymbol>(enumDecl->name, enumType);
   symbolTable.addSymbol(enumSymbol);
 

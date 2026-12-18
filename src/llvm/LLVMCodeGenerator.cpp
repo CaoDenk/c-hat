@@ -4084,12 +4084,6 @@ llvm::Type *LLVMCodeGenerator::generateType(ast::Type *type) {
       if (llvm::Type *lowered = lowerSemanticType(semanticType)) {
         return lowered;
       }
-      // 模块限定枚举在语义层可能仍表示为 ClassType(E__Color)（导入模块的
-      // 枚举元数据未带模块前缀）；这里用已收集的枚举声明表确认其底层为 int32。
-      if (auto *classType = dynamic_cast<types::ClassType *>(semanticType.get());
-          classType && enumTypes_.count(classType->getName()) > 0) {
-        return llvm::Type::getInt32Ty(context());
-      }
       error("Cannot lower semantic type in codegen: " +
                 semanticType->toString(),
             type);
