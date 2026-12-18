@@ -4240,6 +4240,44 @@ SemanticAnalyzer::analyzeUnaryExpr(ast::UnaryExpr *unaryExpr) {
     // 对于其他类型，返回操作数类型
     return operandType;
   }
+  case ast::UnaryExpr::Op::Move: {
+    auto operandType = analyzeExpression(unaryExpr->expr.get());
+    if (!operandType) {
+      return nullptr;
+    }
+    // v1 移动语义：只能移动可寻址的普通变量（var），不能移动常量/只读/引用/字面量。
+    auto *ident = dynamic_cast<ast::Identifier *>(unaryExpr->expr.get());
+    if (!ident) {
+      error("Move operand must be a variable identifier", *unaryExpr);
+      return nullptr;
+    }
+    auto symbol = symbolTable.lookupSymbol(ident->name);
+    auto varSymbol = std::dynamic_pointer_cast<VariableSymbol>(symbol);
+    if (!varSymbol) {
+      error("Move operand must be a variable: " + ident->name, *unaryExpr);
+      return nullptr;
+    }
+    if (varSymbol->isConst() || varSymbol->isImmutableBinding()) {
+      error("Cannot move from immutable variable: " + ident->name, *unaryExpr);
+      return nullptr;
+    }
+    // analyzeIdentifier 会把引用变量的类型解成基类型，这里要看原始符号类型。
+    if (varSymbol->getType() && varSymbol->getType()->isReference()) {
+      error("Cannot move from a reference variable: " + ident->name,
+            *unaryExpr);
+      return nullptr;
+    }
+    if (operandType->isReference()) {
+      error("Cannot move from a reference variable: " + ident->name,
+            *unaryExpr);
+      return nullptr;
+    }
+    if (operandType->isReadonly()) {
+      error("Cannot move from readonly value: " + ident->name, *unaryExpr);
+      return nullptr;
+    }
+    return operandType;
+  }
   case ast::UnaryExpr::Op::PreIncrement:
   case ast::UnaryExpr::Op::PreDecrement: {
     auto operandType = analyzeExpression(unaryExpr->expr.get());

@@ -995,6 +995,49 @@ TEST_CASE("Integration: semantic expression types", "[integration][types]") {
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: explicit move semantics v1", "[integration][move]") {
+  // 移动后源对象的自动析构标志被关闭：只有接收者析构一次。
+  REQUIRE(compileAndRun(
+      "var count = 0;\n"
+      "class Res {\n"
+      "    public int id;\n"
+      "    public Res(int i) { id = i; }\n"
+      "    public ~Res() { count = count + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        Res r = Res(40);\n"
+      "        Res r2 = r~;\n"
+      "        if (r2.id != 40) { return 99; }\n"
+      "    }\n"
+      "    return count;\n"
+      "}\n") == 1);
+
+  // 标量移动等价于取值。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int x = 42;\n"
+      "    return x~;\n"
+      "}\n") == 42);
+
+  // 不可变绑定、只读/引用、字面量均不能移动。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    let x = 42;\n"
+      "    return x~;\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    return 42~;\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func f(int& r) -> int { return r~; }\n"
+      "func main() -> int {\n"
+      "    int x = 1;\n"
+      "    return f(&x);\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: aggregate ABI signatures are frozen",
           "[integration][abi]") {
   std::string ir = compileToIR(

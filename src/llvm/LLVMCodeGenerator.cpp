@@ -5081,6 +5081,29 @@ LLVMCodeGenerator::generateUnaryExpr(std::unique_ptr<ast::UnaryExpr> unaryExpr,
     return lvalue;
   }
 
+  if (unaryExpr->op == ast::UnaryExpr::Op::Move) {
+    auto *ident = dynamic_cast<ast::Identifier *>(unaryExpr->expr.get());
+    if (!ident) {
+      error("Move operand must be a variable identifier", unaryExpr.get());
+      return nullptr;
+    }
+    auto storageIt = namedValues_.find(ident->name);
+    if (storageIt == namedValues_.end()) {
+      error("Move operand is not a local variable: " + ident->name,
+            unaryExpr.get());
+      return nullptr;
+    }
+    llvm::Value *storage = storageIt->second;
+    // 先关闭被移动变量的自动析构标志：所有权已转移，离开作用域时不再析构。
+    for (auto &entry : destructorEntries_) {
+      if (entry.storage == storage && entry.flag) {
+        builder()->CreateStore(llvm::ConstantInt::getFalse(context()),
+                               entry.flag);
+      }
+    }
+    return generateExpression(std::move(unaryExpr->expr));
+  }
+
   switch (unaryExpr->op) {
   case ast::UnaryExpr::Op::Await:
     return generateAwaitExpr(std::move(unaryExpr));
