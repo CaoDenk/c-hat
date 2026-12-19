@@ -259,6 +259,8 @@ private:
   cloneExpression(const ast::Expression *expr);
   void registerClonedExpressionTypes(const ast::Expression *original,
                                      const ast::Expression *clone);
+  void registerClonedStatementTypes(const ast::Statement *original,
+                                    const ast::Statement *clone);
   std::shared_ptr<types::Type>
   getExpressionSemanticType(const ast::Expression *expr) const;
   llvm::Value *getExpressionLValue(std::unique_ptr<ast::Expression> expr);

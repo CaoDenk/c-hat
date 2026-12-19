@@ -3330,8 +3330,8 @@ LLVMCodeGenerator::generateStatement(std::unique_ptr<ast::Statement> stmt) {
   if (!stmt) {
     return nullptr;
   }
-  // 克隆 AST 只用于生成当前语句；语句之间清理映射，避免地址复用读到旧类型。
-  clonedExpressionTypes_.clear();
+  // 克隆节点可能在语句结束后继续存活（如 defer 表达式在出口处展开），
+  // 因此克隆类型映射不清空；cloneExpression 对整棵克隆子树覆盖登记。
 
   if (auto *variableStmt = dynamic_cast<ast::VariableStmt *>(stmt.get())) {
     const ast::VariableStmt *varNode = variableStmt;
@@ -3450,7 +3450,7 @@ void LLVMCodeGenerator::registerClonedExpressionTypes(
     return;
   }
   if (semanticModel_) {
-    if (auto type = semanticModel_->getExpressionType(original)) {
+    if (auto type = getExpressionSemanticType(original)) {
       clonedExpressionTypes_[clone] = std::move(type);
     }
   }
@@ -3559,6 +3559,88 @@ void LLVMCodeGenerator::registerClonedExpressionTypes(
     auto *c = dynamic_cast<const ast::TypeofExpr *>(clone);
     if (c) {
       recurse(o->expr.get(), c->expr.get());
+    }
+  }
+}
+
+// 语句克隆（defer 体）内部所有表达式同样需要登记语义类型。
+void LLVMCodeGenerator::registerClonedStatementTypes(
+    const ast::Statement *original, const ast::Statement *clone) {
+  if (!original || !clone) {
+    return;
+  }
+  auto regExpr = [&](const ast::Expression *o, const ast::Expression *c) {
+    registerClonedExpressionTypes(o, c);
+  };
+  auto regStmt = [&](const ast::Statement *o, const ast::Statement *c) {
+    registerClonedStatementTypes(o, c);
+  };
+  if (auto *o = dynamic_cast<const ast::CompoundStmt *>(original)) {
+    auto *c = dynamic_cast<const ast::CompoundStmt *>(clone);
+    if (!c) return;
+    for (size_t i = 0; i < o->statements.size() && i < c->statements.size();
+         ++i) {
+      if (auto *os = dynamic_cast<const ast::Statement *>(o->statements[i].get())) {
+        auto *cs = dynamic_cast<const ast::Statement *>(c->statements[i].get());
+        regStmt(os, cs);
+      } else if (auto *od = dynamic_cast<const ast::VariableDecl *>(o->statements[i].get())) {
+        auto *cd = dynamic_cast<const ast::VariableDecl *>(c->statements[i].get());
+        if (od && cd) regExpr(od->initializer.get(), cd->initializer.get());
+      }
+    }
+  } else if (auto *o = dynamic_cast<const ast::ExprStmt *>(original)) {
+    auto *c = dynamic_cast<const ast::ExprStmt *>(clone);
+    if (c) regExpr(o->expr.get(), c->expr.get());
+  } else if (auto *o = dynamic_cast<const ast::ReturnStmt *>(original)) {
+    auto *c = dynamic_cast<const ast::ReturnStmt *>(clone);
+    if (c) regExpr(o->expr.get(), c->expr.get());
+  } else if (auto *o = dynamic_cast<const ast::IfStmt *>(original)) {
+    auto *c = dynamic_cast<const ast::IfStmt *>(clone);
+    if (c) {
+      regExpr(o->condition.get(), c->condition.get());
+      regStmt(o->thenBranch.get(), c->thenBranch.get());
+      regStmt(o->elseBranch.get(), c->elseBranch.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::WhileStmt *>(original)) {
+    auto *c = dynamic_cast<const ast::WhileStmt *>(clone);
+    if (c) {
+      regExpr(o->condition.get(), c->condition.get());
+      regStmt(o->body.get(), c->body.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::DoWhileStmt *>(original)) {
+    auto *c = dynamic_cast<const ast::DoWhileStmt *>(clone);
+    if (c) {
+      regStmt(o->body.get(), c->body.get());
+      regExpr(o->condition.get(), c->condition.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::ForStmt *>(original)) {
+    auto *c = dynamic_cast<const ast::ForStmt *>(clone);
+    if (c) {
+      if (auto *od = dynamic_cast<const ast::VariableDecl *>(o->init.get())) {
+        auto *cd = dynamic_cast<const ast::VariableDecl *>(c->init.get());
+        if (cd) regExpr(od->initializer.get(), cd->initializer.get());
+      }
+      regExpr(o->condition.get(), c->condition.get());
+      regExpr(o->update.get(), c->update.get());
+      regStmt(o->body.get(), c->body.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::VariableStmt *>(original)) {
+    auto *c = dynamic_cast<const ast::VariableStmt *>(clone);
+    if (c && o->declaration && c->declaration) {
+      regExpr(o->declaration->initializer.get(),
+              c->declaration->initializer.get());
+    }
+  } else if (auto *o = dynamic_cast<const ast::VariableDecl *>(original)) {
+    auto *c = dynamic_cast<const ast::VariableDecl *>(clone);
+    if (c) regExpr(o->initializer.get(), c->initializer.get());
+  } else if (auto *o = dynamic_cast<const ast::ThrowStmt *>(original)) {
+    auto *c = dynamic_cast<const ast::ThrowStmt *>(clone);
+    if (c) regExpr(o->expr.get(), c->expr.get());
+  } else if (auto *o = dynamic_cast<const ast::DeferStmt *>(original)) {
+    auto *c = dynamic_cast<const ast::DeferStmt *>(clone);
+    if (c) {
+      regExpr(o->expr.get(), c->expr.get());
+      regStmt(o->body.get(), c->body.get());
     }
   }
 }
@@ -5912,8 +5994,33 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     memberSemanticType = getExpressionSemanticType(memberExpr.get());
   }
 
+  // 从对象表达式的 semantic 类型解析类名，避免依赖 LLVM 值形态猜结构体。
+  std::string semanticOwnerName;
+  if (semanticModel_) {
+    auto ownerType = getExpressionSemanticType(memberExpr->object.get());
+    while (ownerType) {
+      if (auto ref = std::dynamic_pointer_cast<types::ReferenceType>(ownerType)) {
+        ownerType = ref->getBaseType();
+      } else if (auto ro =
+                     std::dynamic_pointer_cast<types::ReadonlyType>(ownerType)) {
+        ownerType = ro->getBaseType();
+      } else if (auto ptr =
+                     std::dynamic_pointer_cast<types::PointerType>(ownerType)) {
+        ownerType = ptr->getPointeeType();
+      } else {
+        break;
+      }
+    }
+    if (auto classType = std::dynamic_pointer_cast<types::ClassType>(ownerType)) {
+      semanticOwnerName = classType->getName();
+    }
+  }
+
   // 属性 getter：ClassName_get_prop(this)。
   std::string propertyOwner = memberExpr->structName;
+  if (propertyOwner.empty()) {
+    propertyOwner = semanticOwnerName;
+  }
   if (propertyOwner.empty()) {
     propertyOwner = currentClassName_;
   }
@@ -6018,8 +6125,11 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     }
   }
 
-  // 语义层可能没有填 memberIndex；用当前类/结构体的字段表补上。
+  // 语义层不填 memberIndex；用当前类/结构体的字段表补上。
   std::string structName = memberExpr->structName;
+  if (structName.empty()) {
+    structName = semanticOwnerName;
+  }
   if (structName.empty()) {
     structName = currentClassName_;
   }
@@ -6033,15 +6143,34 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     }
   }
 
+  auto getFieldType = [&](llvm::Type *containerType, unsigned fieldIndex)
+      -> llvm::Type * {
+    if (semanticModel_) {
+      if (!memberSemanticType) {
+        error("Missing semantic type for member access: " + memberName,
+              memberExpr.get());
+        return nullptr;
+      }
+      llvm::Type *lowered = lowerSemanticType(memberSemanticType);
+      if (!lowered) {
+        error("Cannot lower semantic member type in codegen: " +
+                  memberSemanticType->toString(),
+              memberExpr.get());
+        return nullptr;
+      }
+      return lowered;
+    }
+    return containerType->getStructElementType(fieldIndex);
+  };
+
   // case 1: AllocaInst — know the allocated type
   if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(object)) {
     llvm::Type *allocatedTy = alloca->getAllocatedType();
     llvm::Value *ptr = builder()->CreateStructGEP(allocatedTy, alloca, idx,
                                                    memberName + ".ptr");
-    llvm::Type *fieldTy =
-        memberSemanticType ? lowerSemanticType(memberSemanticType) : nullptr;
+    llvm::Type *fieldTy = getFieldType(allocatedTy, idx);
     if (!fieldTy) {
-      fieldTy = allocatedTy->getStructElementType(idx);
+      return nullptr;
     }
     return builder()->CreateLoad(fieldTy, ptr, memberName + ".load");
   }
@@ -6054,10 +6183,9 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     builder()->CreateStore(object, tmpAlloca);
     llvm::Value *ptr = builder()->CreateStructGEP(valTy, tmpAlloca, idx,
                                                    memberName + ".ptr");
-    llvm::Type *fieldTy =
-        memberSemanticType ? lowerSemanticType(memberSemanticType) : nullptr;
+    llvm::Type *fieldTy = getFieldType(valTy, idx);
     if (!fieldTy) {
-      fieldTy = valTy->getStructElementType(idx);
+      return nullptr;
     }
     return builder()->CreateLoad(fieldTy, ptr, memberName + ".load");
   }
@@ -6074,10 +6202,9 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     if (structTy) {
       llvm::Value *ptr = builder()->CreateStructGEP(structTy, object, idx,
                                                      memberName + ".ptr");
-      llvm::Type *fieldTy =
-          memberSemanticType ? lowerSemanticType(memberSemanticType) : nullptr;
+      llvm::Type *fieldTy = getFieldType(structTy, idx);
       if (!fieldTy) {
-        fieldTy = structTy->getElementType(idx);
+        return nullptr;
       }
       return builder()->CreateLoad(fieldTy, ptr, memberName + ".load");
     }
@@ -8957,11 +9084,13 @@ void LLVMCodeGenerator::emitSingleDefer(size_t i, bool consumeExpressions) {
   if (deferExpr) {
     auto cloned = ast::cloneExprWithSubst(deferExpr.get(), {});
     if (cloned) {
+      registerClonedExpressionTypes(deferExpr.get(), cloned.get());
       generateExpression(std::move(cloned));
     }
   } else if (deferBody) {
     auto cloned = ast::cloneStmtWithSubst(deferBody, {});
     if (cloned) {
+      registerClonedStatementTypes(deferBody, cloned.get());
       generateStatement(std::move(cloned));
     }
   }
@@ -9015,11 +9144,13 @@ void LLVMCodeGenerator::emitLocalDeferCleanup(
     if (entry.expr) {
       auto cloned = ast::cloneExprWithSubst(entry.expr.get(), {});
       if (cloned) {
+        registerClonedExpressionTypes(entry.expr.get(), cloned.get());
         generateExpression(std::move(cloned));
       }
     } else if (entry.stmt) {
       auto cloned = ast::cloneStmtWithSubst(entry.stmt.get(), {});
       if (cloned) {
+        registerClonedStatementTypes(entry.stmt.get(), cloned.get());
         generateStatement(std::move(cloned));
       }
     }
