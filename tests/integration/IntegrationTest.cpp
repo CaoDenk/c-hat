@@ -1036,6 +1036,57 @@ TEST_CASE("Integration: explicit move semantics v1", "[integration][move]") {
       "    int x = 1;\n"
       "    return f(&x);\n"
       "}\n") == -2);
+
+  // 移动后源变量不可再使用（包括再次移动）。
+  REQUIRE(compileAndRun(
+      "class Res { public int id; public Res(int i) { id = i; } }\n"
+      "func main() -> int {\n"
+      "    Res r = Res(1);\n"
+      "    Res r2 = r~;\n"
+      "    return r.id;\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "class Res { public int id; public Res(int i) { id = i; } }\n"
+      "func main() -> int {\n"
+      "    Res r = Res(1);\n"
+      "    Res r2 = r~;\n"
+      "    Res r3 = r~;\n"
+      "    return 0;\n"
+      "}\n") == -2);
+
+  // 重新赋值让变量恢复可用，并重新开启自动析构。
+  REQUIRE(compileAndRun(
+      "class Res { public int id; public Res(int i) { id = i; } }\n"
+      "func main() -> int {\n"
+      "    Res r = Res(1);\n"
+      "    Res r2 = r~;\n"
+      "    r = Res(42);\n"
+      "    return r.id;\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "var count = 0;\n"
+      "class Res {\n"
+      "    public int id;\n"
+      "    public Res(int i) { id = i; }\n"
+      "    public ~Res() { count = count + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        Res r = Res(1);\n"
+      "        Res r2 = r~;\n"
+      "        r = Res(41);\n"
+      "    }\n"
+      "    return count;\n"
+      "}\n") == 2);
+
+  // 移动结果可直接作为按值实参传递。
+  REQUIRE(compileAndRun(
+      "class Res { public int id; public Res(int i) { id = i; } }\n"
+      "func consume(Res r) -> int { return r.id; }\n"
+      "func main() -> int {\n"
+      "    Res r = Res(42);\n"
+      "    return consume(r~);\n"
+      "}\n") == 42);
 }
 
 TEST_CASE("Integration: aggregate ABI signatures are frozen",

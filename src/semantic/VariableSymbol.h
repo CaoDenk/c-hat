@@ -28,10 +28,15 @@ public:
   // 检查变量是否是编译期常量（constexpr）
   bool isConst() const { return const_; }
 
+  // 显式移动（x~）后源变量进入 moved 状态；重新赋值可恢复。
+  bool isMoved() const { return moved_; }
+  void setMoved(bool moved) { moved_ = moved; }
+
 private:
   std::shared_ptr<types::Type> type;
   ast::VariableKind kind_;
   bool const_;
+  bool moved_ = false;
 };
 
 } // namespace semantic

@@ -4868,7 +4868,18 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
 
     builder()->CreateStore(rhs, lhsPtr);
     if (!leftName.empty() && targetAlloca && leftDtorType) {
-      registerDestructorForType(targetAlloca, leftDtorType);
+      // 若变量此前被移动，析构 flag 已被关闭；重新赋值后恢复自动析构。
+      bool reenabled = false;
+      for (auto &entry : destructorEntries_) {
+        if (entry.storage == targetAlloca && entry.flag) {
+          builder()->CreateStore(llvm::ConstantInt::getTrue(context()),
+                                 entry.flag);
+          reenabled = true;
+        }
+      }
+      if (!reenabled) {
+        registerDestructorForType(targetAlloca, leftDtorType);
+      }
     }
     return rhs;
   }

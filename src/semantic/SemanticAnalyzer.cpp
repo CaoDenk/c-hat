@@ -3859,6 +3859,8 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
               return nullptr;
             }
           }
+          // 对 moved 变量重新赋值会恢复其所有权状态（析构 flag 由 codegen 重开）。
+          varSymbol->setMoved(false);
         }
       }
     }
@@ -4276,6 +4278,11 @@ SemanticAnalyzer::analyzeUnaryExpr(ast::UnaryExpr *unaryExpr) {
       error("Cannot move from readonly value: " + ident->name, *unaryExpr);
       return nullptr;
     }
+    if (varSymbol->isMoved()) {
+      error("Variable already moved: " + ident->name, *unaryExpr);
+      return nullptr;
+    }
+    varSymbol->setMoved(true);
     return operandType;
   }
   case ast::UnaryExpr::Op::PreIncrement:
@@ -4335,6 +4342,10 @@ SemanticAnalyzer::analyzeIdentifierExpr(ast::Identifier *identifier) {
     // 检查符号类型
     if (auto variableSymbol =
             std::dynamic_pointer_cast<VariableSymbol>(symbol)) {
+      if (variableSymbol->isMoved()) {
+        error("Use of moved variable: " + identifier->name, *identifier);
+        return nullptr;
+      }
       auto lateIt = lateVariables_.find(identifier->name);
       if (lateIt != lateVariables_.end() && !lateIt->second.isInitialized) {
         error("Late variable used before initialization: " + identifier->name,
