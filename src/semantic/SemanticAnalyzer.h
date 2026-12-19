@@ -375,6 +375,9 @@ private:
   // 检查表达式是否为左值
   bool isLValue(const ast::Expression &expr) const;
 
+  // 检查表达式是否引用当前函数栈上的局部存储（数组视图/取地址等）。
+  bool referencesLocalStackStorage(const ast::Expression *expr);
+
   // 检查类型是否兼容
   bool isTypeCompatible(const std::shared_ptr<types::Type> &expected,
                         const std::shared_ptr<types::Type> &actual);

@@ -32,11 +32,16 @@ public:
   bool isMoved() const { return moved_; }
   void setMoved(bool moved) { moved_ = moved; }
 
+  // 是否为当前函数栈上的局部变量（用于逃逸/生命周期检查）。
+  bool isLocalStack() const { return localStack_; }
+  void setLocalStack(bool localStack) { localStack_ = localStack; }
+
 private:
   std::shared_ptr<types::Type> type;
   ast::VariableKind kind_;
   bool const_;
   bool moved_ = false;
+  bool localStack_ = false;
 };
 
 } // namespace semantic

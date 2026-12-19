@@ -742,6 +742,8 @@ void SemanticAnalyzer::analyzeVariableDecl(ast::VariableDecl *varDecl) {
   auto variableSymbol = std::make_shared<VariableSymbol>(
       varDecl->name, varType, varDecl->kind, varDecl->isConst);
   variableSymbol->setVisibility(varVis);
+  variableSymbol->setLocalStack(currentFunctionReturnType_ != nullptr &&
+                                !varDecl->isStatic);
   symbolTable.addSymbol(variableSymbol);
 
   if (varDecl->isLate) {
@@ -790,6 +792,7 @@ void SemanticAnalyzer::analyzeTupleDestructuringDecl(
     auto varType = elementTypes[i];
     auto variableSymbol = std::make_shared<VariableSymbol>(
         name, varType, decl->kind, decl->kind == ast::VariableKind::Let);
+    variableSymbol->setLocalStack(currentFunctionReturnType_ != nullptr);
     symbolTable.addSymbol(variableSymbol);
   }
 }
@@ -3001,6 +3004,70 @@ std::shared_ptr<types::Type> SemanticAnalyzer::analyzeCompoundStmt(
   return lastType;
 }
 
+bool SemanticAnalyzer::referencesLocalStackStorage(
+    const ast::Expression *expr) {
+  if (!expr) {
+    return false;
+  }
+  auto lookupLocal = [&](const ast::Expression *e) -> VariableSymbol * {
+    auto *ident = dynamic_cast<const ast::Identifier *>(e);
+    if (!ident) {
+      return nullptr;
+    }
+    auto symbol = symbolTable.lookupSymbol(ident->name);
+    auto var = std::dynamic_pointer_cast<VariableSymbol>(symbol);
+    if (var && var->isLocalStack()) {
+      return var.get();
+    }
+    return nullptr;
+  };
+
+  if (auto *ident = dynamic_cast<const ast::Identifier *>(expr)) {
+    (void)ident;
+    auto *var = lookupLocal(expr);
+    return var && var->getType() && var->getType()->isArray();
+  }
+  if (auto *unary = dynamic_cast<const ast::UnaryExpr *>(expr)) {
+    if (unary->op == ast::UnaryExpr::Op::AddressOf ||
+        unary->op == ast::UnaryExpr::Op::Ref) {
+      if (lookupLocal(unary->expr.get())) {
+        return true;
+      }
+      // &localArray[i] / &localObject.field 也逃逸到栈存储。
+      if (auto *sub = dynamic_cast<const ast::SubscriptExpr *>(
+              unary->expr.get())) {
+        return referencesLocalStackStorage(sub->object.get());
+      }
+      if (auto *member = dynamic_cast<const ast::MemberExpr *>(
+              unary->expr.get())) {
+        return referencesLocalStackStorage(member->object.get());
+      }
+    }
+    return false;
+  }
+  if (auto *member = dynamic_cast<const ast::MemberExpr *>(expr)) {
+    if (member->member == "ptr") {
+      auto *var = lookupLocal(member->object.get());
+      return var && var->getType() && var->getType()->isArray();
+    }
+    return false;
+  }
+  if (auto *sub = dynamic_cast<const ast::SubscriptExpr *>(expr)) {
+    if (auto *range =
+            dynamic_cast<const ast::BinaryExpr *>(sub->index.get());
+        range && (range->op == ast::BinaryExpr::Op::Range ||
+                  range->op == ast::BinaryExpr::Op::RangeInclusive)) {
+      return referencesLocalStackStorage(sub->object.get());
+    }
+    return false;
+  }
+  if (auto *cond = dynamic_cast<const ast::ConditionalExpr *>(expr)) {
+    return referencesLocalStackStorage(cond->thenExpr.get()) ||
+           referencesLocalStackStorage(cond->elseExpr.get());
+  }
+  return false;
+}
+
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeReturnStmt(ast::ReturnStmt *returnStmt) {
   if (returnStmt->expr) {
@@ -3008,6 +3075,15 @@ SemanticAnalyzer::analyzeReturnStmt(ast::ReturnStmt *returnStmt) {
     if (currentFunctionReturnType_ && returnType &&
         !isTypeCompatible(currentFunctionReturnType_, returnType)) {
       error("Return type mismatch", *returnStmt);
+      return nullptr;
+    }
+    if (currentFunctionReturnType_ && returnType &&
+        (currentFunctionReturnType_->isSlice() ||
+         currentFunctionReturnType_->isPointer() ||
+         currentFunctionReturnType_->isReference()) &&
+        referencesLocalStackStorage(returnStmt->expr.get())) {
+      error("Returning pointer/slice/reference to local stack storage",
+            *returnStmt);
       return nullptr;
     }
     for (const auto &outName : currentOutParams_) {

@@ -1089,6 +1089,66 @@ TEST_CASE("Integration: explicit move semantics v1", "[integration][move]") {
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: returning views of local stack storage is rejected",
+          "[integration][lifetime]") {
+  // 局部数组返回为切片 / 切片区间 / .ptr 指针。
+  REQUIRE(compileAndRun(
+      "func f() -> int[] {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    return a;\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+  REQUIRE(compileAndRun(
+      "func f() -> int[] {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    return a[0..2];\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+  REQUIRE(compileAndRun(
+      "func f() -> int^ {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    return a.ptr;\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+  // 返回局部变量的地址 / 指针。
+  REQUIRE(compileAndRun(
+      "func f() -> int^ {\n"
+      "    int x = 1;\n"
+      "    return &x;\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+
+  // 安全路径：按值返回局部数组、返回参数切片、返回堆内存仍合法。
+  REQUIRE(compileAndRun(
+      "func f() -> int[3] {\n"
+      "    int[3] a = [40, 1, 1];\n"
+      "    return a;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    int[3] a = f();\n"
+      "    return a[0] + a[1] + a[2];\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "func first(int[] s) -> int {\n"
+      "    int[] view = s;\n"
+      "    return view[0];\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    int[3] a = [42, 0, 0];\n"
+      "    return first(a);\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "class Box { public int v; public Box(int x) { v = x; } }\n"
+      "func f() -> Box^ {\n"
+      "    Box^ p = new Box(42);\n"
+      "    return p;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ p = f();\n"
+      "    return p->v;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: aggregate ABI signatures are frozen",
           "[integration][abi]") {
   std::string ir = compileToIR(
