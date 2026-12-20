@@ -36,12 +36,17 @@ public:
   bool isLocalStack() const { return localStack_; }
   void setLocalStack(bool localStack) { localStack_ = localStack; }
 
+  // 是否持有指向当前函数局部栈存储的视图（slice/pointer/reference）。
+  bool holdsLocalStackView() const { return holdsLocalStackView_; }
+  void setHoldsLocalStackView(bool holds) { holdsLocalStackView_ = holds; }
+
 private:
   std::shared_ptr<types::Type> type;
   ast::VariableKind kind_;
   bool const_;
   bool moved_ = false;
   bool localStack_ = false;
+  bool holdsLocalStackView_ = false;
 };
 
 } // namespace semantic

@@ -744,6 +744,10 @@ void SemanticAnalyzer::analyzeVariableDecl(ast::VariableDecl *varDecl) {
   variableSymbol->setVisibility(varVis);
   variableSymbol->setLocalStack(currentFunctionReturnType_ != nullptr &&
                                 !varDecl->isStatic);
+  if (varDecl->initializer) {
+    variableSymbol->setHoldsLocalStackView(
+        referencesLocalStackStorage(varDecl->initializer.get()));
+  }
   symbolTable.addSymbol(variableSymbol);
 
   if (varDecl->isLate) {
@@ -3025,9 +3029,18 @@ bool SemanticAnalyzer::referencesLocalStackStorage(
   if (auto *ident = dynamic_cast<const ast::Identifier *>(expr)) {
     (void)ident;
     auto *var = lookupLocal(expr);
-    return var && var->getType() && var->getType()->isArray();
+    if (!var) {
+      return false;
+    }
+    if (var->getType() && var->getType()->isArray()) {
+      return true;
+    }
+    return var->holdsLocalStackView();
   }
   if (auto *unary = dynamic_cast<const ast::UnaryExpr *>(expr)) {
+    if (unary->op == ast::UnaryExpr::Op::Move) {
+      return referencesLocalStackStorage(unary->expr.get());
+    }
     if (unary->op == ast::UnaryExpr::Op::AddressOf ||
         unary->op == ast::UnaryExpr::Op::Ref) {
       if (lookupLocal(unary->expr.get())) {
@@ -3048,7 +3061,10 @@ bool SemanticAnalyzer::referencesLocalStackStorage(
   if (auto *member = dynamic_cast<const ast::MemberExpr *>(expr)) {
     if (member->member == "ptr") {
       auto *var = lookupLocal(member->object.get());
-      return var && var->getType() && var->getType()->isArray();
+      if (var && ((var->getType() && var->getType()->isArray()) ||
+                  var->holdsLocalStackView())) {
+        return true;
+      }
     }
     return false;
   }
@@ -3937,6 +3953,10 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
           }
           // 对 moved 变量重新赋值会恢复其所有权状态（析构 flag 由 codegen 重开）。
           varSymbol->setMoved(false);
+          // 重新赋值会刷新变量是否持有局部栈视图的来源信息。
+          varSymbol->setHoldsLocalStackView(
+              binaryExpr->right &&
+              referencesLocalStackStorage(binaryExpr->right.get()));
         }
       }
     }

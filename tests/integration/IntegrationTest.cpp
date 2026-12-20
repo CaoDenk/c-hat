@@ -1118,6 +1118,29 @@ TEST_CASE("Integration: returning views of local stack storage is rejected",
       "}\n"
       "func main() -> int { return 0; }\n") == -2);
 
+  // 经中间 slice / 指针变量转发的局部栈视图。
+  REQUIRE(compileAndRun(
+      "func f() -> int[] {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    int[] s = a;\n"
+      "    return s;\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+  REQUIRE(compileAndRun(
+      "func f() -> int[] {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    int[] s = a[0..2];\n"
+      "    return s;\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+  REQUIRE(compileAndRun(
+      "func f() -> int^ {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    int^ p = a.ptr;\n"
+      "    return p;\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+
   // 安全路径：按值返回局部数组、返回参数切片、返回堆内存仍合法。
   REQUIRE(compileAndRun(
       "func f() -> int[3] {\n"
@@ -1136,6 +1159,17 @@ TEST_CASE("Integration: returning views of local stack storage is rejected",
       "func main() -> int {\n"
       "    int[3] a = [42, 0, 0];\n"
       "    return first(a);\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "func rebound(int[] p) -> int[] {\n"
+      "    int[3] a = [1, 2, 3];\n"
+      "    int[] s = a;\n"
+      "    s = p;\n"
+      "    return s;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    int[3] b = [42, 0, 0];\n"
+      "    return rebound(b)[0];\n"
       "}\n") == 42);
   REQUIRE(compileAndRun(
       "class Box { public int v; public Box(int x) { v = x; } }\n"
