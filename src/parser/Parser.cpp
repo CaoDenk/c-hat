@@ -4091,6 +4091,41 @@ std::unique_ptr<ast::Pattern> Parser::parsePattern() {
       return pattern;
     }
     advance();
+    // 结构解构模式：Point(x, y) / Point(x, 0) / Point(_, y)。
+    if (check(lexer::TokenType::LParen)) {
+      advance(); // consume '('
+      auto structPattern = std::make_unique<ast::Pattern>();
+      structPattern->structName = val;
+      if (!check(lexer::TokenType::RParen)) {
+        do {
+          auto fieldPattern = parsePattern();
+          if (!fieldPattern) {
+            return nullptr;
+          }
+          if (!fieldPattern->structName.empty()) {
+            error("Nested struct pattern is not supported yet");
+            return nullptr;
+          }
+          if (!fieldPattern->alternatives.empty()) {
+            error("Alternatives are not supported inside struct pattern");
+            return nullptr;
+          }
+          ast::StructFieldPattern field;
+          if (fieldPattern->isDefault) {
+            field.isWildcard = true;
+          } else if (auto *ident = dynamic_cast<ast::Identifier *>(
+                         fieldPattern->value.get())) {
+            field.bindingName = ident->name;
+          } else {
+            field.value = std::move(fieldPattern->value);
+          }
+          structPattern->fieldPatterns.push_back(std::move(field));
+        } while (match(lexer::TokenType::Comma));
+      }
+      expect(lexer::TokenType::RParen,
+             "Expected ')' after struct destructuring pattern");
+      return structPattern;
+    }
     std::unique_ptr<ast::Expression> patternExpr =
         std::make_unique<ast::Identifier>(val);
     while (match(lexer::TokenType::Dot)) {

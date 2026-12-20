@@ -8059,11 +8059,22 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
   builder()->CreateBr(armCount > 0 ? checkBBs[0] : endBB);
 
   auto isAlwaysMatch = [](ast::Pattern *pattern) {
-    return pattern != nullptr &&
-           (pattern->isDefault ||
-            (pattern->alternatives.empty() && pattern->value &&
-             dynamic_cast<ast::Identifier *>(pattern->value.get()) !=
-                 nullptr));
+    if (!pattern) {
+      return false;
+    }
+    if (pattern->isDefault) {
+      return true;
+    }
+    if (!pattern->structName.empty()) {
+      for (const auto &field : pattern->fieldPatterns) {
+        if (!field.isWildcard && field.bindingName.empty()) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return pattern->alternatives.empty() && pattern->value &&
+           dynamic_cast<ast::Identifier *>(pattern->value.get()) != nullptr;
   };
 
   for (size_t i = 0; i < armCount; ++i) {
@@ -8078,19 +8089,20 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
     bool always = isAlwaysMatch(pattern) && !arm->guard;
 
     // 标识符模式是绑定：把匹配值存到同名临时变量，供守卫和分支体使用。
-    std::string boundName;
+    std::vector<std::string> boundNames;
     if (pattern && pattern->alternatives.empty() && pattern->value) {
       if (auto *ident =
               dynamic_cast<ast::Identifier *>(pattern->value.get())) {
-        boundName = ident->name;
+        boundNames.push_back(ident->name);
         llvm::AllocaInst *binding =
-            createEntryAlloca(matchVal->getType(), boundName + ".bind");
+            createEntryAlloca(matchVal->getType(), ident->name + ".bind");
         builder()->CreateStore(matchVal, binding);
-        namedValues_[boundName] = binding;
+        namedValues_[ident->name] = binding;
       }
     }
 
-    auto emitPatternCond = [&](const ast::Expression *patternExpr) {
+    auto emitPatternCond = [&](const ast::Expression *patternExpr,
+                               llvm::Value *target) {
       if (!patternExpr) {
         return static_cast<llvm::Value *>(nullptr);
       }
@@ -8109,10 +8121,10 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
       if (isStringPattern) {
         // 字符串字面量在 codegen 里是 byte^；如果 match 值是 literalview
         // 结构体，取它的 ptr 字段再比较。
-        llvm::Value *matchPtr = matchVal;
-        if (matchVal->getType()->isStructTy() &&
-            matchVal->getType()->getStructNumElements() >= 1) {
-          matchPtr = builder()->CreateExtractValue(matchVal, 0,
+        llvm::Value *matchPtr = target;
+        if (target->getType()->isStructTy() &&
+            target->getType()->getStructNumElements() >= 1) {
+          matchPtr = builder()->CreateExtractValue(target, 0,
                                                    "match.str.ptr");
         }
         llvm::Value *patternPtr = patternVal;
@@ -8139,22 +8151,62 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
         }
         return static_cast<llvm::Value *>(nullptr);
       }
-      if (patternVal->getType() == matchVal->getType()) {
-        if (matchVal->getType()->isIntegerTy()) {
-          return builder()->CreateICmpEQ(matchVal, patternVal, "matchcmp");
+      if (patternVal->getType() == target->getType()) {
+        if (target->getType()->isIntegerTy()) {
+          return builder()->CreateICmpEQ(target, patternVal, "matchcmp");
         }
-        if (matchVal->getType()->isFloatingPointTy()) {
-          return builder()->CreateFCmpOEQ(matchVal, patternVal, "matchcmp");
+        if (target->getType()->isFloatingPointTy()) {
+          return builder()->CreateFCmpOEQ(target, patternVal, "matchcmp");
         }
       }
       return static_cast<llvm::Value *>(nullptr);
     };
 
     llvm::Value *cond = nullptr;
-    if (!always && pattern && pattern->value) {
-      cond = emitPatternCond(pattern->value.get());
+    if (pattern && !pattern->structName.empty()) {
+      llvm::Value *structVal = matchVal;
+      if (structVal->getType()->isPointerTy()) {
+        auto structTypeIt = structTypes_.find(pattern->structName);
+        if (structTypeIt != structTypes_.end()) {
+          structVal = builder()->CreateLoad(structTypeIt->second, structVal,
+                                            "match.struct");
+        }
+      }
+      if (!structVal->getType()->isStructTy()) {
+        error("Struct pattern requires struct value at runtime");
+      } else {
+        auto *structTy = llvm::cast<llvm::StructType>(structVal->getType());
+        for (size_t i = 0; i < pattern->fieldPatterns.size(); ++i) {
+          const auto &fieldPattern = pattern->fieldPatterns[i];
+          if (i >= structTy->getNumElements()) {
+            error("Struct pattern field index out of range");
+            break;
+          }
+          llvm::Value *fieldVal = builder()->CreateExtractValue(
+              structVal, static_cast<unsigned>(i), "match.field");
+          if (!fieldPattern.bindingName.empty()) {
+            boundNames.push_back(fieldPattern.bindingName);
+            llvm::AllocaInst *binding = createEntryAlloca(
+                fieldVal->getType(), fieldPattern.bindingName + ".bind");
+            builder()->CreateStore(fieldVal, binding);
+            namedValues_[fieldPattern.bindingName] = binding;
+          } else if (fieldPattern.value) {
+            llvm::Value *fieldCond =
+                emitPatternCond(fieldPattern.value.get(), fieldVal);
+            if (!fieldCond) {
+              error("Unsupported struct field pattern comparison");
+            } else {
+              cond = cond ? builder()->CreateAnd(cond, fieldCond,
+                                                 "match.struct.and")
+                          : fieldCond;
+            }
+          }
+        }
+      }
+    } else if (!always && pattern && pattern->value) {
+      cond = emitPatternCond(pattern->value.get(), matchVal);
       for (const auto &alternative : pattern->alternatives) {
-        llvm::Value *altCond = emitPatternCond(alternative.get());
+        llvm::Value *altCond = emitPatternCond(alternative.get(), matchVal);
         if (altCond) {
           cond = cond ? builder()->CreateOr(cond, altCond, "matchor")
                       : altCond;
@@ -8187,8 +8239,8 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
       builder()->CreateBr(mergeBB);
     }
 
-    if (!boundName.empty()) {
-      namedValues_.erase(boundName);
+    for (const auto &name : boundNames) {
+      namedValues_.erase(name);
     }
   }
 

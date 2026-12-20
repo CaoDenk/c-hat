@@ -82,6 +82,16 @@ std::unique_ptr<Pattern> clonePattern(const Pattern *pattern,
           cloneExprImpl(alternative.get(), subst));
     }
   }
+  cloned->structName = pattern->structName;
+  for (const auto &fieldPattern : pattern->fieldPatterns) {
+    ast::StructFieldPattern copy;
+    copy.bindingName = fieldPattern.bindingName;
+    copy.isWildcard = fieldPattern.isWildcard;
+    if (fieldPattern.value) {
+      copy.value = cloneExprImpl(fieldPattern.value.get(), subst);
+    }
+    cloned->fieldPatterns.push_back(std::move(copy));
+  }
   return cloned;
 }
 

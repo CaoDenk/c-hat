@@ -1391,6 +1391,38 @@ TEST_CASE("Integration: tuple access and destructuring", "[integration][tuple]")
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: match struct destructuring", "[integration][match]") {
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "func classify(Point p) -> int {\n"
+      "    match (p) {\n"
+      "        Point(0, 0) => { return 0; }\n"
+      "        Point(x, 0) => { return x; }\n"
+      "        Point(0, y) => { return y; }\n"
+      "        Point(x, y) => { return x * 10 + y; }\n"
+      "    }\n"
+      "    return -1;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (classify(Point(4, 2)) != 42) { return 1; }\n"
+      "    if (classify(Point(0, 7)) != 7) { return 2; }\n"
+      "    if (classify(Point(5, 0)) != 5) { return 3; }\n"
+      "    if (classify(Point(0, 0)) != 0) { return 4; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+  // 字段数量不匹配要被语义拒绝。
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "func main() -> int {\n"
+      "    Point p = Point(1, 2);\n"
+      "    match (p) {\n"
+      "        Point(x) => { return x; }\n"
+      "        _ => { return 0; }\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: enum match dispatch", "[integration][match][enum]") {
   REQUIRE(compileAndRun(
       "enum Color { Red, Green }\n"
