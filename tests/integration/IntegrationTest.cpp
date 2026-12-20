@@ -995,6 +995,39 @@ TEST_CASE("Integration: semantic expression types", "[integration][types]") {
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: const integer expressions in array sizes and repeat counts",
+          "[integration][array][const]") {
+  REQUIRE(compileAndRun(
+      "const int N = 3;\n"
+      "const int M = N + 1;\n"
+      "func main() -> int {\n"
+      "    int[N] a = [1, 2, 3];\n"
+      "    int[M] b = [7; M];\n"
+      "    return a[2] + b[3] + b[0];\n"
+      "}\n") == 17);
+  REQUIRE(compileAndRun(
+      "const int N = 2;\n"
+      "func main() -> int {\n"
+      "    int[N * 2] a = [0; N * 2];\n"
+      "    long s = sizeof(int[N * 2]);\n"
+      "    if (s != 16) { return 1; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+  // 非常量大小 / 重复次数必须被拒绝。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int n = 3;\n"
+      "    int[n] a;\n"
+      "    return 0;\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int n = 3;\n"
+      "    int[3] a = [1; n];\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: explicit move semantics v1", "[integration][move]") {
   // 移动后源对象的自动析构标志被关闭：只有接收者析构一次。
   REQUIRE(compileAndRun(

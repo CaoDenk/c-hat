@@ -748,6 +748,14 @@ void SemanticAnalyzer::analyzeVariableDecl(ast::VariableDecl *varDecl) {
     variableSymbol->setHoldsLocalStackView(
         referencesLocalStackStorage(varDecl->initializer.get()));
   }
+  if (varDecl->isConst && varDecl->initializer) {
+    if (auto constValue = evaluateConstIntExpr(varDecl->initializer.get())) {
+      variableSymbol->setConstIntValue(*constValue);
+      // 把常量整数初始值归一化为字面量，codegen 的全局初始化与克隆路径都只认字面量。
+      varDecl->initializer = std::make_unique<ast::Literal>(
+          ast::Literal::Type::Integer, std::to_string(*constValue));
+    }
+  }
   symbolTable.addSymbol(variableSymbol);
 
   if (varDecl->isLate) {
@@ -3006,6 +3014,103 @@ std::shared_ptr<types::Type> SemanticAnalyzer::analyzeCompoundStmt(
     }
   }
   return lastType;
+}
+
+std::optional<long long>
+SemanticAnalyzer::evaluateConstIntExpr(const ast::Expression *expr) {
+  if (!expr) {
+    return std::nullopt;
+  }
+  if (auto *literal = dynamic_cast<const ast::Literal *>(expr)) {
+    if (literal->type != ast::Literal::Type::Integer) {
+      return std::nullopt;
+    }
+    try {
+      size_t consumed = 0;
+      long long value = std::stoll(literal->value, &consumed, 10);
+      if (consumed == literal->value.size()) {
+        return value;
+      }
+    } catch (...) {
+    }
+    try {
+      size_t consumed = 0;
+      long long value = std::stoll(literal->value, &consumed, 0);
+      if (consumed == literal->value.size()) {
+        return value;
+      }
+    } catch (...) {
+    }
+    return std::nullopt;
+  }
+  if (auto *ident = dynamic_cast<const ast::Identifier *>(expr)) {
+    auto symbol = symbolTable.lookupSymbol(ident->name);
+    auto var = std::dynamic_pointer_cast<VariableSymbol>(symbol);
+    if (var && var->isConst() && var->hasConstIntValue()) {
+      return var->getConstIntValue();
+    }
+    return std::nullopt;
+  }
+  if (auto *unary = dynamic_cast<const ast::UnaryExpr *>(expr)) {
+    auto operand = evaluateConstIntExpr(unary->expr.get());
+    if (!operand) {
+      return std::nullopt;
+    }
+    switch (unary->op) {
+    case ast::UnaryExpr::Op::Plus:
+      return *operand;
+    case ast::UnaryExpr::Op::Minus:
+      return -*operand;
+    case ast::UnaryExpr::Op::BitNot:
+      return ~*operand;
+    default:
+      return std::nullopt;
+    }
+  }
+  if (auto *binary = dynamic_cast<const ast::BinaryExpr *>(expr)) {
+    auto left = evaluateConstIntExpr(binary->left.get());
+    auto right = evaluateConstIntExpr(binary->right.get());
+    if (!left || !right) {
+      return std::nullopt;
+    }
+    switch (binary->op) {
+    case ast::BinaryExpr::Op::Add:
+      return *left + *right;
+    case ast::BinaryExpr::Op::Sub:
+      return *left - *right;
+    case ast::BinaryExpr::Op::Mul:
+      return *left * *right;
+    case ast::BinaryExpr::Op::Div:
+      if (*right == 0) {
+        return std::nullopt;
+      }
+      return *left / *right;
+    case ast::BinaryExpr::Op::Mod:
+      if (*right == 0) {
+        return std::nullopt;
+      }
+      return *left % *right;
+    case ast::BinaryExpr::Op::Shl:
+      if (*right < 0 || *right >= 64) {
+        return std::nullopt;
+      }
+      return *left << *right;
+    case ast::BinaryExpr::Op::Shr:
+      if (*right < 0 || *right >= 64) {
+        return std::nullopt;
+      }
+      return *left >> *right;
+    case ast::BinaryExpr::Op::And:
+      return *left & *right;
+    case ast::BinaryExpr::Op::Or:
+      return *left | *right;
+    case ast::BinaryExpr::Op::Xor:
+      return *left ^ *right;
+    default:
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
 }
 
 bool SemanticAnalyzer::referencesLocalStackStorage(
@@ -5787,23 +5892,20 @@ SemanticAnalyzer::analyzeArrayInitExpr(ast::ArrayInitExpr *arrayInitExpr) {
     if (!elementType || !countType) {
       return nullptr;
     }
-    auto *countLiteral =
-        dynamic_cast<ast::Literal *>(arrayInitExpr->repeatCount.get());
-    if (!countLiteral || countLiteral->type != ast::Literal::Type::Integer) {
-      error("Repeat array count must be an integer literal", *arrayInitExpr);
+    auto countValue = evaluateConstIntExpr(arrayInitExpr->repeatCount.get());
+    if (!countValue) {
+      error("Repeat array count must be a constant integer expression",
+            *arrayInitExpr);
       return nullptr;
     }
-    long long count = 0;
-    try {
-      count = std::stoll(countLiteral->value);
-    } catch (...) {
-      error("Invalid repeat array count", *arrayInitExpr);
-      return nullptr;
-    }
-    if (count < 0) {
+    if (*countValue < 0) {
       error("Repeat array count must be non-negative", *arrayInitExpr);
       return nullptr;
     }
+    long long count = *countValue;
+    // 把折叠后的常量写回转义节点，后续 codegen（含 defer 克隆）只需按字面量读取。
+    arrayInitExpr->repeatCount = std::make_unique<ast::Literal>(
+        ast::Literal::Type::Integer, std::to_string(count));
     if (!elementType->isPrimitive() && !elementType->isPointer()) {
       error("Repeat array initializer currently supports scalar or pointer "
             "elements",
@@ -6163,13 +6265,13 @@ SemanticAnalyzer::analyzeArrayType(const ast::ArrayType *arrayType) {
   // 获取数组大小（需要计算常量表达式）
   size_t arraySize = 0;
   if (arrayType->size) {
-    // 尝试从字面量获取大小
-    if (auto *literal =
-            dynamic_cast<const ast::Literal *>(arrayType->size.get())) {
-      if (literal->type == ast::Literal::Type::Integer) {
-        arraySize = std::stoull(literal->value);
-      }
+    auto constSize = evaluateConstIntExpr(arrayType->size.get());
+    if (!constSize || *constSize < 0) {
+      error("Array size must be a constant non-negative integer expression",
+            *arrayType);
+      return nullptr;
     }
+    arraySize = static_cast<size_t>(*constSize);
   }
 
   // 创建数组类型

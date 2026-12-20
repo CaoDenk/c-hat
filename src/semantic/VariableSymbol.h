@@ -4,6 +4,7 @@
 #include "../ast/declarations/VariableDecl.h"
 #include "../types/Types.h"
 #include <memory>
+#include <optional>
 
 namespace c_hat {
 namespace semantic {
@@ -40,6 +41,11 @@ public:
   bool holdsLocalStackView() const { return holdsLocalStackView_; }
   void setHoldsLocalStackView(bool holds) { holdsLocalStackView_ = holds; }
 
+  // 编译期整数常量值（仅 const 声明且可常量折叠时有值）。
+  bool hasConstIntValue() const { return constIntValue_.has_value(); }
+  long long getConstIntValue() const { return *constIntValue_; }
+  void setConstIntValue(long long value) { constIntValue_ = value; }
+
 private:
   std::shared_ptr<types::Type> type;
   ast::VariableKind kind_;
@@ -47,6 +53,7 @@ private:
   bool moved_ = false;
   bool localStack_ = false;
   bool holdsLocalStackView_ = false;
+  std::optional<long long> constIntValue_;
 };
 
 } // namespace semantic

@@ -10,6 +10,7 @@
 #include "SymbolTable.h"
 #include "TypeMetadata.h"
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -377,6 +378,9 @@ private:
 
   // 检查表达式是否引用当前函数栈上的局部存储（数组视图/取地址等）。
   bool referencesLocalStackStorage(const ast::Expression *expr);
+  // 常量折叠整数表达式；失败返回 nullopt。
+  std::optional<long long>
+  evaluateConstIntExpr(const ast::Expression *expr);
 
   // 检查类型是否兼容
   bool isTypeCompatible(const std::shared_ptr<types::Type> &expected,
