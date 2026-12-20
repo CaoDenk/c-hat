@@ -61,7 +61,7 @@ class Person {
 
 - `self`：当前实例
 - `self!`：只读接收者
-- `self~`：移动接收者（语法保留，语义后续实现）
+- `self~`：移动接收者（v1 experimental 已实现：消费调用方变量）
 - `base`：基类子对象
 - `base(...)`：基类构造函数调用
 - `super` 已移除
@@ -290,7 +290,7 @@ delete arr;
 
 - `$"Hello {name}"`：语法糖，编译器只负责解析和 lowering；实际格式化/拼接由标准库插值 API 完成，不在编译器内硬编码格式化规则
 - `x as T`：设计为 checked conversion，失败时走错误处理；位级转换应使用单独的 `unsafe cast`/`bitcast`，不要混用 `as`
-- `self~`：语法保留，语义后续实现
+- `self~`：移动接收者 v1 experimental 已实现（消费调用方普通变量并关闭其析构 flag；方法内可从 self~ 转发到 self~）
 - 以上三项在 v1 先标记为 experimental，不进入稳定 canonical form
 
 ### 2.16 已确认补充决策

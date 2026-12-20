@@ -5639,6 +5639,22 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
       }
     }
 
+    if (member->movableReceiverCall) {
+      if (auto *objIdent =
+              dynamic_cast<ast::Identifier *>(member->object.get())) {
+        auto storageIt = namedValues_.find(objIdent->name);
+        if (storageIt != namedValues_.end()) {
+          for (auto &entry : destructorEntries_) {
+            if (entry.storage == storageIt->second && entry.flag) {
+              // 接收者所有权转移给 self~ 方法：关闭调用方自动析构标志。
+              builder()->CreateStore(llvm::ConstantInt::getFalse(context()),
+                                     entry.flag);
+            }
+          }
+        }
+      }
+    }
+
     llvm::Value *object = generateExpression(std::move(member->object));
     if (!object) {
       return nullptr;

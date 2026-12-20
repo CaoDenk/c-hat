@@ -145,7 +145,8 @@ void SemanticAnalyzer::analyze(ast::Program &program) {
     for (const auto &target : targets) {
       auto clone = std::make_shared<FunctionSymbol>(
           alias.name, target->getType(), target->getVisibility(),
-          target->isImmutableMethod(), target->isVariadicFunction());
+          target->isImmutableMethod(), target->isVariadicFunction(),
+          target->isMovableMethod());
       clone->setLinkName(alias.linkName);
       clone->setOutParams(target->getOutParams());
       if (target->isExternFunction()) {
@@ -843,11 +844,15 @@ void SemanticAnalyzer::analyzeFunctionDecl(
   std::vector<std::shared_ptr<types::Type>> paramTypes;
   std::vector<bool> outParams;
   bool foundVariadic = false;
+  bool hasMovableSelfParam = false;
   for (size_t i = 0; i < funcDecl->params.size(); ++i) {
     auto &param = funcDecl->params[i];
     if (auto *paramNode = dynamic_cast<ast::Parameter *>(param.get())) {
       // 处理 self 参数：不计入重载签名，但仍会在函数作用域中注入符号
       if (paramNode->isSelf) {
+        if (paramNode->isSelfMovable) {
+          hasMovableSelfParam = true;
+        }
         continue;
       }
       if (paramNode->isOut) {
@@ -944,7 +949,8 @@ void SemanticAnalyzer::analyzeFunctionDecl(
       Visibility vis = parseVisibility(specifierList);
 
       auto funcSymbol = std::make_shared<FunctionSymbol>(
-          funcDecl->name, funcType, vis, funcDecl->isImmutable);
+          funcDecl->name, funcType, vis, funcDecl->isImmutable, false,
+          hasMovableSelfParam);
       funcSymbol->setOutParams(outParams);
       // 标记是否为泛型函数
       if (!funcDecl->templateParams.empty()) {
@@ -974,6 +980,8 @@ void SemanticAnalyzer::analyzeFunctionDecl(
   currentFuncIsStatic_ = funcDecl->isStatic;
   bool previousSelfImmutable = currentSelfIsImmutable_;
   currentSelfIsImmutable_ = false;
+  bool previousSelfMovable = currentSelfIsMovable_;
+  currentSelfIsMovable_ = false;
 
   // 类成员函数默认注入隐式 self，支持构造函数/普通方法体内直接使用 self.x
   // 但静态方法不注入 self
@@ -993,6 +1001,9 @@ void SemanticAnalyzer::analyzeFunctionDecl(
       implicitSelfSymbol->setImmutableReceiver(true);
       currentSelfIsImmutable_ = true;
     }
+    if (hasMovableSelfParam) {
+      currentSelfIsMovable_ = true;
+    }
     symbolTable.addSymbol(implicitSelfSymbol);
   }
 
@@ -1003,6 +1014,9 @@ void SemanticAnalyzer::analyzeFunctionDecl(
       if (paramNode->isSelf) {
         if (paramNode->isSelfImmutable) {
           currentSelfIsImmutable_ = true;
+        }
+        if (paramNode->isSelfMovable) {
+          currentSelfIsMovable_ = true;
         }
         if (currentClassType) {
           auto selfSymbol = std::make_shared<VariableSymbol>(paramNode->name,
@@ -1111,6 +1125,7 @@ void SemanticAnalyzer::analyzeFunctionDecl(
   currentFunctionReturnType_ = previousReturnType;
   currentFuncIsStatic_ = previousIsStatic;
   currentSelfIsImmutable_ = previousSelfImmutable;
+  currentSelfIsMovable_ = previousSelfMovable;
   currentFunctionIsCoroutine_ = previousIsCoroutine;
 
   // 退出函数作用域
@@ -1395,7 +1410,8 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
         auto methodType = std::make_shared<types::FunctionType>(
             method.returnType, method.paramTypes);
         auto methodSymbol = std::make_shared<FunctionSymbol>(
-            method.name, methodType, Visibility::Default);
+            method.name, methodType, Visibility::Default, false, false,
+            method.isMovable);
         methodSymbol->setInherited(true);
         symbolTable.addSymbol(methodSymbol);
       }
@@ -1441,6 +1457,15 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
       bool isOverride =
           (funcDecl->specifiers.find("override") != std::string::npos);
       bool isMethodStatic = funcDecl->isStatic;
+      bool isMovableSelf = false;
+      for (const auto &param : funcDecl->params) {
+        if (auto *paramNode = dynamic_cast<ast::Parameter *>(param.get())) {
+          if (paramNode->isSelf && paramNode->isSelfMovable) {
+            isMovableSelf = true;
+            break;
+          }
+        }
+      }
 
       // 检查是否是构造函数或析构函数
       if (funcDecl->name == classDecl->name) {
@@ -1459,7 +1484,8 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
       }
 
       types::ClassMethod method(funcDecl->name, returnType, paramTypes,
-                                isVirtual, isOverride, access, isMethodStatic);
+                                isVirtual, isOverride, access, isMethodStatic,
+                                isMovableSelf);
       classType->addMethod(method);
       c_hat::debugStream() << "Debug: Added method " << funcDecl->name << " to class "
                 << classDecl->name << std::endl;
@@ -2570,9 +2596,18 @@ void SemanticAnalyzer::analyzeStructDecl(ast::StructDecl *structDecl) {
           (funcDecl->specifiers.find("virtual") != std::string::npos);
       bool isOverride =
           (funcDecl->specifiers.find("override") != std::string::npos);
+      bool isMovableSelf = false;
+      for (const auto &param : funcDecl->params) {
+        if (auto *paramNode = dynamic_cast<ast::Parameter *>(param.get())) {
+          if (paramNode->isSelf && paramNode->isSelfMovable) {
+            isMovableSelf = true;
+            break;
+          }
+        }
+      }
       structType->addMethod(types::ClassMethod(
           funcDecl->name, returnType, paramTypes, isVirtual, isOverride,
-          access, funcDecl->isStatic));
+          access, funcDecl->isStatic, isMovableSelf));
 
       // 收集方法元数据
       MethodMetadata methodMeta;
@@ -5528,6 +5563,46 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
           dynamic_cast<ast::MemberExpr *>(callExpr->callee.get())) {
     // 分析成员表达式，获取方法返回类型
     auto methodReturnType = analyzeMemberExpr(memberExpr);
+    if (memberExpr->movableReceiverCall) {
+      // self~ 移动接收者：调用点消费接收者变量，要求是可移动的普通变量。
+      auto *ident = dynamic_cast<ast::Identifier *>(memberExpr->object.get());
+      if (!ident) {
+        error("self~ method requires a movable variable receiver", *callExpr);
+        return methodReturnType;
+      }
+      auto symbol = symbolTable.lookupSymbol(ident->name);
+      auto varSymbol = std::dynamic_pointer_cast<VariableSymbol>(symbol);
+      if (!varSymbol) {
+        error("Movable receiver must be a variable: " + ident->name,
+              *callExpr);
+        return methodReturnType;
+      }
+      const bool isSelfReceiver = ident->name == "self";
+      if (varSymbol->isConst() || varSymbol->isImmutableBinding() ||
+          varSymbol->isImmutableReceiver() ||
+          (isSelfReceiver && currentSelfIsImmutable_)) {
+        error("Cannot call self~ method on readonly receiver: " + ident->name,
+              *callExpr);
+        return methodReturnType;
+      }
+      if (varSymbol->getType() &&
+          (varSymbol->getType()->isReference() ||
+           varSymbol->getType()->isPointer())) {
+        error("Movable receiver must be a value variable: " + ident->name,
+              *callExpr);
+        return methodReturnType;
+      }
+      if (varSymbol->isMoved()) {
+        error("Receiver already moved: " + ident->name, *callExpr);
+        return methodReturnType;
+      }
+      if (isSelfReceiver && !currentSelfIsMovable_) {
+        error("self~ method can only be called on self from a self~ method",
+              *callExpr);
+        return methodReturnType;
+      }
+      varSymbol->setMoved(true);
+    }
     return methodReturnType;
   }
 
@@ -5798,6 +5873,7 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
         memberExpr->structName = classType->getName();
         memberExpr->virtualDispatch =
             !method->isStatic && (method->isVirtual || method->isOverride);
+        memberExpr->movableReceiverCall = method->isMovable;
         return method->returnType;
       }
     }

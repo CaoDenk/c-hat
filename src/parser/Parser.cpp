@@ -3619,6 +3619,7 @@ std::unique_ptr<ast::Node> Parser::parseParameter() {
   bool isVariadic = false;
   bool isSelf = false;
   bool isSelfImmutable = false;
+  bool isSelfMovable = false;
   bool isOut = false;
 
   if (match(lexer::TokenType::Out)) {
@@ -3645,6 +3646,12 @@ std::unique_ptr<ast::Node> Parser::parseParameter() {
     isSelf = true;
     if (match(lexer::TokenType::Not)) {
       isSelfImmutable = true;
+    } else if (match(lexer::TokenType::Tilde)) {
+      isSelfMovable = true;
+    }
+    if (check(lexer::TokenType::Not) || check(lexer::TokenType::Tilde)) {
+      error("self receiver cannot combine '!' and '~'");
+      return nullptr;
     }
     // self 参数可以有名字，也可以没有（通常就叫 self）
     std::string name = "self";
@@ -3654,7 +3661,8 @@ std::unique_ptr<ast::Node> Parser::parseParameter() {
     }
     return std::make_unique<ast::Parameter>(name, std::unique_ptr<ast::Type>(),
                                             nullptr, false, isSelf,
-                                            isSelfImmutable);
+                                            isSelfImmutable, false,
+                                            isSelfMovable);
   }
 
   // 支持 name: Type 形式的参数（属性 setter 文档使用 value: int）。

@@ -66,7 +66,8 @@ std::unique_ptr<Parameter> cloneParameter(const Parameter *param,
   }
   return std::make_unique<Parameter>(param->name, std::move(type),
                                      std::move(defaultValue), param->isVariadic,
-                                     param->isSelf, param->isSelfImmutable);
+                                     param->isSelf, param->isSelfImmutable, param->isOut,
+                                     param->isSelfMovable);
 }
 
 std::unique_ptr<Pattern> clonePattern(const Pattern *pattern,
@@ -143,6 +144,7 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
     cloned->resolvedGlobalName = member->resolvedGlobalName;
     cloned->virtualDispatch = member->virtualDispatch;
     cloned->interfaceValueDispatch = member->interfaceValueDispatch;
+    cloned->movableReceiverCall = member->movableReceiverCall;
     return cloned;
   }
   if (auto *subscript = dynamic_cast<const SubscriptExpr *>(expr)) {

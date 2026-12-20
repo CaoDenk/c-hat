@@ -16,10 +16,12 @@ public:
   Parameter(const std::string &name, std::unique_ptr<Type> type,
             std::unique_ptr<Expression> defaultValue = nullptr,
             bool isVariadic = false, bool isSelf = false,
-            bool isSelfImmutable = false, bool isOut = false)
+            bool isSelfImmutable = false, bool isOut = false,
+            bool isSelfMovable = false)
       : name(name), type(std::move(type)),
         defaultValue(std::move(defaultValue)), isVariadic(isVariadic),
-        isSelf(isSelf), isSelfImmutable(isSelfImmutable), isOut(isOut) {}
+        isSelf(isSelf), isSelfImmutable(isSelfImmutable), isOut(isOut),
+        isSelfMovable(isSelfMovable) {}
 
   NodeType getType() const override { return NodeType::Parameter; }
   std::string toString() const override;
@@ -31,6 +33,7 @@ public:
   bool isSelf;
   bool isSelfImmutable;
   bool isOut;
+  bool isSelfMovable;
 };
 
 } // namespace ast

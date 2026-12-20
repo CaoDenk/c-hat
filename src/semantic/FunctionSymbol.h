@@ -14,14 +14,18 @@ public:
   FunctionSymbol(const std::string &name,
                  std::shared_ptr<types::FunctionType> type,
                  Visibility visibility = Visibility::Default,
-                 bool isImmutable = false, bool isVariadic = false)
+                 bool isImmutable = false, bool isVariadic = false,
+                 bool isMovableMethod = false)
       : Symbol(name, SymbolType::Function, visibility), type(type),
         isImmutable_(isImmutable), isExtern_(false), isVariadic_(isVariadic),
-        isInherited_(false), isTemplate_(false) {}
+        isInherited_(false), isTemplate_(false),
+        isMovableMethod_(isMovableMethod) {}
 
   std::shared_ptr<types::FunctionType> getType() const { return type; }
 
   bool isImmutableMethod() const { return isImmutable_; }
+
+  bool isMovableMethod() const { return isMovableMethod_; }
 
   bool isExternFunction() const { return isExtern_; }
 
@@ -67,6 +71,7 @@ private:
   bool isVariadic_;
   bool isInherited_;
   bool isTemplate_;
+  bool isMovableMethod_;
   std::vector<std::string> templateParamNames_;
   std::vector<bool> outParams_;
   std::string linkName_;

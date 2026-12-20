@@ -1189,6 +1189,86 @@ TEST_CASE("Integration: explicit move semantics v1", "[integration][move]") {
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: self~ movable receiver v1", "[integration][move][self]") {
+  // 调用 self~ 方法会消费接收者变量，并关闭调用方自动析构标志。
+  REQUIRE(compileAndRun(
+      "var destroyed = 0;\n"
+      "class Res {\n"
+      "    public int id;\n"
+      "    public Res(int i) { id = i; }\n"
+      "    public ~Res() { destroyed = destroyed + 1; }\n"
+      "    public func consume(self~) -> int { return self.id; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        Res r = Res(42);\n"
+      "        if (r.consume() != 42) { return 1; }\n"
+      "    }\n"
+      "    return destroyed;\n"
+      "}\n") == 0);
+
+  // 消费后的接收者不能再次使用。
+  REQUIRE(compileAndRun(
+      "class Res {\n"
+      "    public int id;\n"
+      "    public Res(int i) { id = i; }\n"
+      "    public func consume(self~) -> int { return self.id; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Res r = Res(1);\n"
+      "    r.consume();\n"
+      "    return r.id;\n"
+      "}\n") == -2);
+
+  // 不可变绑定 / let 不能作为移动接收者。
+  REQUIRE(compileAndRun(
+      "class Res {\n"
+      "    public int id;\n"
+      "    public Res(int i) { id = i; }\n"
+      "    public func consume(self~) -> int { return self.id; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    let r = Res(1);\n"
+      "    return r.consume();\n"
+      "}\n") == -2);
+
+  // 普通方法不能在 self 上调用 self~ 方法；self! 只读接收者也不行。
+  REQUIRE(compileAndRun(
+      "class Res {\n"
+      "    public int id;\n"
+      "    public Res(int i) { id = i; }\n"
+      "    public func consume(self~) -> int { return self.id; }\n"
+      "    public func forward() -> int { return self.consume(); }\n"
+      "}\n"
+      "func main() -> int { Res r = Res(1); return r.forward(); }\n") == -2);
+  REQUIRE(compileAndRun(
+      "class Res {\n"
+      "    public int id;\n"
+      "    public Res(int i) { id = i; }\n"
+      "    public func consume(self~) -> int { return self.id; }\n"
+      "    public func forward(self!) -> int { return self.consume(); }\n"
+      "}\n"
+      "func main() -> int { Res r = Res(1); return r.forward(); }\n") == -2);
+
+  // self~ 方法可以把 self 继续转发给另一个 self~ 方法，调用方同样被消费。
+  REQUIRE(compileAndRun(
+      "var destroyed = 0;\n"
+      "class Res {\n"
+      "    public int id;\n"
+      "    public Res(int i) { id = i; }\n"
+      "    public ~Res() { destroyed = destroyed + 1; }\n"
+      "    public func publish(self~) -> int { return self.id; }\n"
+      "    public func forward(self~) -> int { return self.publish(); }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        Res r = Res(42);\n"
+      "        if (r.forward() != 42) { return 1; }\n"
+      "    }\n"
+      "    return destroyed;\n"
+      "}\n") == 0);
+}
+
 TEST_CASE("Integration: returning views of local stack storage is rejected",
           "[integration][lifetime]") {
   // 局部数组返回为切片 / 切片区间 / .ptr 指针。

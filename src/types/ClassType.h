@@ -18,6 +18,7 @@ struct ClassMethod {
   bool isVirtual = false;
   bool isOverride = false;
   bool isStatic = false;                          // 是否为静态方法
+  bool isMovable = false;                         // self~ 移动接收者方法
   AccessModifier access = AccessModifier::Public; // 默认公共访问
 
   ClassMethod() = default;
@@ -25,10 +26,10 @@ struct ClassMethod {
               std::vector<std::shared_ptr<Type>> paramTypes,
               bool isVirtual = false, bool isOverride = false,
               AccessModifier access = AccessModifier::Public,
-              bool isStatic = false)
+              bool isStatic = false, bool isMovable = false)
       : name(name), returnType(returnType), paramTypes(paramTypes),
         isVirtual(isVirtual), isOverride(isOverride), isStatic(isStatic),
-        access(access) {}
+        isMovable(isMovable), access(access) {}
 
   // 添加拷贝构造函数
   ClassMethod(const ClassMethod &) = default;

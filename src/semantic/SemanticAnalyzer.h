@@ -469,6 +469,8 @@ private:
   bool currentFuncIsStatic_ = false;
   // 当前方法是否声明了 self! 只读接收者。
   bool currentSelfIsImmutable_ = false;
+  // 当前方法是否声明了 self~ 移动接收者。
+  bool currentSelfIsMovable_ = false;
 
   // 判断赋值/修改目标的根对象是否为 self! 只读接收者。
   bool isImmutableReceiverRoot(const ast::Expression *expr);
