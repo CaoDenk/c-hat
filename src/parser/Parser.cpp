@@ -4419,8 +4419,8 @@ std::unique_ptr<ast::Statement> Parser::parseDeferStmt() {
 }
 
 std::unique_ptr<ast::ComptimeStmt> Parser::parseComptimeStmt() {
-  // 检查是否是 comptime for
-  if (check(lexer::TokenType::For)) {
+  // 检查是否是 comptime for / comptime foreach
+  if (check(lexer::TokenType::For) || check(lexer::TokenType::Foreach)) {
     // 直接解析 for 语句，然后包装成 ComptimeForStmt
     auto stmt = parseStatement();
     if (auto *forStmt = dynamic_cast<ast::ForStmt *>(stmt.get())) {

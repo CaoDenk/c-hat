@@ -20,13 +20,16 @@
 #include "ClassSymbol.h"
 #include "ConceptSymbol.h"
 #include "TypeMetadata.h"
+#include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <iostream>
 #include <map>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 
 namespace c_hat {
 namespace semantic {
@@ -4066,9 +4069,73 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
     error("comptime for requires a loop body", *site);
     return nullptr;
   }
+  auto makeConstIntDecl = [](const std::string &name, long long value) {
+    return std::make_unique<ast::VariableStmt>(
+        std::make_unique<ast::VariableDecl>(
+            "", false, ast::VariableKind::Let,
+            std::make_unique<ast::NamedType>("int"), name,
+            std::make_unique<ast::Literal>(ast::Literal::Type::Integer,
+                                           std::to_string(value)),
+            true, false));
+  };
   if (forStmt->isForeach) {
-    error("comptime for does not support foreach yet", *forStmt);
-    return nullptr;
+    // comptime for (var i : 0..N) / comptime foreach (...)：在语义期展开常量范围。
+    auto *iterVar = dynamic_cast<ast::VariableDecl *>(forStmt->init.get());
+    auto *range = dynamic_cast<ast::BinaryExpr *>(forStmt->condition.get());
+    if (!iterVar || iterVar->name.empty() || !range ||
+        (range->op != ast::BinaryExpr::Op::Range &&
+         range->op != ast::BinaryExpr::Op::RangeInclusive)) {
+      error("comptime for foreach currently requires a constant integer range "
+            "such as `for (let i : 0..N)`",
+            *forStmt);
+      return nullptr;
+    }
+    auto startValue = evaluateConstIntExpr(range->left.get());
+    auto endValue = evaluateConstIntExpr(range->right.get());
+    if (!startValue || !endValue) {
+      error("comptime for range bounds must be constant integer expressions",
+            *forStmt);
+      return nullptr;
+    }
+    ast::VariableDecl *indexVar = nullptr;
+    if (forStmt->indexVar) {
+      indexVar = dynamic_cast<ast::VariableDecl *>(forStmt->indexVar.get());
+      if (!indexVar || indexVar->name.empty()) {
+        error("comptime for foreach index variable is invalid", *forStmt);
+        return nullptr;
+      }
+    }
+    const bool inclusive =
+        range->op == ast::BinaryExpr::Op::RangeInclusive;
+    constexpr size_t kMaxRangeIterations = 4096;
+    std::vector<std::unique_ptr<ast::Node>> iterations;
+    long long index = 0;
+    for (long long value = *startValue;
+         inclusive ? value <= *endValue : value < *endValue; ++value, ++index) {
+      if (iterations.size() >= kMaxRangeIterations) {
+        error("comptime for exceeds maximum unroll iterations (4096)",
+              *forStmt);
+        return nullptr;
+      }
+      std::vector<std::unique_ptr<ast::Node>> blockStatements;
+      if (indexVar) {
+        blockStatements.push_back(makeConstIntDecl(indexVar->name, index));
+      }
+      blockStatements.push_back(makeConstIntDecl(iterVar->name, value));
+      auto clonedBody = ast::cloneStmtWithSubst(forStmt->body.get(), {});
+      if (!clonedBody) {
+        error("comptime for body contains a statement unsupported by unrolling",
+              *forStmt);
+        return nullptr;
+      }
+      blockStatements.push_back(std::move(clonedBody));
+      iterations.push_back(std::make_unique<ast::CompoundStmt>(
+          std::move(blockStatements)));
+      if (value == std::numeric_limits<long long>::max()) {
+        break;
+      }
+    }
+    return std::make_unique<ast::CompoundStmt>(std::move(iterations));
   }
   auto *varDecl = dynamic_cast<ast::VariableDecl *>(forStmt->init.get());
   if (!varDecl || varDecl->name.empty() || !varDecl->initializer) {
@@ -4209,13 +4276,7 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
       return nullptr;
     }
     std::vector<std::unique_ptr<ast::Node>> blockStatements;
-    blockStatements.push_back(std::make_unique<ast::VariableStmt>(
-        std::make_unique<ast::VariableDecl>(
-            "", false, ast::VariableKind::Let,
-            std::make_unique<ast::NamedType>("int"), varName,
-            std::make_unique<ast::Literal>(ast::Literal::Type::Integer,
-                                           std::to_string(current)),
-            true, false)));
+    blockStatements.push_back(makeConstIntDecl(varName, current));
     auto clonedBody = ast::cloneStmtWithSubst(forStmt->body.get(), {});
     if (!clonedBody) {
       error("comptime for body contains a statement unsupported by unrolling",
@@ -5446,32 +5507,164 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
         identifier->name = currentModulePrefix_ + identifier->name;
       }
     }
-    // 结构体值构造：Point(...) / Point<int>(...)
-    if (genericStructs_.count(identifier->name) &&
-        !identifier->templateArgs.empty()) {
-      std::vector<ast::Type *> typeArgs;
-      for (const auto &arg : identifier->templateArgs) {
-        if (auto *typeArg = dynamic_cast<ast::Type *>(arg.get())) {
-          typeArgs.push_back(typeArg);
+    // 从构造函数参数与实参类型推导泛型类/结构体的类型实参：
+    // 支持 `Box(42)` / `Box(Box(42))` 这类省略显式类型参数的构造。
+    auto inferCtorTypeArgs =
+        [&](const std::vector<std::unique_ptr<ast::Node>> &templateParamNodes,
+            const std::vector<std::unique_ptr<ast::Node>> &members,
+            const std::string &genericName,
+            std::vector<std::unique_ptr<ast::Type>> &storage)
+        -> std::vector<ast::Type *> {
+      std::vector<std::string> paramNames;
+      for (const auto &param : templateParamNodes) {
+        if (auto *tp = dynamic_cast<ast::TemplateParameter *>(param.get())) {
+          paramNames.push_back(tp->name);
         }
       }
-      if (auto specialized =
-              instantiateGenericStruct(identifier->name, typeArgs)) {
-        if (auto classType =
-                std::dynamic_pointer_cast<types::ClassType>(specialized)) {
-          identifier->name = classType->getName();
-          identifier->templateArgs.clear();
-          callExpr->resolvedMangledName =
-              identifier->name + "_" + identifier->name;
-          return specialized;
+      if (paramNames.empty()) {
+        return {};
+      }
+      auto isTemplateParam = [&](const std::string &name) {
+        return std::find(paramNames.begin(), paramNames.end(), name) !=
+               paramNames.end();
+      };
+      for (const auto &member : members) {
+        auto *fn = dynamic_cast<ast::FunctionDecl *>(member.get());
+        if (!fn || fn->name != genericName ||
+            fn->params.size() != argTypes.size()) {
+          continue;
+        }
+        std::unordered_map<std::string, std::shared_ptr<types::Type>> bindings;
+        bool ok = true;
+        for (size_t i = 0; i < fn->params.size() && ok; ++i) {
+          auto *param = dynamic_cast<ast::Parameter *>(fn->params[i].get());
+          if (!param || !param->type) {
+            continue;
+          }
+          std::string referenced;
+          bool wantsSlice = false;
+          bool wantsPointer = false;
+          if (auto *named = dynamic_cast<ast::NamedType *>(param->type.get())) {
+            referenced = named->name;
+          } else if (auto *slice =
+                         dynamic_cast<ast::SliceType *>(param->type.get())) {
+            if (auto *elem =
+                    dynamic_cast<ast::NamedType *>(slice->baseType.get())) {
+              referenced = elem->name;
+              wantsSlice = true;
+            }
+          } else if (auto *ptr =
+                         dynamic_cast<ast::PointerType *>(param->type.get())) {
+            if (auto *pointee =
+                    dynamic_cast<ast::NamedType *>(ptr->baseType.get())) {
+              referenced = pointee->name;
+              wantsPointer = true;
+            }
+          }
+          if (!isTemplateParam(referenced)) {
+            continue;
+          }
+          auto source = types::unwrapReadonly(argTypes[i]);
+          if (wantsSlice) {
+            if (source->isArray()) {
+              source = std::dynamic_pointer_cast<types::ArrayType>(source)
+                           ->getElementType();
+            } else if (source->isSlice()) {
+              source = std::dynamic_pointer_cast<types::SliceType>(source)
+                           ->getElementType();
+            } else {
+              ok = false;
+              break;
+            }
+          } else if (wantsPointer) {
+            if (auto ptr =
+                    std::dynamic_pointer_cast<types::PointerType>(source)) {
+              source = ptr->getPointeeType();
+            } else {
+              ok = false;
+              break;
+            }
+          }
+          auto existing = bindings.find(referenced);
+          if (existing != bindings.end()) {
+            if (existing->second->toString() != source->toString()) {
+              ok = false;
+              break;
+            }
+          } else {
+            bindings[referenced] = source;
+          }
+        }
+        if (!ok) {
+          continue;
+        }
+        storage.clear();
+        std::vector<ast::Type *> inferred;
+        bool complete = true;
+        for (const auto &paramName : paramNames) {
+          auto binding = bindings.find(paramName);
+          if (binding == bindings.end()) {
+            complete = false;
+            break;
+          }
+          auto astType = astTypeFromSemanticType(binding->second);
+          if (!astType) {
+            complete = false;
+            break;
+          }
+          inferred.push_back(astType.get());
+          storage.push_back(std::move(astType));
+        }
+        if (complete && inferred.size() == paramNames.size()) {
+          return inferred;
+        }
+      }
+      return {};
+    };
+
+    // 结构体值构造：Point(...) / Point<int>(...)
+    if (genericStructs_.count(identifier->name)) {
+      ast::StructDecl *genericStruct = genericStructs_[identifier->name];
+      std::vector<ast::Type *> typeArgs;
+      std::vector<std::unique_ptr<ast::Type>> inferredStorage;
+      bool explicitArgs = !identifier->templateArgs.empty();
+      if (explicitArgs) {
+        for (const auto &arg : identifier->templateArgs) {
+          if (auto *typeArg = dynamic_cast<ast::Type *>(arg.get())) {
+            typeArgs.push_back(typeArg);
+          }
+        }
+      } else {
+        typeArgs = inferCtorTypeArgs(genericStruct->templateParams,
+                                     genericStruct->members,
+                                     identifier->name, inferredStorage);
+        if (typeArgs.empty()) {
+          explicitArgs = false;
+        }
+      }
+      if ((explicitArgs || !typeArgs.empty()) &&
+          (!explicitArgs ||
+           typeArgs.size() == genericStruct->templateParams.size())) {
+        if (auto specialized =
+                instantiateGenericStruct(identifier->name, typeArgs)) {
+          if (auto classType =
+                  std::dynamic_pointer_cast<types::ClassType>(specialized)) {
+            identifier->name = classType->getName();
+            identifier->templateArgs.clear();
+            callExpr->resolvedMangledName =
+                identifier->name + "_" + identifier->name;
+            return specialized;
+          }
         }
       }
     }
     // 泛型类值构造：Box<int>(42) 先实例化类，再把构造调用解析到
-    // Box__int_Box__int（new Box<int>(42) 走 analyzeNewExpr 的类型实例化）。
-    if (genericClasses_.count(identifier->name) &&
-        !identifier->templateArgs.empty()) {
+    // Box__int_Box__int；Box(42) 可由构造函数参数反推类型参数。
+    if (genericClasses_.count(identifier->name)) {
+      ast::ClassDecl *genericClass = genericClasses_[identifier->name];
       std::vector<ast::Type *> typeArgs;
+      std::vector<std::unique_ptr<ast::Type>> inferredStorage;
+      bool explicitArgs = !identifier->templateArgs.empty();
       bool allTypes = true;
       for (const auto &arg : identifier->templateArgs) {
         if (auto *typeArg = dynamic_cast<ast::Type *>(arg.get())) {
@@ -5481,7 +5674,16 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
           break;
         }
       }
-      if (allTypes) {
+      if (explicitArgs && allTypes) {
+        // already collected above
+      } else if (!explicitArgs) {
+        typeArgs = inferCtorTypeArgs(genericClass->templateParams,
+                                     genericClass->members, identifier->name,
+                                     inferredStorage);
+      } else {
+        typeArgs.clear();
+      }
+      if (!typeArgs.empty() && (!explicitArgs || allTypes)) {
         auto specialized =
             instantiateGenericClass(identifier->name, typeArgs);
         if (!specialized) {

@@ -442,6 +442,23 @@ TEST_CASE("Integration: comptime for unrolls iterations at semantic time",
       "    comptime for (let i = 0; i < n; i++) { }\n"
       "    return 0;\n"
       "}\n") == -2);
+  // 常量范围 foreach 也支持编译期展开与可选索引变量。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime for (let i : 1..=3) {\n"
+      "        comptime if (i == 2) { sum += 40; } else { sum += i; }\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n") == 44);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime foreach (var idx, var v : 2..5) {\n"
+      "        sum += idx * 10 + v;\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n") == 39);
 }
 
 TEST_CASE("Integration: foreach", "[integration][foreach]") {
@@ -3265,6 +3282,28 @@ TEST_CASE("Integration: generic class monomorphization", "[integration][generics
       "    Box<Box<int>>^ b = new Box<Box<int>>(Box<int>(42));\n"
       "    return b->get_value().get_value();\n"
       "}\n") == 42);
+
+  // 省略显式类型参数时，从构造函数实参反推 T（支持嵌套）。
+  REQUIRE(compileAndRun(
+      "class Box<T> {\n"
+      "    T value;\n"
+      "    Box(T v) { value = v; }\n"
+      "    func get_value() -> T { return value; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    let b = Box(42);\n"
+      "    return b.get_value();\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "class Box<T> {\n"
+      "    T value;\n"
+      "    Box(T v) { value = v; }\n"
+      "    func get_value() -> T { return value; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    let b = Box(Box(42));\n"
+      "    return b.get_value().get_value();\n"
+      "}\n") == 42);
 }
 
 TEST_CASE("Integration: concept rejection", "[integration][generics]") {
@@ -3340,6 +3379,18 @@ TEST_CASE("Integration: struct value constructor", "[integration][generics]") {
       "}\n"
       "func main() -> int {\n"
       "    Point<int> p = Point<int>(40, 2);\n"
+      "    return p.sum();\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "struct Point<T> {\n"
+      "    T x;\n"
+      "    T y;\n"
+      "    Point(T a, T b) { x = a; y = b; }\n"
+      "    func sum() -> T { return x + y; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    let p = Point(40, 2);\n"
       "    return p.sum();\n"
       "}\n") == 42);
 }

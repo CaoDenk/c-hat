@@ -260,7 +260,7 @@ func main() -> int {
 - `concept X<T> = requires (T a, T b) { { a + b } -> T; };` 已能解析并参与检查。
 - 泛型结构体也支持单态化：`struct Point<T>` → `Point__int`，字段/方法可用。
 - 类声明上的 `where` 约束会在实例化时检查，例如 `class Box<T> where Comparable<T>`。
-- 泛型类显式值构造 `Box<int>(42)` 已可用；仍建议或可使用 `new Box<int>(...)`。嵌套泛型如 `Box<Box<int>>` 通过拆分 `>>` 支持；隐式推导构造 `Box(42)` 尚未实现。
+- 泛型类显式值构造 `Box<int>(42)` 与省略类型参数构造 `Box(42)`（从构造函数参数反推 T，可配合 `let b = Box(42);` 或 `Box<int> b = Box(42);`；支持嵌套 `Box(Box(42))`）均已可用；也可继续使用 `new Box<int>(...)`。嵌套泛型 `Box<Box<int>>` 通过拆分 `>>` 支持；泛型结构体同样支持从构造参数反推（`let p = Point(40, 2);`）。
 - 限制：
   - concept 检查目前覆盖常见内置概念和 requires 中的二元运算/成员方法；关联类型、嵌套 requires、复杂表达式还不完整。
   - 推导只做简单的一一对应；不根据返回类型/上下文推导。
@@ -339,7 +339,7 @@ extern "C" {
 - `try/catch/throw`：基础抛出/捕获、跨函数抛出、嵌套 try、`catch (...)`、按类型顺序匹配 catch、未匹配继续向外抛；catch 外 defer/析构不会被提前执行（本版为 setjmp/longjmp 实现）
 - `defer`：块级作用域；支持表达式和多语句块；正常块退出、return、throw 时按 LIFO 执行；含 defer 的中间函数也会在异常穿过时执行清理
 - 泛型函数单态化：`id<int>` / `max_of(40, 42)` / `first(a)` / 递归泛型
-- 泛型类单态化：`Box<int>` / `Box<double>`（字段、构造、方法、类级 `where`、显式值构造 `Box<int>(42)`、嵌套泛型 `Box<Box<int>>`）
+- 泛型类单态化：`Box<int>` / `Box<double>`（字段、构造、方法、类级 `where`、显式/隐式值构造 `Box<int>(42)` / `Box(42)`、嵌套泛型 `Box<Box<int>>`）
 - 泛型结构体单态化：`Point<int>` / `Pair<int, double>`（字段、方法、值构造 `Point<int>(...)`）
 - concept 检查：`Addable` / `Comparable` 等内置概念，以及自定义 `requires` 的基础能力检查
 
@@ -353,7 +353,7 @@ extern "C" {
 | `late` 数组整体赋值 | 已实现：整体赋值/批量初始化后可用；逐元素写入仍报未初始化 |
 | `comptime { ... }` 块 | 已可解析并执行；普通块当前仍按运行时语句生成，不作为稳定语义承诺 |
 | `comptime if (const_expr)` | 语义阶段常量折叠，只分析/生成选中分支，未选分支不参与语义检查与 codegen；条件必须为常量布尔表达式（字面量、`const bool`、整数常量比较/逻辑运算） |
-| `comptime for` | 语义阶段展开为独立迭代块 `{ const int i = k; body }`；要求 init 为常量整数变量声明、条件可常量求值、update 支持 `i = expr`、复合赋值与 `i++/++i/i--/--i`，上限 4096 次；展开后 `comptime if` 可读取当轮常量循环变量。尚未支持 foreach、`break/continue` 与反射元组 |
+| `comptime for` | 语义阶段展开为独立迭代块 `{ const int i = k; body }`；普通计数循环要求 init 为常量整数变量声明、条件可常量求值、update 支持 `i = expr`、复合赋值与 `i++/++i/i--/--i`；范围 foreach 支持 `comptime for (let i : a..b)` / `..=` 与 `comptime foreach (var idx, var v : a..b)`（可带索引变量），上下界须为常量整数表达式；上限 4096 次；展开后 `comptime if` 可读取当轮常量循环变量。尚未支持 `break/continue` 与反射元组 |
 | 反射 `Fold` / `Expansion` | codegen 仍是 “not implemented” |
 | 协程 `await/yield` | 只有部分语法/分析 |
 
@@ -438,7 +438,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 98 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数、泛型与 comptime for 展开，共 333 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 98 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数、泛型隐式构造与 comptime for/foreach 展开，共 338 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 
