@@ -15,6 +15,8 @@ struct StructFieldPattern {
     std::string bindingName;
     bool isWildcard = false;
     std::unique_ptr<Expression> value;
+    // 字段内多模式 `0 | 1` 追加的备选值（value 仍是第一个）。
+    std::vector<std::unique_ptr<Expression>> alternatives;
     std::shared_ptr<Pattern> nestedPattern;
 };
 

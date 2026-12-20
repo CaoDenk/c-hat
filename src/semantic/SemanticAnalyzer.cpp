@@ -3586,10 +3586,18 @@ SemanticAnalyzer::analyzeMatchStmt(ast::MatchStmt *matchStmt) {
           symbolTable.addSymbol(binding);
         }
       } else if (fieldPattern.value) {
-        auto patternType = analyzeExpression(fieldPattern.value.get());
-        if (fieldType && patternType && fieldType->isPrimitive() &&
-            !isTypeCompatible(fieldType, patternType)) {
-          error("Struct field pattern type mismatch", *pattern);
+        auto checkFieldValue = [&](ast::Expression *fieldValue) {
+          auto patternType = analyzeExpression(fieldValue);
+          if (fieldType && patternType && fieldType->isPrimitive() &&
+              !isTypeCompatible(fieldType, patternType)) {
+            error("Struct field pattern type mismatch", *pattern);
+          }
+        };
+        checkFieldValue(fieldPattern.value.get());
+        for (auto &alternative : fieldPattern.alternatives) {
+          if (alternative) {
+            checkFieldValue(alternative.get());
+          }
         }
       }
     }

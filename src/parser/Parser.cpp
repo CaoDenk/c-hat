@@ -4102,11 +4102,8 @@ std::unique_ptr<ast::Pattern> Parser::parsePattern() {
           if (!fieldPattern) {
             return nullptr;
           }
-          if (!fieldPattern->alternatives.empty()) {
-            error("Alternatives are not supported inside struct pattern");
-            return nullptr;
-          }
           ast::StructFieldPattern field;
+          bool isValuePattern = false;
           if (!fieldPattern->structName.empty()) {
             field.nestedPattern =
                 std::shared_ptr<ast::Pattern>(fieldPattern.release());
@@ -4117,6 +4114,31 @@ std::unique_ptr<ast::Pattern> Parser::parsePattern() {
             field.bindingName = ident->name;
           } else {
             field.value = std::move(fieldPattern->value);
+            for (auto &alternative : fieldPattern->alternatives) {
+              field.alternatives.push_back(std::move(alternative));
+            }
+            isValuePattern = true;
+          }
+          // parsePattern 不消费 '|'；字段内多模式在这里解析。
+          if (check(lexer::TokenType::Bar)) {
+            if (!isValuePattern) {
+              error("Binding or struct field pattern cannot be combined with '|'");
+              return nullptr;
+            }
+            while (match(lexer::TokenType::Bar)) {
+              auto nextPattern = parsePattern();
+              if (!nextPattern || nextPattern->isDefault ||
+                  !nextPattern->structName.empty() || !nextPattern->value ||
+                  dynamic_cast<ast::Identifier *>(nextPattern->value.get())) {
+                error("Struct field alternatives must be literal or enum patterns");
+                return nullptr;
+              }
+              if (!field.value) {
+                field.value = std::move(nextPattern->value);
+              } else {
+                field.alternatives.push_back(std::move(nextPattern->value));
+              }
+            }
           }
           structPattern->fieldPatterns.push_back(std::move(field));
         } while (match(lexer::TokenType::Comma));

@@ -8200,11 +8200,27 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
           builder()->CreateStore(fieldVal, binding);
           namedValues_[fieldPattern.bindingName] = binding;
         } else if (fieldPattern.value) {
-          llvm::Value *fieldCond =
-              emitPatternCond(fieldPattern.value.get(), fieldVal);
-          if (!fieldCond) {
-            error("Unsupported struct field pattern comparison");
-          } else {
+          auto evalFieldCond = [&](ast::Expression *fieldValue) -> llvm::Value * {
+            llvm::Value *fieldCond = emitPatternCond(fieldValue, fieldVal);
+            if (!fieldCond) {
+              error("Unsupported struct field pattern comparison");
+            }
+            return fieldCond;
+          };
+          llvm::Value *fieldCond = evalFieldCond(fieldPattern.value.get());
+          for (const auto &alternative : fieldPattern.alternatives) {
+            if (!alternative) {
+              continue;
+            }
+            llvm::Value *altCond = evalFieldCond(alternative.get());
+            if (fieldCond && altCond) {
+              fieldCond = builder()->CreateOr(fieldCond, altCond,
+                                              "match.struct.or");
+            } else if (!fieldCond) {
+              fieldCond = altCond;
+            }
+          }
+          if (fieldCond) {
             cond = cond ? builder()->CreateAnd(cond, fieldCond,
                                                "match.struct.and")
                         : fieldCond;

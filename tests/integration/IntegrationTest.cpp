@@ -1428,6 +1428,58 @@ TEST_CASE("Integration: match struct destructuring", "[integration][match]") {
       "    if (classify(Segment(Point(1, 2), Point(3, 4))) != 1234) { return 2; }\n"
       "    return 42;\n"
       "}\n") == 42);
+  // 字段内多模式 `0 | 1`。
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "func classify(Point p) -> int {\n"
+      "    match (p) {\n"
+      "        Point(0 | 1, y) => { return y; }\n"
+      "        Point(2 | 3, y) => { return 10 + y; }\n"
+      "        Point(x, y) => { return 100 + x * 10 + y; }\n"
+      "    }\n"
+      "    return -1;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (classify(Point(0, 5)) != 5) { return 1; }\n"
+      "    if (classify(Point(1, 6)) != 6) { return 2; }\n"
+      "    if (classify(Point(2, 7)) != 17) { return 3; }\n"
+      "    if (classify(Point(3, 8)) != 18) { return 4; }\n"
+      "    if (classify(Point(4, 9)) != 149) { return 5; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+  // 嵌套结构字段中也可以用多模式。
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "struct Segment { Point a; Point b; }\n"
+      "func classify(Segment s) -> int {\n"
+      "    match (s) {\n"
+      "        Segment(Point(0 | 1, y), Point(_, _)) => { return y; }\n"
+      "        _ => { return 99; }\n"
+      "    }\n"
+      "    return -1;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (classify(Segment(Point(1, 7), Point(2, 3))) != 7) { return 1; }\n"
+      "    if (classify(Segment(Point(2, 7), Point(2, 3))) != 99) { return 2; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+  // 字段绑定不能与 '|' 混用（解析阶段拒绝并抛异常）。
+  bool rejectedBindingWithOr = false;
+  try {
+    compileAndRun(
+        "struct Point { int x; int y; }\n"
+        "func main() -> int {\n"
+        "    Point p = Point(1, 2);\n"
+        "    match (p) {\n"
+        "        Point(x | 1, y) => { return x + y; }\n"
+        "        _ => { return 0; }\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n");
+  } catch (...) {
+    rejectedBindingWithOr = true;
+  }
+  REQUIRE(rejectedBindingWithOr);
   // 字段数量不匹配要被语义拒绝。
   REQUIRE(compileAndRun(
       "struct Point { int x; int y; }\n"
