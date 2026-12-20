@@ -4048,18 +4048,33 @@ std::unique_ptr<ast::MatchArm> Parser::parseMatchArm() {
     error("Failed to parse pattern in match arm");
     return nullptr;
   }
-  // 支持 `p1 | p2 | ...` 多模式：首个模式保存在 value，其余追加到 alternatives。
+  // 支持 `p1 | p2 | ...` 多模式：值模式保存到 alternatives，结构模式保存到
+  // alternativePatterns；两类不能混用。
+  const bool firstIsStructPattern = !pattern->structName.empty();
   while (match(lexer::TokenType::Bar)) {
     if (pattern->isDefault) {
       error("Default pattern '_' cannot be combined with '|'");
       return nullptr;
     }
     auto next = parsePattern();
-    if (!next || next->isDefault || !next->value) {
+    if (!next || next->isDefault) {
       error("Expected pattern after '|' in match arm");
       return nullptr;
     }
-    pattern->alternatives.push_back(std::move(next->value));
+    if (!next->structName.empty() != firstIsStructPattern) {
+      error("Cannot mix struct and value patterns with '|'");
+      return nullptr;
+    }
+    if (firstIsStructPattern) {
+      pattern->alternativePatterns.push_back(
+          std::shared_ptr<ast::Pattern>(next.release()));
+    } else {
+      if (!next->value) {
+        error("Expected pattern after '|' in match arm");
+        return nullptr;
+      }
+      pattern->alternatives.push_back(std::move(next->value));
+    }
   }
 
   std::unique_ptr<ast::Expression> guard;

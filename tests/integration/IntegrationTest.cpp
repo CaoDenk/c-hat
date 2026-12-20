@@ -1480,6 +1480,50 @@ TEST_CASE("Integration: match struct destructuring", "[integration][match]") {
     rejectedBindingWithOr = true;
   }
   REQUIRE(rejectedBindingWithOr);
+  // 整个结构模式之间的多模式。
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "func classify(Point p) -> int {\n"
+      "    match (p) {\n"
+      "        Point(0, 0) | Point(1, 1) => { return 7; }\n"
+      "        Point(x, y) => { return x * 10 + y; }\n"
+      "    }\n"
+      "    return -1;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (classify(Point(0, 0)) != 7) { return 1; }\n"
+      "    if (classify(Point(1, 1)) != 7) { return 2; }\n"
+      "    if (classify(Point(2, 3)) != 23) { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+  // 嵌套结构模式之间多模式。
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "struct Segment { Point a; Point b; }\n"
+      "func classify(Segment s) -> int {\n"
+      "    match (s) {\n"
+      "        Segment(Point(0, 0), Point(1, 1)) | Segment(Point(1, 1), Point(0, 0)) => { return 7; }\n"
+      "        _ => { return 99; }\n"
+      "    }\n"
+      "    return -1;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (classify(Segment(Point(0, 0), Point(1, 1))) != 7) { return 1; }\n"
+      "    if (classify(Segment(Point(1, 1), Point(0, 0))) != 7) { return 2; }\n"
+      "    if (classify(Segment(Point(2, 2), Point(0, 0))) != 99) { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+  // 结构模式绑定不能与 '|' 混用（语义拒绝）。
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "func classify(Point p) -> int {\n"
+      "    match (p) {\n"
+      "        Point(x, 0) | Point(0, y) => { return x + y; }\n"
+      "        _ => { return 0; }\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n"
+      "func main() -> int { return classify(Point(1, 1)); }\n") == -2);
   // 字段数量不匹配要被语义拒绝。
   REQUIRE(compileAndRun(
       "struct Point { int x; int y; }\n"

@@ -27,6 +27,8 @@ public:
     std::unique_ptr<Expression> value;
     // `p1 | p2 | ...` 追加的备选模式（value 仍是第一个）。
     std::vector<std::unique_ptr<Expression>> alternatives;
+    // 整个结构模式之间的备选（struct pattern | struct pattern）。
+    std::vector<std::shared_ptr<Pattern>> alternativePatterns;
     // 结构解构 `Point(x, 0)`：structName 非空，字段按声明顺序排列。
     std::string structName;
     std::vector<StructFieldPattern> fieldPatterns;

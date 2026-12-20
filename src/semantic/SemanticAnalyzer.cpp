@@ -3545,6 +3545,22 @@ SemanticAnalyzer::analyzeMatchStmt(ast::MatchStmt *matchStmt) {
     }
   };
 
+  auto structPatternHasBindings = [&](auto &&self,
+                                      ast::Pattern *pattern) -> bool {
+    if (!pattern) {
+      return false;
+    }
+    for (const auto &field : pattern->fieldPatterns) {
+      if (!field.bindingName.empty()) {
+        return true;
+      }
+      if (field.nestedPattern && self(self, field.nestedPattern.get())) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   auto resolveStructPattern = [&](auto &&self, ast::Pattern *pattern,
                                   std::shared_ptr<types::Type> valueType)
       -> void {
@@ -3612,7 +3628,26 @@ SemanticAnalyzer::analyzeMatchStmt(ast::MatchStmt *matchStmt) {
     if (arm->pattern && !arm->pattern->isDefault) {
       const bool hasAlternatives = !arm->pattern->alternatives.empty();
       if (!arm->pattern->structName.empty()) {
-        resolveStructPattern(resolveStructPattern, arm->pattern.get(), matchType);
+        if (!arm->pattern->alternativePatterns.empty()) {
+          bool hasBindings =
+              structPatternHasBindings(structPatternHasBindings,
+                                       arm->pattern.get());
+          for (const auto &alt : arm->pattern->alternativePatterns) {
+            if (structPatternHasBindings(structPatternHasBindings,
+                                         alt.get())) {
+              hasBindings = true;
+            }
+          }
+          if (hasBindings) {
+            error("Struct pattern bindings cannot be combined with '|'",
+                  *arm->pattern);
+          }
+        }
+        resolveStructPattern(resolveStructPattern, arm->pattern.get(),
+                             matchType);
+        for (const auto &alt : arm->pattern->alternativePatterns) {
+          resolveStructPattern(resolveStructPattern, alt.get(), matchType);
+        }
       } else {
       forEachPatternValue(arm->pattern.get(), [&](ast::Expression *expr) {
         if (auto *ident = dynamic_cast<ast::Identifier *>(expr)) {

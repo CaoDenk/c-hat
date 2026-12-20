@@ -8058,8 +8058,8 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
   // 从当前块跳到第一个检查块；所有检查/分支块按顺序插入函数末尾。
   builder()->CreateBr(armCount > 0 ? checkBBs[0] : endBB);
 
-  std::function<bool(ast::Pattern *)> isAlwaysMatch =
-      [&](ast::Pattern *pattern) -> bool {
+  std::function<bool(ast::Pattern *, bool)> isAlwaysMatch =
+      [&](ast::Pattern *pattern, bool includeAlternatives) -> bool {
     if (!pattern) {
       return false;
     }
@@ -8067,16 +8067,29 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
       return true;
     }
     if (!pattern->structName.empty()) {
+      bool baseAlways = true;
       for (const auto &field : pattern->fieldPatterns) {
         if (field.nestedPattern) {
-          if (!isAlwaysMatch(field.nestedPattern.get())) {
-            return false;
+          if (!isAlwaysMatch(field.nestedPattern.get(), true)) {
+            baseAlways = false;
+            break;
           }
         } else if (!field.isWildcard && field.bindingName.empty()) {
-          return false;
+          baseAlways = false;
+          break;
         }
       }
-      return true;
+      if (baseAlways) {
+        return true;
+      }
+      if (includeAlternatives) {
+        for (const auto &alternativePattern : pattern->alternativePatterns) {
+          if (isAlwaysMatch(alternativePattern.get(), true)) {
+            return true;
+          }
+        }
+      }
+      return false;
     }
     return pattern->alternatives.empty() && pattern->value &&
            dynamic_cast<ast::Identifier *>(pattern->value.get()) != nullptr;
@@ -8091,7 +8104,7 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
 
     llvm::BasicBlock *nextBB =
         (i + 1 < armCount) ? checkBBs[i + 1] : endBB;
-    bool always = isAlwaysMatch(pattern) && !arm->guard;
+    bool always = isAlwaysMatch(pattern, true) && !arm->guard;
 
     // 标识符模式是绑定：把匹配值存到同名临时变量，供守卫和分支体使用。
     std::vector<std::string> boundNames;
@@ -8168,8 +8181,10 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
     };
 
     llvm::Value *cond = nullptr;
-    std::function<void(ast::Pattern *, llvm::Value *)> emitStructPattern =
-        [&](ast::Pattern *structPattern, llvm::Value *rawValue) {
+    std::function<llvm::Value *(ast::Pattern *, llvm::Value *,
+                                 bool)> emitStructPattern =
+        [&](ast::Pattern *structPattern, llvm::Value *rawValue,
+            bool includeAlternatives) -> llvm::Value * {
       llvm::Value *structVal = rawValue;
       if (structVal->getType()->isPointerTy()) {
         auto structTypeIt = structTypes_.find(structPattern->structName);
@@ -8180,9 +8195,10 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
       }
       if (!structVal->getType()->isStructTy()) {
         error("Struct pattern requires struct value at runtime");
-        return;
+        return nullptr;
       }
       auto *structTy = llvm::cast<llvm::StructType>(structVal->getType());
+      llvm::Value *structCond = nullptr;
       for (size_t i = 0; i < structPattern->fieldPatterns.size(); ++i) {
         const auto &fieldPattern = structPattern->fieldPatterns[i];
         if (i >= structTy->getNumElements()) {
@@ -8192,7 +8208,15 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
         llvm::Value *fieldVal = builder()->CreateExtractValue(
             structVal, static_cast<unsigned>(i), "match.field");
         if (fieldPattern.nestedPattern) {
-          emitStructPattern(fieldPattern.nestedPattern.get(), fieldVal);
+          llvm::Value *nestedCond =
+              emitStructPattern(fieldPattern.nestedPattern.get(), fieldVal,
+                                true);
+          if (nestedCond) {
+            structCond = structCond ? builder()->CreateAnd(
+                                          structCond, nestedCond,
+                                          "match.struct.and")
+                                    : nestedCond;
+          }
         } else if (!fieldPattern.bindingName.empty()) {
           boundNames.push_back(fieldPattern.bindingName);
           llvm::AllocaInst *binding = createEntryAlloca(
@@ -8221,15 +8245,30 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
             }
           }
           if (fieldCond) {
-            cond = cond ? builder()->CreateAnd(cond, fieldCond,
-                                               "match.struct.and")
-                        : fieldCond;
+            structCond = structCond ? builder()->CreateAnd(
+                                          structCond, fieldCond,
+                                          "match.struct.and")
+                                    : fieldCond;
           }
         }
       }
+      if (includeAlternatives) {
+        for (const auto &alternativePattern :
+             structPattern->alternativePatterns) {
+          llvm::Value *altCond = emitStructPattern(
+              alternativePattern.get(), rawValue, false);
+          if (altCond) {
+            structCond = structCond ? builder()->CreateOr(
+                                          structCond, altCond,
+                                          "match.struct.or")
+                                    : altCond;
+          }
+        }
+      }
+      return structCond;
     };
     if (pattern && !pattern->structName.empty()) {
-      emitStructPattern(pattern, matchVal);
+      cond = emitStructPattern(pattern, matchVal, true);
     } else if (!always && pattern && pattern->value) {
       cond = emitPatternCond(pattern->value.get(), matchVal);
       for (const auto &alternative : pattern->alternatives) {
