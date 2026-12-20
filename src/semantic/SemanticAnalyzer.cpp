@@ -4055,12 +4055,202 @@ SemanticAnalyzer::analyzeYieldStmt(ast::YieldStmt *yieldStmt) {
   return nullptr;
 }
 
+// 编译期 for 展开：要求 init 是常量整数变量声明，condition/update 在语义
+// 阶段可常量求值（支持 i = i + 1、i += n、i++/++i、i--/--i）。每次迭代生成
+// 一个独立块 `{ const int i = k; <克隆的循环体> }`，使嵌套 comptime if 能
+// 看到循环变量的常量值，且循环体局部变量互不冲突。
+std::unique_ptr<ast::Statement>
+SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
+                                           ast::ComptimeForStmt *site) {
+  if (!forStmt || !forStmt->body) {
+    error("comptime for requires a loop body", *site);
+    return nullptr;
+  }
+  if (forStmt->isForeach) {
+    error("comptime for does not support foreach yet", *forStmt);
+    return nullptr;
+  }
+  auto *varDecl = dynamic_cast<ast::VariableDecl *>(forStmt->init.get());
+  if (!varDecl || varDecl->name.empty() || !varDecl->initializer) {
+    error("comptime for initializer must be a constant integer variable "
+          "declaration",
+          *forStmt);
+    return nullptr;
+  }
+  auto initValue = evaluateConstIntExpr(varDecl->initializer.get());
+  if (!initValue) {
+    error("comptime for initializer must be a constant integer expression",
+          *forStmt);
+    return nullptr;
+  }
+  if (!forStmt->condition) {
+    error("comptime for requires a constant loop condition", *forStmt);
+    return nullptr;
+  }
+
+  const std::string varName = varDecl->name;
+  auto intType =
+      types::TypeFactory::getPrimitiveType(types::PrimitiveType::Kind::Int);
+  auto evalWithBinding = [&](const ast::Expression *expr,
+                             long long value) -> std::optional<long long> {
+    symbolTable.enterScope();
+    auto binding = std::make_shared<VariableSymbol>(
+        varName, intType, ast::VariableKind::Let, true);
+    binding->setConstIntValue(value);
+    symbolTable.addSymbol(binding);
+    auto result = evaluateConstIntExpr(expr);
+    symbolTable.exitScope();
+    return result;
+  };
+
+  auto applyUpdate = [&](long long current,
+                         long long &next) -> bool {
+    if (!forStmt->update) {
+      return false;
+    }
+    if (auto *unary =
+            dynamic_cast<ast::UnaryExpr *>(forStmt->update.get())) {
+      auto *ident = dynamic_cast<ast::Identifier *>(unary->expr.get());
+      if (!ident || ident->name != varName) {
+        return false;
+      }
+      switch (unary->op) {
+      case ast::UnaryExpr::Op::PreIncrement:
+      case ast::UnaryExpr::Op::PostIncrement:
+        next = current + 1;
+        return true;
+      case ast::UnaryExpr::Op::PreDecrement:
+      case ast::UnaryExpr::Op::PostDecrement:
+        next = current - 1;
+        return true;
+      default:
+        return false;
+      }
+    }
+    if (auto *binary =
+            dynamic_cast<ast::BinaryExpr *>(forStmt->update.get())) {
+      auto *ident = dynamic_cast<ast::Identifier *>(binary->left.get());
+      if (!ident || ident->name != varName) {
+        return false;
+      }
+      auto rhs = evalWithBinding(binary->right.get(), current);
+      if (!rhs) {
+        return false;
+      }
+      switch (binary->op) {
+      case ast::BinaryExpr::Op::Assign:
+        next = *rhs;
+        return true;
+      case ast::BinaryExpr::Op::AddAssign:
+        next = current + *rhs;
+        return true;
+      case ast::BinaryExpr::Op::SubAssign:
+        next = current - *rhs;
+        return true;
+      case ast::BinaryExpr::Op::MulAssign:
+        next = current * *rhs;
+        return true;
+      case ast::BinaryExpr::Op::DivAssign:
+        if (*rhs == 0) {
+          return false;
+        }
+        next = current / *rhs;
+        return true;
+      case ast::BinaryExpr::Op::ModAssign:
+        if (*rhs == 0) {
+          return false;
+        }
+        next = current % *rhs;
+        return true;
+      case ast::BinaryExpr::Op::ShlAssign:
+        if (*rhs < 0 || *rhs >= 64) {
+          return false;
+        }
+        next = current << *rhs;
+        return true;
+      case ast::BinaryExpr::Op::ShrAssign:
+        if (*rhs < 0 || *rhs >= 64) {
+          return false;
+        }
+        next = current >> *rhs;
+        return true;
+      case ast::BinaryExpr::Op::AndAssign:
+        next = current & *rhs;
+        return true;
+      case ast::BinaryExpr::Op::OrAssign:
+        next = current | *rhs;
+        return true;
+      case ast::BinaryExpr::Op::XorAssign:
+        next = current ^ *rhs;
+        return true;
+      default:
+        return false;
+      }
+    }
+    return false;
+  };
+
+  constexpr size_t kMaxUnrollIterations = 4096;
+  std::vector<std::unique_ptr<ast::Node>> iterations;
+  long long current = *initValue;
+  while (true) {
+    auto cond = evalWithBinding(forStmt->condition.get(), current);
+    if (!cond) {
+      error("comptime for condition must be a constant boolean expression",
+            *forStmt);
+      return nullptr;
+    }
+    if (*cond == 0) {
+      break;
+    }
+    if (iterations.size() >= kMaxUnrollIterations) {
+      error("comptime for exceeds maximum unroll iterations (4096)",
+            *forStmt);
+      return nullptr;
+    }
+    std::vector<std::unique_ptr<ast::Node>> blockStatements;
+    blockStatements.push_back(std::make_unique<ast::VariableStmt>(
+        std::make_unique<ast::VariableDecl>(
+            "", false, ast::VariableKind::Let,
+            std::make_unique<ast::NamedType>("int"), varName,
+            std::make_unique<ast::Literal>(ast::Literal::Type::Integer,
+                                           std::to_string(current)),
+            true, false)));
+    auto clonedBody = ast::cloneStmtWithSubst(forStmt->body.get(), {});
+    if (!clonedBody) {
+      error("comptime for body contains a statement unsupported by unrolling",
+            *forStmt);
+      return nullptr;
+    }
+    blockStatements.push_back(std::move(clonedBody));
+    iterations.push_back(std::make_unique<ast::CompoundStmt>(
+        std::move(blockStatements)));
+
+    long long next = current;
+    if (!applyUpdate(current, next)) {
+      error("comptime for update must be a constant integer update "
+            "(e.g. i = i + 1, i += 1, i++)",
+            *forStmt);
+      return nullptr;
+    }
+    current = next;
+  }
+
+  return std::make_unique<ast::CompoundStmt>(std::move(iterations));
+}
+
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeComptimeStmt(ast::ComptimeStmt *comptimeStmt) {
   if (comptimeStmt->stmt) {
     // 检查是否是 ComptimeForStmt
     if (auto *comptimeFor = dynamic_cast<ast::ComptimeForStmt *>(comptimeStmt->stmt.get())) {
-      return analyzeComptimeForStmt(comptimeFor);
+      auto unrolled = buildUnrolledComptimeFor(comptimeFor->forStmt.get(),
+                                               comptimeFor);
+      if (!unrolled) {
+        return nullptr;
+      }
+      comptimeStmt->stmt = std::move(unrolled);
+      return analyzeStatement(comptimeStmt->stmt.get());
     }
     // comptime if：条件必须能在语义阶段折叠，只分析并保留选中分支，
     // 未选中分支不参与语义分析与 codegen（真正的编译期选择）。
@@ -5267,6 +5457,36 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
       }
       if (auto specialized =
               instantiateGenericStruct(identifier->name, typeArgs)) {
+        if (auto classType =
+                std::dynamic_pointer_cast<types::ClassType>(specialized)) {
+          identifier->name = classType->getName();
+          identifier->templateArgs.clear();
+          callExpr->resolvedMangledName =
+              identifier->name + "_" + identifier->name;
+          return specialized;
+        }
+      }
+    }
+    // 泛型类值构造：Box<int>(42) 先实例化类，再把构造调用解析到
+    // Box__int_Box__int（new Box<int>(42) 走 analyzeNewExpr 的类型实例化）。
+    if (genericClasses_.count(identifier->name) &&
+        !identifier->templateArgs.empty()) {
+      std::vector<ast::Type *> typeArgs;
+      bool allTypes = true;
+      for (const auto &arg : identifier->templateArgs) {
+        if (auto *typeArg = dynamic_cast<ast::Type *>(arg.get())) {
+          typeArgs.push_back(typeArg);
+        } else {
+          allTypes = false;
+          break;
+        }
+      }
+      if (allTypes) {
+        auto specialized =
+            instantiateGenericClass(identifier->name, typeArgs);
+        if (!specialized) {
+          return nullptr;
+        }
         if (auto classType =
                 std::dynamic_pointer_cast<types::ClassType>(specialized)) {
           identifier->name = classType->getName();

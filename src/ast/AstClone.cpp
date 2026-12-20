@@ -6,6 +6,9 @@
 #include "declarations/VariableDecl.h"
 #include "others/Parameter.h"
 #include "statements/CompoundStmt.h"
+#include "statements/ComptimeForStmt.h"
+#include "statements/ComptimeIfStmt.h"
+#include "statements/ComptimeStmt.h"
 #include "statements/DoWhileStmt.h"
 #include "statements/ExprStmt.h"
 #include "statements/ForStmt.h"
@@ -379,6 +382,44 @@ std::unique_ptr<Statement> cloneStmtImpl(const Statement *stmt,
     }
     return std::make_unique<MatchStmt>(
         cloneExprImpl(s->expr.get(), subst), std::move(arms));
+  }
+  case NodeType::ComptimeStmt: {
+    auto *s = static_cast<const ComptimeStmt *>(stmt);
+    std::unique_ptr<Statement> inner;
+    if (s->stmt) {
+      inner = cloneStmtImpl(s->stmt.get(), subst);
+    }
+    return std::make_unique<ComptimeStmt>(std::move(inner));
+  }
+  case NodeType::ComptimeForStmt: {
+    auto *s = static_cast<const ComptimeForStmt *>(stmt);
+    if (!s->forStmt) {
+      return nullptr;
+    }
+    auto clonedFor = cloneStmtImpl(s->forStmt.get(), subst);
+    if (!clonedFor) {
+      return nullptr;
+    }
+    return std::make_unique<ComptimeForStmt>(
+        std::unique_ptr<ForStmt>(
+            static_cast<ForStmt *>(clonedFor.release())));
+  }
+  case NodeType::ComptimeIfStmt: {
+    auto *s = static_cast<const ComptimeIfStmt *>(stmt);
+    std::unique_ptr<Expression> condition;
+    if (s->condition) {
+      condition = cloneExprImpl(s->condition.get(), subst);
+    }
+    std::unique_ptr<Statement> thenBranch;
+    if (s->thenBranch) {
+      thenBranch = cloneStmtImpl(s->thenBranch.get(), subst);
+    }
+    std::unique_ptr<Statement> elseBranch;
+    if (s->elseBranch) {
+      elseBranch = cloneStmtImpl(s->elseBranch.get(), subst);
+    }
+    return std::make_unique<ComptimeIfStmt>(
+        std::move(condition), std::move(thenBranch), std::move(elseBranch));
   }
   default:
     return nullptr;

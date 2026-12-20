@@ -319,6 +319,9 @@ private:
 
   // 解析模板实参
   std::vector<std::unique_ptr<ast::Node>> parseTemplateArguments();
+  // 消费模板列表的闭括号 '>'；遇到 '>>'（Shr）时拆成一个 '>'，
+  // 剩余一个留给外层嵌套模板（Box<Box<int>>）。
+  bool consumeClosingAngle();
 
   // 解析参数列表
   std::vector<std::unique_ptr<ast::Node>> parseParameterList();

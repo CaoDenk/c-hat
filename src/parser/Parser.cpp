@@ -3051,8 +3051,7 @@ Parser::parsePostfixExpr(std::unique_ptr<ast::Expression> expr) {
         } while (match(lexer::TokenType::Comma));
       }
 
-      if (validTemplate && check(lexer::TokenType::Gt)) {
-        advance(); // 消费 '>'
+      if (validTemplate && consumeClosingAngle()) {
         // 将泛型参数附加到标识符，然后继续解析可能的函数调用
         if (auto *ident = dynamic_cast<ast::Identifier *>(expr.get())) {
           expr = std::make_unique<ast::Identifier>(ident->name,
@@ -3561,8 +3560,7 @@ std::unique_ptr<ast::Type> Parser::parseBasicType() {
       } while (match(lexer::TokenType::Comma));
     }
 
-    if (validGeneric && check(lexer::TokenType::Gt)) {
-      advance(); // 消费 '>'
+    if (validGeneric && consumeClosingAngle()) {
       // 创建泛型类型实例
       type = std::make_unique<ast::GenericType>(name, std::move(arguments));
     } else {
@@ -3714,8 +3712,7 @@ Parser::parseTypeSuffix(std::unique_ptr<ast::Type> type) {
       // 尝试解析模板实参
       auto args = parseTemplateArguments();
 
-      if (check(lexer::TokenType::Gt)) {
-        advance(); // 消费 '>'
+      if (consumeClosingAngle()) {
         type = std::make_unique<ast::GenericType>(type->toString(),
                                                   std::move(args));
       } else {
@@ -3909,7 +3906,7 @@ std::vector<std::unique_ptr<ast::Node>> Parser::parseTemplateArguments() {
 
   if (!check(lexer::TokenType::Gt)) {
     do {
-      if (check(lexer::TokenType::Identifier)) {
+      if (check(lexer::TokenType::Identifier) || isTypeKeyword()) {
         args.push_back(parseType());
       } else {
         args.push_back(parseExpression());
@@ -3918,6 +3915,21 @@ std::vector<std::unique_ptr<ast::Node>> Parser::parseTemplateArguments() {
   }
 
   return args;
+}
+
+bool Parser::consumeClosingAngle() {
+  if (check(lexer::TokenType::Gt)) {
+    advance();
+    return true;
+  }
+  if (check(lexer::TokenType::Shr) && currentToken) {
+    // `>>` 拆成两个 `>`：当前合成一个交给调用方，另一个留在 currentToken
+    // 由外层模板列表的下一次 consumeClosingAngle 消费。
+    currentToken.emplace(lexer::TokenType::Gt, ">", currentToken->getLine(),
+                         currentToken->getColumn() + 1);
+    return true;
+  }
+  return false;
 }
 
 // 解析where子句

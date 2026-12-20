@@ -239,6 +239,9 @@ private:
   // 分析comptime语句
   std::shared_ptr<types::Type> analyzeComptimeStmt(ast::ComptimeStmt *comptimeStmt);
   std::shared_ptr<types::Type> analyzeComptimeForStmt(ast::ComptimeForStmt *comptimeForStmt);
+  std::unique_ptr<ast::Statement>
+  buildUnrolledComptimeFor(ast::ForStmt *forStmt,
+                           ast::ComptimeForStmt *site);
   std::shared_ptr<types::Type> analyzeComptimeIfStmt(ast::ComptimeIfStmt *comptimeIfStmt);
 
   // 分析表达式

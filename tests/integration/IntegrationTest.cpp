@@ -414,6 +414,36 @@ TEST_CASE("Integration: comptime if selects branch at compile time",
       "}\n") == -2);
 }
 
+TEST_CASE("Integration: comptime for unrolls iterations at semantic time",
+          "[integration][comptime]") {
+  // 循环体可在语义期展开，comptime if 能看到每次迭代的常量循环变量。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime for (let i = 0; i < 4; i += 2) {\n"
+      "        sum += i;\n"
+      "        comptime if (i == 0) { sum += 10; }\n"
+      "        else { comptime if (i == 2) { sum += 20; } }\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n") == 32);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime for (let i = 0; i < 3; i++) {\n"
+      "        comptime if (i == 2) { sum = 7; }\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n") == 7);
+  // 条件不是常量整数表达式时必须拒绝。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int n = 3;\n"
+      "    comptime for (let i = 0; i < n; i++) { }\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: foreach", "[integration][foreach]") {
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
@@ -3210,6 +3240,30 @@ TEST_CASE("Integration: generic class monomorphization", "[integration][generics
       "func main() -> int {\n"
       "    Box<int>^ b = new Box<int>(42);\n"
       "    return b->get_value();\n"
+      "}\n") == 42);
+
+  // 泛型类的显式值构造：Box<int>(42) 需单态化并绑定到特化类构造函数。
+  REQUIRE(compileAndRun(
+      "class Box<T> {\n"
+      "    T value;\n"
+      "    Box(T v) { value = v; }\n"
+      "    func get_value() -> T { return value; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box<int> b = Box<int>(42);\n"
+      "    return b.get_value();\n"
+      "}\n") == 42);
+
+  // 嵌套泛型 `>>` 拆分为两个闭合尖括号，且内外层均可构造。
+  REQUIRE(compileAndRun(
+      "class Box<T> {\n"
+      "    T value;\n"
+      "    Box(T v) { value = v; }\n"
+      "    func get_value() -> T { return value; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box<Box<int>>^ b = new Box<Box<int>>(Box<int>(42));\n"
+      "    return b->get_value().get_value();\n"
       "}\n") == 42);
 }
 
