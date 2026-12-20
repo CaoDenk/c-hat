@@ -88,6 +88,12 @@ private:
   llvm::Value *generateVariableDecl(std::unique_ptr<ast::VariableDecl> varDecl);
   bool emitConstructorInto(ast::CallExpr *call, llvm::Value *dest,
                            llvm::Type *destType);
+  llvm::Function *findCopyOrMoveCtor(const std::string &className, bool move);
+  bool expressionMatchesClass(ast::Expression *expr,
+                              const std::string &className);
+  void disableDestructorFlagsForStorage(llvm::Value *storage);
+  bool tryEmitCopyMoveInit(ast::Expression *initExpr, llvm::Value *dest,
+                           const std::string &className);
   bool functionUsesSret(ast::FunctionDecl *funcDecl) const;
   llvm::Value *emitSretCall(llvm::Function *function,
                             const std::string &functionName,

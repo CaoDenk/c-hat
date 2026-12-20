@@ -906,8 +906,14 @@ void SemanticAnalyzer::analyzeFunctionDecl(
   model_.setFunctionMangledName(
       funcDecl, getMangledFuncName(funcDecl->name, paramTypes));
 
-  // 注册阶段才添加函数符号，避免顶层函数在第三遍分析函数体时重复注册
-  if (!analyzeBody || currentClassType != nullptr) {
+  // 注册阶段才添加函数符号，避免顶层函数在第三遍分析函数体时重复注册。
+  // 构造函数/析构函数不以函数名参与符号查找；若注册为同名 FunctionSymbol，
+  // 会遮蔽类名，导致成员函数中 `C& other` 这类参数类型解析失败。
+  bool isSpecialMember =
+      currentClassType != nullptr &&
+      (funcDecl->name == currentClassType->getName() ||
+       funcDecl->name == "~" + currentClassType->getName());
+  if (!isSpecialMember && (!analyzeBody || currentClassType != nullptr)) {
     bool duplicateSignature = false;
     auto functionSymbols = symbolTable.lookupFunctionSymbols(funcDecl->name);
     for (const auto &existingSymbol : functionSymbols) {
@@ -1469,10 +1475,32 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
       }
 
       // 检查是否是构造函数或析构函数
+      std::string methodKey = funcDecl->name;
       if (funcDecl->name == classDecl->name) {
         // 构造函数：名称与类名相同，没有返回类型
         if (funcDecl->returnType) {
           error("Constructor cannot have a return type", *funcDecl);
+        }
+        // 拷贝构造 C(C& other) / 移动构造 C(C~ other)：以独立方法键登记，
+        // 避免覆盖普通构造函数。
+        if (funcDecl->params.size() == 1) {
+          if (auto *param =
+                  dynamic_cast<ast::Parameter *>(funcDecl->params[0].get())) {
+            if (auto *ref =
+                    dynamic_cast<ast::ReferenceType *>(param->type.get())) {
+              if (auto *named =
+                      dynamic_cast<ast::NamedType *>(ref->baseType.get());
+                  named && named->name == classDecl->name) {
+                methodKey = classDecl->name +
+                            (ref->isMove ? "__move_ctor" : "__copy_ctor");
+                if (classType->getMethods().count(methodKey) > 0) {
+                  error(ref->isMove ? "Move constructor already defined"
+                                    : "Copy constructor already defined",
+                        *funcDecl);
+                }
+              }
+            }
+          }
         }
       } else if (funcDecl->name == "~" + classDecl->name) {
         // 析构函数：名称是类名前面加上波浪号，没有返回类型，没有参数
@@ -1484,7 +1512,7 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
         }
       }
 
-      types::ClassMethod method(funcDecl->name, returnType, paramTypes,
+      types::ClassMethod method(methodKey, returnType, paramTypes,
                                 isVirtual, isOverride, access, isMethodStatic,
                                 isMovableSelf);
       classType->addMethod(method);

@@ -1004,6 +1004,94 @@ bool LLVMCodeGenerator::emitSretCallInto(ast::CallExpr *call,
   return emitSretCall(function, functionName, args, destination) != nullptr;
 }
 
+llvm::Function *LLVMCodeGenerator::findCopyOrMoveCtor(
+    const std::string &className, bool move) {
+  auto it = functions_.find(className +
+                            (move ? "__move_ctor" : "__copy_ctor"));
+  return it != functions_.end() ? it->second : nullptr;
+}
+
+bool LLVMCodeGenerator::expressionMatchesClass(ast::Expression *expr,
+                                               const std::string &className) {
+  if (!expr) {
+    return false;
+  }
+  auto type = getExpressionSemanticType(expr);
+  while (type) {
+    if (auto ref = std::dynamic_pointer_cast<types::ReferenceType>(type)) {
+      type = ref->getBaseType();
+    } else if (auto ro =
+                   std::dynamic_pointer_cast<types::ReadonlyType>(type)) {
+      type = ro->getBaseType();
+    } else {
+      break;
+    }
+  }
+  auto cls = std::dynamic_pointer_cast<types::ClassType>(type);
+  return cls && cls->getName() == className;
+}
+
+void LLVMCodeGenerator::disableDestructorFlagsForStorage(
+    llvm::Value *storage) {
+  if (!storage) {
+    return;
+  }
+  for (auto &entry : destructorEntries_) {
+    if (entry.storage == storage && entry.flag) {
+      builder()->CreateStore(llvm::ConstantInt::getFalse(context()),
+                             entry.flag);
+    }
+  }
+}
+
+// 尝试用用户定义的拷贝/移动构造函数把 initExpr 构造到 dest。
+// - `C b = a;` / `C b = C(a);` → 调用 C(C&)（需要已定义拷贝构造）
+// - `C b = a~;` / `C b = C(a~);` → 调用 C(C~)（需要已定义移动构造）
+// 未定义相应构造函数时返回 false，由调用方回退到按位复制/普通构造。
+bool LLVMCodeGenerator::tryEmitCopyMoveInit(ast::Expression *initExpr,
+                                            llvm::Value *dest,
+                                            const std::string &className) {
+  if (!initExpr || !dest || !expressionMatchesClass(initExpr, className)) {
+    return false;
+  }
+  if (auto *unary = dynamic_cast<ast::UnaryExpr *>(initExpr);
+      unary && unary->op == ast::UnaryExpr::Op::Move) {
+    llvm::Function *moveFn = findCopyOrMoveCtor(className, true);
+    if (!moveFn) {
+      return false;
+    }
+    auto *ident = dynamic_cast<ast::Identifier *>(unary->expr.get());
+    if (!ident) {
+      return false;
+    }
+    auto it = namedValues_.find(ident->name);
+    if (it == namedValues_.end() || !it->second) {
+      return false;
+    }
+    llvm::Value *srcPtr = it->second;
+    disableDestructorFlagsForStorage(srcPtr);
+    builder()->CreateCall(moveFn, {dest, srcPtr});
+    return true;
+  }
+  if (!dynamic_cast<ast::Identifier *>(initExpr) &&
+      !dynamic_cast<ast::MemberExpr *>(initExpr) &&
+      !dynamic_cast<ast::SubscriptExpr *>(initExpr)) {
+    // 非可取地址表达式（如工厂调用/构造调用）交给 sret / 普通构造路径。
+    return false;
+  }
+  llvm::Function *copyFn = findCopyOrMoveCtor(className, false);
+  if (!copyFn) {
+    return false;
+  }
+  llvm::Value *srcPtr =
+      getExpressionLValue(cloneExpression(initExpr));
+  if (!srcPtr) {
+    return false;
+  }
+  builder()->CreateCall(copyFn, {dest, srcPtr});
+  return true;
+}
+
 bool LLVMCodeGenerator::emitConstructorInto(ast::CallExpr *call,
                                              llvm::Value *dest,
                                              llvm::Type *destType) {
@@ -1019,6 +1107,22 @@ bool LLVMCodeGenerator::emitConstructorInto(ast::CallExpr *call,
     return false;
   }
   auto ctorIt = functions_.find(callee->name + "_" + callee->name);
+  // 单参数且实参是同类型 class：优先拷贝/移动构造。
+  if (call->args.size() == 1 &&
+      expressionMatchesClass(call->args[0].get(), callee->name)) {
+    if (tryEmitCopyMoveInit(call->args[0].get(), dest, callee->name)) {
+      return true;
+    }
+    // 未定义拷贝/移动构造函数：默认按位拷贝（若存在普通构造则交回普通路径）。
+    if (ctorIt == functions_.end()) {
+      llvm::Value *value = generateExpression(std::move(call->args[0]));
+      if (!value) {
+        return false;
+      }
+      builder()->CreateStore(value, dest);
+      return true;
+    }
+  }
   if (ctorIt == functions_.end()) {
     return false;
   }
@@ -1203,7 +1307,9 @@ normal_var_path:
     if (auto *call = dynamic_cast<ast::CallExpr *>(varDecl->initializer.get())) {
       auto *callee = dynamic_cast<ast::Identifier *>(call->callee.get());
       if (callee && structTypes_.count(callee->name) > 0 &&
-          functions_.count(callee->name + "_" + callee->name) > 0) {
+          (functions_.count(callee->name + "_" + callee->name) > 0 ||
+           findCopyOrMoveCtor(callee->name, false) ||
+           findCopyOrMoveCtor(callee->name, true))) {
         if (emitConstructorInto(call, alloca, varType)) {
           namedValues_[varDecl->name] = alloca;
           maybeRegisterDestructor(varDecl.get(), alloca);
@@ -1306,6 +1412,23 @@ normal_var_path:
   } else {
     // 对于非切片类型，正常处理
     if (varDecl->initializer) {
+      // 拷贝/移动构造初始化：C b = a; / C b = a~;（用户定义了对应构造函数）。
+      if (varType->isStructTy() && semanticType) {
+        auto unwrapped = semanticType;
+        while (auto ro =
+                   std::dynamic_pointer_cast<types::ReadonlyType>(unwrapped)) {
+          unwrapped = ro->getBaseType();
+        }
+        if (auto cls =
+                std::dynamic_pointer_cast<types::ClassType>(unwrapped)) {
+          if (tryEmitCopyMoveInit(varDecl->initializer.get(), alloca,
+                                  cls->getName())) {
+            namedValues_[varDecl->name] = alloca;
+            maybeRegisterDestructor(varDecl.get(), alloca);
+            return alloca;
+          }
+        }
+      }
       ast::CallExpr *pendingCall = nullptr;
       if (varType->isStructTy()) {
         if (auto *call =
@@ -2796,6 +2919,28 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
   llvm::StructType *classType = structTypes_[className];
   llvm::PointerType *thisType = classType->getPointerTo();
 
+  // 拷贝构造 C(C& other) / 移动构造 C(C~ other) 使用独立符号，
+  // 避免与普通构造函数 C_C 冲突。
+  bool isCopyCtor = false;
+  bool isMoveCtor = false;
+  if (isConstructor && funcDecl->params.size() == 1) {
+    if (auto *param =
+            dynamic_cast<ast::Parameter *>(funcDecl->params[0].get())) {
+      if (auto *ref =
+              dynamic_cast<ast::ReferenceType *>(param->type.get())) {
+        if (auto *named =
+                dynamic_cast<ast::NamedType *>(ref->baseType.get());
+            named && named->name == className) {
+          if (ref->isMove) {
+            isMoveCtor = true;
+          } else {
+            isCopyCtor = true;
+          }
+        }
+      }
+    }
+  }
+
   std::vector<llvm::Type *> paramTypes;
   if (!funcDecl->isStatic) {
     paramTypes.push_back(thisType);
@@ -2832,7 +2977,10 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
   llvm::FunctionType *funcType =
       llvm::FunctionType::get(llvmReturnType, llvmParamTypes, false);
 
-  std::string mangledName = className + "_" + funcDecl->name;
+  std::string mangledName =
+      isCopyCtor ? className + "__copy_ctor"
+                 : isMoveCtor ? className + "__move_ctor"
+                              : className + "_" + funcDecl->name;
   llvm::Function *function = module()->getFunction(mangledName);
   if (function && !function->empty()) {
     functions_[mangledName] = function;
@@ -2933,7 +3081,32 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
     // 派生类构造函数：调用基类构造函数。
     if (isConstructor) {
       auto baseIt = classBaseNames_.find(className);
-      if (baseIt != classBaseNames_.end() && !baseIt->second.empty()) {
+      bool baseConstructed = false;
+      // 派生类拷贝/移动构造：优先调用基类的拷贝/移动构造。
+      if ((isCopyCtor || isMoveCtor) && baseIt != classBaseNames_.end() &&
+          !baseIt->second.empty()) {
+        std::string baseClassName = baseIt->second;
+        auto baseCopyMoveIt = functions_.find(
+            baseClassName +
+            (isMoveCtor ? "__move_ctor" : "__copy_ctor"));
+        if (baseCopyMoveIt != functions_.end()) {
+          llvm::Value *otherArg = nullptr;
+          if (auto *param = dynamic_cast<ast::Parameter *>(
+                  funcDecl->params[0].get())) {
+            auto it = namedValues_.find(param->name);
+            if (it != namedValues_.end()) {
+              otherArg = it->second;
+            }
+          }
+          if (otherArg) {
+            builder()->CreateCall(baseCopyMoveIt->second,
+                                  {thisArg, otherArg});
+            baseConstructed = true;
+          }
+        }
+      }
+      if (!baseConstructed && baseIt != classBaseNames_.end() &&
+          !baseIt->second.empty()) {
         std::string baseClassName = baseIt->second;
         auto baseCtorIt =
             functions_.find(baseClassName + "_" + baseClassName);
@@ -8261,6 +8434,22 @@ llvm::Value *LLVMCodeGenerator::generateReturnStmt(
     std::unique_ptr<ast::ReturnStmt> returnStmt) {
   llvm::Type *returnType = currentFunction_ ? currentFunction_->getReturnType()
                                             : llvm::Type::getVoidTy(context());
+
+  // 返回值拷贝/移动构造：return a; / return a~; 在定义对应构造函数时
+// 直接构造到 sret 返回槽。
+  if (returnStmt->expr && currentSretPtr_ && currentSretType_) {
+    if (auto *sretStruct =
+            llvm::dyn_cast<llvm::StructType>(currentSretType_)) {
+      std::string retClassName = sretStruct->getName().str();
+      if (!retClassName.empty() &&
+          tryEmitCopyMoveInit(returnStmt->expr.get(), currentSretPtr_,
+                              retClassName)) {
+        restoreExceptionHandlers();
+        emitReturnThroughCleanup(nullptr, returnType);
+        return nullptr;
+      }
+    }
+  }
 
   // sret 返回：若返回表达式本身是构造或 sret 工厂调用，直接构造到返回槽。
   if (returnStmt->expr && currentSretPtr_ && currentSretType_) {

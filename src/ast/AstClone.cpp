@@ -425,7 +425,7 @@ std::unique_ptr<Type> cloneTypeImpl(const Type *type, const TypeSubst &subst) {
   }
   if (auto *reference = dynamic_cast<const ReferenceType *>(type)) {
     return std::make_unique<ReferenceType>(
-        cloneTypeImpl(reference->baseType.get(), subst));
+        cloneTypeImpl(reference->baseType.get(), subst), reference->isMove);
   }
   if (auto *slice = dynamic_cast<const SliceType *>(type)) {
     return std::make_unique<SliceType>(

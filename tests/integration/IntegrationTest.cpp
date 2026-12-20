@@ -1290,6 +1290,142 @@ TEST_CASE("Integration: self~ movable receiver v1", "[integration][move][self]")
       "}\n") == 1);
 }
 
+TEST_CASE("Integration: copy and move constructors v1",
+          "[integration][ctor][copy][move]") {
+  // 拷贝构造 C(C& other)：C b = a; 与 C b = C(a); 均调用拷贝构造，
+  // 源对象保持不变，且源/目标都正常参与析构。
+  REQUIRE(compileAndRun(
+      "var closed = 0;\n"
+      "class Buf {\n"
+      "    public int val;\n"
+      "    public Buf(int v) { val = v; }\n"
+      "    public Buf(Buf& other) { val = other.val + 100; }\n"
+      "    public ~Buf() { closed = closed + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        Buf a = Buf(5);\n"
+      "        Buf b = a;\n"
+      "        if (b.val != 105) { return 1; }\n"
+      "        if (a.val != 5) { return 2; }\n"
+      "        Buf c = Buf(a);\n"
+      "        if (c.val != 105) { return 3; }\n"
+      "    }\n"
+      "    return 20 + closed;\n"
+      "}\n") == 23);
+
+  // 拷贝构造参数是可变引用：可通过 other 修改源对象字段。
+  REQUIRE(compileAndRun(
+      "class Buf {\n"
+      "    public int val;\n"
+      "    public Buf(int v) { val = v; }\n"
+      "    public Buf(Buf& other) { val = other.val; other.val = 77; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Buf a = Buf(5);\n"
+      "    Buf b = a;\n"
+      "    if (b.val != 5) { return 1; }\n"
+      "    if (a.val != 77) { return 2; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 移动构造 C(C~ other)：a~ 触发移动构造，源对象的自动析构被关闭，
+  // 连续移动只析构最终接收者一次。
+  REQUIRE(compileAndRun(
+      "var closed = 0;\n"
+      "var moved = 0;\n"
+      "class Res {\n"
+      "    public int val;\n"
+      "    public Res(int v) { val = v; }\n"
+      "    public Res(Res~ other) { moved = moved + 1; val = other.val; other.val = 0; }\n"
+      "    public ~Res() { closed = closed + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        Res a = Res(41);\n"
+      "        Res b = a~;\n"
+      "        if (b.val != 41) { return 1; }\n"
+      "        Res c = Res(b~);\n"
+      "        if (c.val != 41) { return 2; }\n"
+      "    }\n"
+      "    return moved * 10 + closed;\n"
+      "}\n") == 21);
+
+  // return 局部变量：有拷贝构造时构造到 sret 返回槽；
+  // return a~ 触发移动构造且不再析构局部源对象。
+  REQUIRE(compileAndRun(
+      "var copies = 0;\n"
+      "var closed = 0;\n"
+      "class Buf {\n"
+      "    public int val;\n"
+      "    public Buf(int v) { val = v; }\n"
+      "    public Buf(Buf& other) { copies = copies + 1; val = other.val + 1; }\n"
+      "    public ~Buf() { closed = closed + 1; }\n"
+      "}\n"
+      "func make(Buf& src) -> Buf { Buf b = src; return b; }\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        Buf a = Buf(5);\n"
+      "        Buf c = make(&a);\n"
+      "        if (c.val != 7) { return 1; }\n"
+      "    }\n"
+      "    if (copies != 2) { return 2; }\n"
+      "    if (closed != 3) { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "var moved = 0;\n"
+      "var closed = 0;\n"
+      "class Res {\n"
+      "    public int val;\n"
+      "    public Res(int v) { val = v; }\n"
+      "    public Res(Res~ other) { moved = moved + 1; val = other.val; other.val = 0; }\n"
+      "    public ~Res() { closed = closed + 1; }\n"
+      "}\n"
+      "func make() -> Res { Res a = Res(41); return a~; }\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        Res b = make();\n"
+      "        if (b.val != 41) { return 1; }\n"
+      "    }\n"
+      "    if (moved != 1) { return 2; }\n"
+      "    if (closed != 1) { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 派生类拷贝构造自动调用基类拷贝构造（基类子对象在偏移 0）。
+  REQUIRE(compileAndRun(
+      "var baseCopies = 0;\n"
+      "class Base {\n"
+      "    public int x;\n"
+      "    public Base(int v) { x = v; }\n"
+      "    public Base(Base& other) { baseCopies = baseCopies + 1; x = other.x + 1; }\n"
+      "}\n"
+      "class Derived : Base {\n"
+      "    public int y;\n"
+      "    public Derived(int a, int b) : base(a) { y = b; }\n"
+      "    public Derived(Derived& other) { y = other.y + 10; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Derived d = Derived(1, 2);\n"
+      "    Derived e = d;\n"
+      "    if (e.x != 2) { return 1; }\n"
+      "    if (e.y != 12) { return 2; }\n"
+      "    if (baseCopies != 1) { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 重复定义拷贝构造函数报语义错误。
+  REQUIRE(compileAndRun(
+      "class X {\n"
+      "    public int v;\n"
+      "    public X(int x) { v = x; }\n"
+      "    public X(X& a) { v = a.v; }\n"
+      "    public X(X& b) { v = b.v; }\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+}
+
 TEST_CASE("Integration: returning views of local stack storage is rejected",
           "[integration][lifetime]") {
   // 局部数组返回为切片 / 切片区间 / .ptr 指针。

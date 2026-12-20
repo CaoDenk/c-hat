@@ -3651,6 +3651,9 @@ Parser::parseTypeSuffix(std::unique_ptr<ast::Type> type) {
       type = std::make_unique<ast::PointerType>(std::move(type), false);
     } else if (match(lexer::TokenType::And)) {
       type = std::make_unique<ast::ReferenceType>(std::move(type));
+    } else if (match(lexer::TokenType::Tilde)) {
+      // T~：移动引用，用于移动构造函数参数 / 显式移动形参。
+      type = std::make_unique<ast::ReferenceType>(std::move(type), true);
     } else if (match(lexer::TokenType::Question)) {
       type = std::make_unique<ast::NullableType>(std::move(type));
     } else if (match(lexer::TokenType::Not)) {

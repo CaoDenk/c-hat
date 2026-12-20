@@ -365,7 +365,11 @@ extern "C" {
 - `new T[n]` 对带默认构造的 class 逐元素构造，`delete[]` 逐元素析构；POD 元素仍只分配原始内存。
 - `late int[N] a;` 必须通过整体赋值或 `out T&` 初始化；逐元素写入不视为整体初始化。
 - class 返回 sret ABI 覆盖顶层函数、class 方法和接口/virtual 派发；virtual/interface 返回值可直接落到变量/late 目标存储。
-- 拷贝/移动构造函数尚未实现；左值 class 复制目前仍是逐值/按位复制。
+- 拷贝/移动构造函数 v1 已实现（experimental）：
+  - 语法：`C(C& other)` 拷贝构造、`C(C~ other)` 移动构造（`~` 作为类型后缀解析为移动引用；构造函数符号独立为 `C__copy_ctor` / `C__move_ctor`，不覆盖普通构造 `C_C`）。
+  - 触发点：`C b = a;`、`C b = C(a);` 调用拷贝构造；`C b = a~;`、`C b = C(a~);` 调用移动构造并关闭源对象自动析构 flag；`return a;` / `return a~;` 直接构造到 sret 返回槽；派生类拷贝/移动构造自动调用基类对应构造（基类未定义时回退默认基类构造）。
+  - 未定义拷贝/移动构造时保持原有按位复制/移动语义；重复定义拷贝或移动构造报语义错误；移动构造仅支持局部 `var` 变量标识符源。
+  - 尚未实现：拷贝/移动赋值运算符 `operator=`、参数按值传递时的隐式拷贝/移动构造、右值临时对象自动匹配移动构造、`new C(a)` 拷贝构造。
 - `[value; N]` 与固定数组长度 `T[N]` 的 N 支持整数常量表达式（字面量、`const int` 标识符、基本算术/位运算）；非常量表达式会在语义阶段报错。
 - 引用参数/局部引用/`out T&` 已端到端可用（标量、固定数组）。
 - `out T&` 已覆盖 POD struct/class、带析构对象、out 数组元素析构和 extern C 基础调用（gettimeofday 测试）。
@@ -433,7 +437,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 96 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换，共 321 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 97 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数，共 328 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 
