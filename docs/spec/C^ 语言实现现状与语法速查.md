@@ -354,6 +354,7 @@ extern "C" {
 | `comptime { ... }` 块 | 已可解析并执行；普通块当前仍按运行时语句生成，不作为稳定语义承诺 |
 | `comptime if (const_expr)` | 语义阶段常量折叠，只分析/生成选中分支，未选分支不参与语义检查与 codegen；条件必须为常量布尔表达式（字面量、`const bool`、整数常量比较/逻辑运算） |
 | `comptime for` | 语义阶段展开为独立迭代块 `{ const int i = k; body }`；普通计数循环要求 init 为常量整数变量声明、条件可常量求值、update 支持 `i = expr`、复合赋值与 `i++/++i/i--/--i`；范围 foreach 支持 `comptime for (let i : a..b)` / `..=` 与 `comptime foreach (var idx, var v : a..b)`（可带索引变量），上下界须为常量整数表达式；上限 4096 次；展开后 `comptime if` 可读取当轮常量循环变量。支持作用于 comptime 循环的 `break/continue`（通过每轮运行时保护标志与包装 do-while 实现，不影响嵌套运行时/嵌套 comptime 循环自身的跳转）。尚未支持反射元组遍历 |
+| 编译期反射元数据 `@T.xxx` | `@T.size` / `@T.align` / `@T.field_count` / `@T.method_count` / `@T.name` / `@T.is_struct` / `@T.is_class` / `@T.is_enum` / `@T.is_primitive` / `@T.is_integer` / `@T.is_float` / `@T.is_pointer` / `@T.is_reference` / `@T.is_nullable` 在 codegen 直接折叠为常量；同时支持 `@typeof(expr).xxx` 与 `@T.field_count()` 调用形态。尚未实现 `@T.fields` / `@T.methods` 异构元组遍历及 `field.*` 元对象 |
 | 反射 `Fold` / `Expansion` | codegen 仍是 “not implemented” |
 | 协程 `await/yield` | 只有部分语法/分析 |
 
@@ -438,7 +439,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 98 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数、泛型隐式构造与 comptime for/foreach 展开，共 342 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 99 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数、泛型隐式构造、comptime for/foreach 展开与编译期反射元数据常量，共 343 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 

@@ -73,7 +73,7 @@ v1 稳定范围不包含：
 - `comptime` 的长期目标是编译期执行。
 - v1 不承诺 `comptime` 执行。
 - 当前 `comptime {}` 按运行时块执行的行为不能作为稳定语义。
-- 当前已实现的编译期子集：`comptime if (<常量布尔表达式>)` 在语义阶段折叠，只分析和生成选中分支；条件支持布尔/整数字面量、`const bool` 标识符以及整数比较/逻辑运算。未选中分支不参与语义检查与 codegen；非常量条件报错。`comptime for` 已在语义阶段展开为独立迭代块（普通计数循环 init 为常量整数变量声明、条件常量求值、支持 `i = expr` / 复合赋值 / `i++` 等更新；`comptime for (let i : a..b)` / `comptime foreach (var idx, var v : a..b)` 支持常量整数范围与可选索引，上限 4096 次）；支持作用于 comptime 循环的 `break/continue`（不影响嵌套循环自身跳转）；暂不支持反射元组遍历，已展开块内可继续使用运行时循环与 `comptime if`。
+- 当前已实现的编译期子集：`comptime if (<常量布尔表达式>)` 在语义阶段折叠，只分析和生成选中分支；条件支持布尔/整数字面量、`const bool` 标识符以及整数比较/逻辑运算。未选中分支不参与语义检查与 codegen；非常量条件报错。`comptime for` 已在语义阶段展开为独立迭代块（普通计数循环 init 为常量整数变量声明、条件常量求值、支持 `i = expr` / 复合赋值 / `i++` 等更新；`comptime for (let i : a..b)` / `comptime foreach (var idx, var v : a..b)` 支持常量整数范围与可选索引，上限 4096 次）；支持作用于 comptime 循环的 `break/continue`（不影响嵌套循环自身跳转）。编译期反射元数据访问 `@T.size` / `@T.align` / `@T.field_count` / `@T.method_count` / `@T.name` / `@T.is_*` 与 `@typeof(expr).xxx` 已直接折叠为常量；暂不支持 `@T.fields` / `@T.methods` 元组遍历及反射元组，已展开块内可继续使用运行时循环与 `comptime if`。
 - v1 可以：
   - 保留 `comptime` 关键字；
   - 对未实现的 comptime 用法报错；

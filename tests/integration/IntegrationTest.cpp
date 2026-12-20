@@ -505,6 +505,31 @@ TEST_CASE("Integration: comptime for unrolls iterations at semantic time",
       "}\n") == 66);
 }
 
+TEST_CASE("Integration: compile-time reflection metadata constants",
+          "[integration][reflection][comptime]") {
+  REQUIRE(compileAndRun(
+      "struct Point {\n"
+      "    int x;\n"
+      "    int y;\n"
+      "    func sum() -> int { return x + y; }\n"
+      "}\n"
+      "class Holder {\n"
+      "    int v;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    int r = @Point.field_count;\n"
+      "    if (@Point.is_struct) { r += 4; }\n"
+      "    if (!@Point.is_class) { r += 8; }\n"
+      "    if (@int.is_integer) { r += 16; }\n"
+      "    if (@Point.size == 8) { r += 32; }\n"
+      "    if (@Point.field_count() == 2) { r += 64; }\n"
+      "    if (@Holder.is_class) { r += 128; }\n"
+      "    Point p = Point(1, 2);\n"
+      "    if (@typeof(p).is_struct) { r += 256; }\n"
+      "    return r;\n"
+      "}\n") == 2 + 4 + 8 + 16 + 32 + 64 + 128 + 256);
+}
+
 TEST_CASE("Integration: foreach", "[integration][foreach]") {
   REQUIRE(compileAndRun(
       "func main() -> int {\n"

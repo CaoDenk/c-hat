@@ -1,6 +1,7 @@
 #include "LLVMCodeGenerator.h"
 #include "../Diagnostics.h"
 #include "../ast/AstClone.h"
+#include "../semantic/TypeMetadata.h"
 #include "../types/Types.h"
 #include <cctype>
 #include <ctime>
@@ -6106,6 +6107,14 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
   // 成员方法调用：obj.method(args) / ptr->method(args)
   if (auto *member =
           dynamic_cast<ast::MemberExpr *>(callExpr->callee.get())) {
+    // 编译期反射元信息方法：@T.field_count() / @T.method_count()
+    if (dynamic_cast<ast::ReflectionExpr *>(member->object.get()) &&
+        (member->member == "field_count" ||
+         member->member == "method_count")) {
+      std::unique_ptr<ast::MemberExpr> owned(
+          static_cast<ast::MemberExpr *>(callExpr->callee.release()));
+      return generateMemberExpr(std::move(owned));
+    }
     // 静态方法：ClassName.method(...)，没有 this 参数。
     if (auto *objectIdent =
             dynamic_cast<ast::Identifier *>(member->object.get())) {
@@ -6702,6 +6711,170 @@ llvm::Value *LLVMCodeGenerator::generateInterpolationExpr(
 
 llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     std::unique_ptr<ast::MemberExpr> memberExpr) {
+  // 编译期反射元数据访问：@T.size / @T.align / @T.field_count / @T.name / @T.is_*，
+  // 以及 @typeof(expr).xxx。直接折叠为常量，不生成 typeinfo 运行时对象。
+  if (auto *refl =
+          dynamic_cast<ast::ReflectionExpr *>(memberExpr->object.get())) {
+    const semantic::TypeMetadata *metadata = nullptr;
+    bool isPrimitive = false;
+    bool isInteger = false;
+    bool isFloat = false;
+    bool isPointer = false;
+    bool isReference = false;
+    bool isNullable = false;
+    bool isStruct = false;
+    bool isClass = false;
+    bool isEnum = false;
+    std::string typeName;
+    llvm::Type *reflectedType = nullptr;
+    if (refl->kind == ast::ReflectionExpr::TargetKind::Type) {
+      if (auto *named = dynamic_cast<ast::NamedType *>(refl->type.get())) {
+        typeName = named->name;
+        metadata = semantic::MetadataRegistry::instance().getType(typeName);
+        if (metadata) {
+          isStruct = metadata->isStruct;
+          isClass = metadata->isClass;
+          isEnum = metadata->isEnum;
+          isPrimitive = metadata->isPrimitive;
+        }
+      }
+      if (auto *prim =
+              dynamic_cast<ast::PrimitiveType *>(refl->type.get())) {
+        isPrimitive = true;
+        typeName = prim->toString();
+        switch (prim->kind) {
+        case ast::PrimitiveType::Kind::Byte:
+        case ast::PrimitiveType::Kind::SByte:
+        case ast::PrimitiveType::Kind::Short:
+        case ast::PrimitiveType::Kind::UShort:
+        case ast::PrimitiveType::Kind::Int:
+        case ast::PrimitiveType::Kind::UInt:
+        case ast::PrimitiveType::Kind::Long:
+        case ast::PrimitiveType::Kind::ULong:
+        case ast::PrimitiveType::Kind::Char:
+          isInteger = true;
+          break;
+        case ast::PrimitiveType::Kind::Float:
+        case ast::PrimitiveType::Kind::Double:
+        case ast::PrimitiveType::Kind::Fp16:
+        case ast::PrimitiveType::Kind::Bf16:
+          isFloat = true;
+          break;
+        default:
+          break;
+        }
+      }
+      if (refl->type) {
+        reflectedType = generateType(refl->type.get());
+      }
+    } else if (refl->kind == ast::ReflectionExpr::TargetKind::Typeof &&
+               refl->expression && semanticModel_) {
+      auto semType = getExpressionSemanticType(refl->expression.get());
+      while (semType) {
+        if (auto ro = std::dynamic_pointer_cast<types::ReadonlyType>(semType)) {
+          semType = ro->getBaseType();
+        } else if (auto ref =
+                       std::dynamic_pointer_cast<types::ReferenceType>(semType)) {
+          semType = ref->getBaseType();
+        } else {
+          break;
+        }
+      }
+      if (auto cls = std::dynamic_pointer_cast<types::ClassType>(semType)) {
+        typeName = cls->getName();
+        metadata = semantic::MetadataRegistry::instance().getType(typeName);
+        if (metadata) {
+          isStruct = metadata->isStruct;
+          isClass = metadata->isClass;
+          isEnum = metadata->isEnum;
+          isPrimitive = metadata->isPrimitive;
+        } else {
+          isClass = true;
+        }
+      } else if (auto prim =
+                     std::dynamic_pointer_cast<types::PrimitiveType>(semType)) {
+        isPrimitive = true;
+        switch (prim->getKind()) {
+        case types::PrimitiveType::Kind::Byte:
+        case types::PrimitiveType::Kind::SByte:
+        case types::PrimitiveType::Kind::Short:
+        case types::PrimitiveType::Kind::UShort:
+        case types::PrimitiveType::Kind::Int:
+        case types::PrimitiveType::Kind::UInt:
+        case types::PrimitiveType::Kind::Long:
+        case types::PrimitiveType::Kind::ULong:
+        case types::PrimitiveType::Kind::Char:
+          isInteger = true;
+          break;
+        case types::PrimitiveType::Kind::Float:
+        case types::PrimitiveType::Kind::Double:
+        case types::PrimitiveType::Kind::Fp16:
+        case types::PrimitiveType::Kind::Bf16:
+          isFloat = true;
+          break;
+        default:
+          break;
+        }
+      } else if (semType && semType->isPointer()) {
+        isPointer = true;
+      } else if (semType && semType->isReference()) {
+        isReference = true;
+      }
+      if (semType) {
+        reflectedType = lowerSemanticType(semType);
+      }
+    }
+
+    const std::string &member = memberExpr->member;
+    if (metadata && member == "name") {
+      return generateLiteral(std::make_unique<ast::Literal>(
+          ast::Literal::Type::String, "\"" + metadata->name + "\""));
+    }
+    if (member == "size" || member == "align" || member == "field_count" ||
+        member == "method_count" || member == "is_struct" ||
+        member == "is_class" || member == "is_enum" ||
+        member == "is_primitive" || member == "is_integer" ||
+        member == "is_float" || member == "is_pointer" ||
+        member == "is_reference" || member == "is_nullable") {
+      size_t byteSize = 0;
+      size_t byteAlign = 1;
+      if (reflectedType) {
+        const auto &dl = module()->getDataLayout();
+        byteSize = dl.getTypeAllocSize(reflectedType).getFixedValue();
+        byteAlign = dl.getABITypeAlign(reflectedType).value();
+      }
+      if (member == "size") {
+        return llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()),
+                                      byteSize);
+      }
+      if (member == "align") {
+        return llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()),
+                                      byteAlign);
+      }
+      if (member == "field_count") {
+        return llvm::ConstantInt::get(
+            llvm::Type::getInt32Ty(context()),
+            metadata ? metadata->fields.size() : 0);
+      }
+      if (member == "method_count") {
+        return llvm::ConstantInt::get(
+            llvm::Type::getInt32Ty(context()),
+            metadata ? metadata->methods.size() : 0);
+      }
+      bool flag = false;
+      if (member == "is_struct") flag = isStruct;
+      else if (member == "is_class") flag = isClass;
+      else if (member == "is_enum") flag = isEnum;
+      else if (member == "is_primitive") flag = isPrimitive;
+      else if (member == "is_integer") flag = isInteger;
+      else if (member == "is_float") flag = isFloat;
+      else if (member == "is_pointer") flag = isPointer;
+      else if (member == "is_reference") flag = isReference;
+      else if (member == "is_nullable") flag = isNullable;
+      return llvm::ConstantInt::get(llvm::Type::getInt1Ty(context()), flag);
+    }
+  }
+
   if (!memberExpr->resolvedGlobalName.empty()) {
     if (auto *global =
             module()->getNamedGlobal(memberExpr->resolvedGlobalName)) {

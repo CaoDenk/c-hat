@@ -2746,7 +2746,8 @@ std::unique_ptr<ast::Expression> Parser::parseUnaryExpr() {
       }
       expect(lexer::TokenType::RParen,
              "Expected ')' after expression in typeof expression");
-      return std::make_unique<ast::ReflectionExpr>(std::move(expr));
+      return parsePostfixExpr(
+          std::make_unique<ast::ReflectionExpr>(std::move(expr)));
     } else {
       // @Type 形式
       auto type = parseType();
@@ -2754,7 +2755,32 @@ std::unique_ptr<ast::Expression> Parser::parseUnaryExpr() {
         error("Expected type after '@'");
         return nullptr;
       }
-      return std::make_unique<ast::ReflectionExpr>(std::move(type));
+      // parseBasicType 会把 `Point.size` 整体吞成 NamedType，这里拆回
+      // ReflectionExpr(Point) + MemberExpr(.size)，与 `@int.size` 形态一致。
+      if (auto *named = dynamic_cast<ast::NamedType *>(type.get())) {
+        const std::string full = named->name;
+        size_t dot = full.find('.');
+        if (dot != std::string::npos) {
+          std::unique_ptr<ast::Expression> result =
+              std::make_unique<ast::ReflectionExpr>(
+                  std::make_unique<ast::NamedType>(full.substr(0, dot)));
+          size_t pos = dot + 1;
+          while (pos <= full.size()) {
+            size_t next = full.find('.', pos);
+            std::string member = full.substr(
+                pos, next == std::string::npos ? std::string::npos : next - pos);
+            result = std::make_unique<ast::MemberExpr>(
+                std::move(result), member);
+            if (next == std::string::npos) {
+              break;
+            }
+            pos = next + 1;
+          }
+          return parsePostfixExpr(std::move(result));
+        }
+      }
+      return parsePostfixExpr(
+          std::make_unique<ast::ReflectionExpr>(std::move(type)));
     }
   } else if (match(lexer::TokenType::Sizeof)) {
     expect(lexer::TokenType::LParen, "Expected '(' after 'sizeof'");
