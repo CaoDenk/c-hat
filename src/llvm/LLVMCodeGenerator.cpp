@@ -4576,6 +4576,64 @@ LLVMCodeGenerator::generateIdentifier(std::unique_ptr<ast::Identifier> ident) {
   return nullptr;
 }
 
+namespace {
+// 逐字段比较聚合值（元组/固定数组/切片等 LLVM struct/array 值），
+// 避免直接把 icmp 用在聚合类型上生成非法 IR。
+llvm::Value *emitAggregateEquality(llvm::IRBuilder<> &builder, llvm::Value *lhs,
+                                   llvm::Value *rhs, llvm::Type *type) {
+  if (!lhs || !rhs || !type || lhs->getType() != rhs->getType()) {
+    return nullptr;
+  }
+  if (type->isStructTy()) {
+    auto *structType = llvm::cast<llvm::StructType>(type);
+    llvm::Value *combined = nullptr;
+    for (unsigned i = 0; i < structType->getNumElements(); ++i) {
+      llvm::Value *leftElem =
+          builder.CreateExtractValue(lhs, i, "agg.eq.lhs");
+      llvm::Value *rightElem =
+          builder.CreateExtractValue(rhs, i, "agg.eq.rhs");
+      llvm::Value *fieldEq = emitAggregateEquality(
+          builder, leftElem, rightElem, structType->getElementType(i));
+      if (!fieldEq) {
+        return nullptr;
+      }
+      combined = combined
+                     ? builder.CreateAnd(combined, fieldEq, "agg.eq.and")
+                     : fieldEq;
+    }
+    return combined ? combined
+                    : llvm::ConstantInt::getTrue(builder.getContext());
+  }
+  if (type->isArrayTy()) {
+    auto *arrayType = llvm::cast<llvm::ArrayType>(type);
+    llvm::Value *combined = nullptr;
+    for (unsigned i = 0; i < arrayType->getNumElements(); ++i) {
+      llvm::Value *leftElem =
+          builder.CreateExtractValue(lhs, i, "agg.eq.lhs");
+      llvm::Value *rightElem =
+          builder.CreateExtractValue(rhs, i, "agg.eq.rhs");
+      llvm::Value *elemEq = emitAggregateEquality(
+          builder, leftElem, rightElem, arrayType->getElementType());
+      if (!elemEq) {
+        return nullptr;
+      }
+      combined = combined
+                     ? builder.CreateAnd(combined, elemEq, "agg.eq.and")
+                     : elemEq;
+    }
+    return combined ? combined
+                    : llvm::ConstantInt::getTrue(builder.getContext());
+  }
+  if (type->isFloatingPointTy()) {
+    return builder.CreateFCmpOEQ(lhs, rhs, "agg.eq.fcmp");
+  }
+  if (type->isIntegerTy() || type->isPointerTy()) {
+    return builder.CreateICmpEQ(lhs, rhs, "agg.eq.icmp");
+  }
+  return nullptr;
+}
+} // namespace
+
 // 生成二元表达式
 llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
     std::unique_ptr<ast::BinaryExpr> binaryExpr) {
@@ -5123,11 +5181,31 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
   case ast::BinaryExpr::Op::Mod:
     return builder()->CreateSRem(lhs, rhs, "modtmp");
   case ast::BinaryExpr::Op::Eq:
+    if (lhs->getType()->isStructTy() || lhs->getType()->isArrayTy()) {
+      llvm::Value *eq = emitAggregateEquality(*builder(), lhs, rhs,
+                                              lhs->getType());
+      if (!eq) {
+        error("Unsupported equality comparison for aggregate type",
+              binaryExpr.get());
+        return nullptr;
+      }
+      return eq;
+    }
     if (lhs->getType()->isFloatingPointTy()) {
       return builder()->CreateFCmpOEQ(lhs, rhs, "eqtmp");
     }
     return builder()->CreateICmpEQ(lhs, rhs, "eqtmp");
   case ast::BinaryExpr::Op::Ne:
+    if (lhs->getType()->isStructTy() || lhs->getType()->isArrayTy()) {
+      llvm::Value *eq = emitAggregateEquality(*builder(), lhs, rhs,
+                                              lhs->getType());
+      if (!eq) {
+        error("Unsupported equality comparison for aggregate type",
+              binaryExpr.get());
+        return nullptr;
+      }
+      return builder()->CreateNot(eq, "netmp");
+    }
     if (lhs->getType()->isFloatingPointTy()) {
       return builder()->CreateFCmpONE(lhs, rhs, "netmp");
     }

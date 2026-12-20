@@ -1344,6 +1344,25 @@ TEST_CASE("Integration: tuple access and destructuring", "[integration][tuple]")
       "    var t = (1, 2);\n"
       "    return a + b + t[0] + t[1];\n"
       "}\n") == 45);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var t = (20, 22);\n"
+      "    var u = (1, 1);\n"
+      "    t = u;\n"
+      "    if (t == u && t != (1, 2)) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "func pair() -> (int, int) { return (20, 22); }\n"
+      "func main() -> int {\n"
+      "    if (pair() == (20, 22)) {\n"
+      "        var a = (1, (2, 2.5));\n"
+      "        var b = (1, (2, 2.5));\n"
+      "        var c = (1, (2, 3.5));\n"
+      "        if (a == b && a != c) { return 42; }\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n") == 42);
 }
 
 TEST_CASE("Integration: enum match dispatch", "[integration][match][enum]") {
