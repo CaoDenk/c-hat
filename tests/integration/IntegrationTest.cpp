@@ -459,6 +459,50 @@ TEST_CASE("Integration: comptime for unrolls iterations at semantic time",
       "    }\n"
       "    return sum;\n"
       "}\n") == 39);
+  // break / continue 作用于 comptime 循环本身，不影响嵌套的运行时循环。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime for (let i = 0; i < 5; i++) {\n"
+      "        sum += i;\n"
+      "        if (i == 2) { break; }\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n") == 3);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime for (let i = 0; i < 5; i++) {\n"
+      "        if (i == 1) { continue; }\n"
+      "        if (i == 3) { continue; }\n"
+      "        sum += i;\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n") == 6);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime for (let i = 0; i < 3; i++) {\n"
+      "        int inner = 0;\n"
+      "        while (inner < 5) {\n"
+      "            if (inner == 1) { break; }\n"
+      "            inner++;\n"
+      "        }\n"
+      "        sum += inner + i;\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n") == 6);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime for (let i = 0; i < 3; i++) {\n"
+      "        comptime for (let j = 0; j < 3; j++) {\n"
+      "            if (j == 1) { continue; }\n"
+      "            sum += i * 10 + j;\n"
+      "        }\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n") == 66);
 }
 
 TEST_CASE("Integration: foreach", "[integration][foreach]") {

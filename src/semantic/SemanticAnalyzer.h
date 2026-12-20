@@ -126,6 +126,9 @@ private:
   // 当前循环嵌套深度
   int loopDepth_ = 0;
 
+  // comptime for 展开时生成的控制流标志/标签唯一编号
+  size_t comptimeUnrollCounter_ = 0;
+
   // 分析声明
   void analyzeDeclaration(ast::Declaration *declaration);
 

@@ -4058,6 +4058,95 @@ SemanticAnalyzer::analyzeYieldStmt(ast::YieldStmt *yieldStmt) {
   return nullptr;
 }
 
+namespace {
+
+// 把作用于当前 comptime for 的 break/continue 改写成包装 do-while 的跳转：
+//   break    -> { brokenFlag = true; break; }（跳出包装循环并阻止后续迭代）
+//   continue -> break;（跳过本轮剩余语句，继续后续迭代）
+// 嵌套的运行时循环 / comptime 循环保留原样（它们的跳转作用于自身）。
+std::unique_ptr<ast::Statement>
+rewriteComptimeLoopJumps(std::unique_ptr<ast::Statement> stmt,
+                         const std::string &brokenFlag) {
+  if (!stmt) {
+    return stmt;
+  }
+  if (dynamic_cast<ast::BreakStmt *>(stmt.get())) {
+    std::vector<std::unique_ptr<ast::Node>> blockElems;
+    blockElems.push_back(std::make_unique<ast::ExprStmt>(
+        std::make_unique<ast::BinaryExpr>(
+            std::make_unique<ast::Identifier>(brokenFlag),
+            ast::BinaryExpr::Op::Assign,
+            std::make_unique<ast::Literal>(ast::Literal::Type::Boolean,
+                                           "true"))));
+    blockElems.push_back(std::make_unique<ast::BreakStmt>());
+    return std::make_unique<ast::CompoundStmt>(std::move(blockElems));
+  }
+  if (dynamic_cast<ast::ContinueStmt *>(stmt.get())) {
+    return std::make_unique<ast::BreakStmt>();
+  }
+  if (auto *compound = dynamic_cast<ast::CompoundStmt *>(stmt.get())) {
+    for (auto &child : compound->statements) {
+      if (auto *childStmt = dynamic_cast<ast::Statement *>(child.get())) {
+        std::unique_ptr<ast::Statement> owned(childStmt);
+        child.release();
+        auto rewritten =
+            rewriteComptimeLoopJumps(std::move(owned), brokenFlag);
+        child.reset(rewritten.release());
+      }
+    }
+    return stmt;
+  }
+  if (auto *ifStmt = dynamic_cast<ast::IfStmt *>(stmt.get())) {
+    ifStmt->thenBranch =
+        rewriteComptimeLoopJumps(std::move(ifStmt->thenBranch), brokenFlag);
+    if (ifStmt->elseBranch) {
+      ifStmt->elseBranch =
+          rewriteComptimeLoopJumps(std::move(ifStmt->elseBranch), brokenFlag);
+    }
+    return stmt;
+  }
+  if (auto *matchStmt = dynamic_cast<ast::MatchStmt *>(stmt.get())) {
+    for (auto &arm : matchStmt->arms) {
+      if (arm && arm->body) {
+        arm->body = rewriteComptimeLoopJumps(std::move(arm->body), brokenFlag);
+      }
+    }
+    return stmt;
+  }
+  if (auto *tryStmt = dynamic_cast<ast::TryStmt *>(stmt.get())) {
+    tryStmt->tryBlock =
+        rewriteComptimeLoopJumps(std::move(tryStmt->tryBlock), brokenFlag);
+    for (auto &catchStmt : tryStmt->catchStmts) {
+      if (catchStmt && catchStmt->body) {
+        catchStmt->body =
+            rewriteComptimeLoopJumps(std::move(catchStmt->body), brokenFlag);
+      }
+    }
+    return stmt;
+  }
+  if (auto *comptimeIf = dynamic_cast<ast::ComptimeIfStmt *>(stmt.get())) {
+    comptimeIf->thenBranch =
+        rewriteComptimeLoopJumps(std::move(comptimeIf->thenBranch), brokenFlag);
+    if (comptimeIf->elseBranch) {
+      comptimeIf->elseBranch = rewriteComptimeLoopJumps(
+          std::move(comptimeIf->elseBranch), brokenFlag);
+    }
+    return stmt;
+  }
+  if (auto *comptimeStmt = dynamic_cast<ast::ComptimeStmt *>(stmt.get())) {
+    if (dynamic_cast<ast::ComptimeForStmt *>(comptimeStmt->stmt.get())) {
+      return stmt; // 嵌套 comptime for 的跳转作用于自身
+    }
+    comptimeStmt->stmt =
+        rewriteComptimeLoopJumps(std::move(comptimeStmt->stmt), brokenFlag);
+    return stmt;
+  }
+  // While/DoWhile/For/ComptimeFor/Defer 自成语义边界，不递归改写其内部。
+  return stmt;
+}
+
+} // namespace
+
 // 编译期 for 展开：要求 init 是常量整数变量声明，condition/update 在语义
 // 阶段可常量求值（支持 i = i + 1、i += n、i++/++i、i--/--i）。每次迭代生成
 // 一个独立块 `{ const int i = k; <克隆的循环体> }`，使嵌套 comptime if 能
@@ -4077,6 +4166,45 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
             std::make_unique<ast::Literal>(ast::Literal::Type::Integer,
                                            std::to_string(value)),
             true, false));
+  };
+  // 展开后的迭代块统一由运行时标志保护，支持循环体里的 break / continue。
+  const std::string brokenFlag =
+      "__c_hat_ct_broken_" + std::to_string(comptimeUnrollCounter_++);
+  auto makeGuardedIteration =
+      [&](std::vector<std::unique_ptr<ast::Node>> blockStatements) {
+        auto iterBlock =
+            std::make_unique<ast::CompoundStmt>(std::move(blockStatements));
+        auto cond = std::make_unique<ast::UnaryExpr>(
+            ast::UnaryExpr::Op::Not,
+            std::make_unique<ast::Identifier>(brokenFlag));
+        return std::make_unique<ast::IfStmt>(std::move(cond),
+                                             std::move(iterBlock));
+      };
+  auto makeOuterCompound =
+      [&](std::vector<std::unique_ptr<ast::Node>> iterations) {
+        std::vector<std::unique_ptr<ast::Node>> outerStatements;
+        outerStatements.push_back(std::make_unique<ast::VariableStmt>(
+            std::make_unique<ast::VariableDecl>(
+                "", false, ast::VariableKind::Var,
+                std::make_unique<ast::NamedType>("bool"), brokenFlag,
+                std::make_unique<ast::Literal>(ast::Literal::Type::Boolean,
+                                               "false"),
+                false, false)));
+        for (auto &iteration : iterations) {
+          outerStatements.push_back(std::move(iteration));
+        }
+        return std::make_unique<ast::CompoundStmt>(
+            std::move(outerStatements));
+      };
+  auto wrapLoopBody = [&](std::unique_ptr<ast::Statement> clonedBody) {
+    clonedBody = rewriteComptimeLoopJumps(std::move(clonedBody), brokenFlag);
+    std::vector<std::unique_ptr<ast::Node>> doBodyStatements;
+    doBodyStatements.push_back(std::move(clonedBody));
+    auto doBody =
+        std::make_unique<ast::CompoundStmt>(std::move(doBodyStatements));
+    return std::make_unique<ast::DoWhileStmt>(
+        std::move(doBody),
+        std::make_unique<ast::Literal>(ast::Literal::Type::Boolean, "false"));
   };
   if (forStmt->isForeach) {
     // comptime for (var i : 0..N) / comptime foreach (...)：在语义期展开常量范围。
@@ -4128,14 +4256,13 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
               *forStmt);
         return nullptr;
       }
-      blockStatements.push_back(std::move(clonedBody));
-      iterations.push_back(std::make_unique<ast::CompoundStmt>(
-          std::move(blockStatements)));
+      blockStatements.push_back(wrapLoopBody(std::move(clonedBody)));
+      iterations.push_back(makeGuardedIteration(std::move(blockStatements)));
       if (value == std::numeric_limits<long long>::max()) {
         break;
       }
     }
-    return std::make_unique<ast::CompoundStmt>(std::move(iterations));
+    return makeOuterCompound(std::move(iterations));
   }
   auto *varDecl = dynamic_cast<ast::VariableDecl *>(forStmt->init.get());
   if (!varDecl || varDecl->name.empty() || !varDecl->initializer) {
@@ -4283,9 +4410,8 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
             *forStmt);
       return nullptr;
     }
-    blockStatements.push_back(std::move(clonedBody));
-    iterations.push_back(std::make_unique<ast::CompoundStmt>(
-        std::move(blockStatements)));
+    blockStatements.push_back(wrapLoopBody(std::move(clonedBody)));
+    iterations.push_back(makeGuardedIteration(std::move(blockStatements)));
 
     long long next = current;
     if (!applyUpdate(current, next)) {
@@ -4297,7 +4423,7 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
     current = next;
   }
 
-  return std::make_unique<ast::CompoundStmt>(std::move(iterations));
+  return makeOuterCompound(std::move(iterations));
 }
 
 std::shared_ptr<types::Type>
