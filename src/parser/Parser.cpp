@@ -4048,6 +4048,19 @@ std::unique_ptr<ast::MatchArm> Parser::parseMatchArm() {
     error("Failed to parse pattern in match arm");
     return nullptr;
   }
+  // 支持 `p1 | p2 | ...` 多模式：首个模式保存在 value，其余追加到 alternatives。
+  while (match(lexer::TokenType::Bar)) {
+    if (pattern->isDefault) {
+      error("Default pattern '_' cannot be combined with '|'");
+      return nullptr;
+    }
+    auto next = parsePattern();
+    if (!next || next->isDefault || !next->value) {
+      error("Expected pattern after '|' in match arm");
+      return nullptr;
+    }
+    pattern->alternatives.push_back(std::move(next->value));
+  }
 
   std::unique_ptr<ast::Expression> guard;
   if (match(lexer::TokenType::If)) {

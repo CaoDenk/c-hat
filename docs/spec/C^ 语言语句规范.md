@@ -195,7 +195,7 @@ match 是 C^ 用来替代 `switch` 的模式匹配语句。**当前实现是语�
 
 ```
 match_statement ::= 'match' '(' expression ')' '{' match_arm* '}'
-match_arm ::= pattern ('if' expression)? '=>' (compound_statement | expression ';')
+match_arm ::= pattern ('|' pattern)* ('if' expression)? '=>' (compound_statement | expression ';')
 pattern ::= literal | identifier | '_'
 ```
 
@@ -206,7 +206,8 @@ pattern ::= literal | identifier | '_'
 - 支持整数字面量、字符串字面量、布尔/字符/null、标识符、`_`。
 - 支持守卫子句 `if condition`。
 - 分支体可以是 `{ ... }` 或一条以 `;` 结尾的表达式语句。
-- **尚未实现**：`|` 多模式、结构解构（`Point(x, y)`）、穷尽性检查、match 作为表达式返回值。
+- 支持多模式 `p1 | p2 | ...`（任一备选匹配即命中，可与守卫组合；绑定模式不能与 `|` 混用）。
+- **尚未实现**：结构解构（`Point(x, y)`）、match 作为表达式返回值（枚举 match 已做穷尽性检查）。
 
 #### 示例
 

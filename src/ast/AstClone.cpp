@@ -76,6 +76,12 @@ std::unique_ptr<Pattern> clonePattern(const Pattern *pattern,
   if (pattern->value) {
     cloned->value = cloneExprImpl(pattern->value.get(), subst);
   }
+  for (const auto &alternative : pattern->alternatives) {
+    if (alternative) {
+      cloned->alternatives.push_back(
+          cloneExprImpl(alternative.get(), subst));
+    }
+  }
   return cloned;
 }
 

@@ -345,6 +345,47 @@ TEST_CASE("Integration: match statement", "[integration][match]") {
       "    }\n"
       "    return r;\n"
       "}\n") == 2);
+
+  // 多模式 `p1 | p2 | ...`：任一备选匹配即进入分支，可与守卫组合。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var x = 20;\n"
+      "    match (x) {\n"
+      "        1 | 2 | 3 => { return 1; }\n"
+      "        10 | 20 => { return 42; }\n"
+      "        _ => { return 0; }\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "func classify(int x) -> int {\n"
+      "    match (x) {\n"
+      "        1 | 2 if x == 2 => { return 42; }\n"
+      "        _ => { return 0; }\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n"
+      "func main() -> int { return classify(2) + classify(1); }\n") == 42);
+  REQUIRE(compileAndRun(
+      "enum Color { Red, Green, Blue }\n"
+      "func main() -> int {\n"
+      "    Color c = Color.Blue;\n"
+      "    match (c) {\n"
+      "        Color.Red | Color.Green => { return 1; }\n"
+      "        Color.Blue => { return 42; }\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+  // 绑定模式不能与 `|` 混用。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var x = 1;\n"
+      "    match (x) {\n"
+      "        y | 1 => { return y; }\n"
+      "        _ => { return 0; }\n"
+      "    }\n"
+      "    return 0;\n"
+      "}\n") == -2);
 }
 
 TEST_CASE("Integration: foreach", "[integration][foreach]") {

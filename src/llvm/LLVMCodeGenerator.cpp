@@ -7983,8 +7983,9 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
   auto isAlwaysMatch = [](ast::Pattern *pattern) {
     return pattern != nullptr &&
            (pattern->isDefault ||
-            (pattern->value &&
-             dynamic_cast<ast::Identifier *>(pattern->value.get()) != nullptr));
+            (pattern->alternatives.empty() && pattern->value &&
+             dynamic_cast<ast::Identifier *>(pattern->value.get()) !=
+                 nullptr));
   };
 
   for (size_t i = 0; i < armCount; ++i) {
@@ -8000,7 +8001,7 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
 
     // 标识符模式是绑定：把匹配值存到同名临时变量，供守卫和分支体使用。
     std::string boundName;
-    if (pattern && pattern->value) {
+    if (pattern && pattern->alternatives.empty() && pattern->value) {
       if (auto *ident =
               dynamic_cast<ast::Identifier *>(pattern->value.get())) {
         boundName = ident->name;
@@ -8011,18 +8012,23 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
       }
     }
 
-    llvm::Value *cond = nullptr;
-    if (!always && pattern && pattern->value) {
-      auto patternClone = cloneExpression(pattern->value.get());
+    auto emitPatternCond = [&](const ast::Expression *patternExpr) {
+      if (!patternExpr) {
+        return static_cast<llvm::Value *>(nullptr);
+      }
+      auto patternClone = cloneExpression(patternExpr);
       llvm::Value *patternVal = generateExpression(std::move(patternClone));
+      if (!patternVal) {
+        return static_cast<llvm::Value *>(nullptr);
+      }
 
       bool isStringPattern = false;
       if (auto *literal =
-              dynamic_cast<ast::Literal *>(pattern->value.get())) {
+              dynamic_cast<const ast::Literal *>(patternExpr)) {
         isStringPattern = literal->type == ast::Literal::Type::String;
       }
 
-      if (patternVal && isStringPattern) {
+      if (isStringPattern) {
         // 字符串字面量在 codegen 里是 byte^；如果 match 值是 literalview
         // 结构体，取它的 ptr 字段再比较。
         llvm::Value *matchPtr = matchVal;
@@ -8048,16 +8054,32 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
               module()->getOrInsertFunction("strcmp", strcmpType);
           llvm::Value *cmpResult = builder()->CreateCall(
               strcmpFunc, {matchPtr, patternPtr}, "match.strcmp");
-          cond = builder()->CreateICmpEQ(
+          return builder()->CreateICmpEQ(
               cmpResult,
               llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0),
               "matchcmp");
         }
-      } else if (patternVal && patternVal->getType() == matchVal->getType()) {
+        return static_cast<llvm::Value *>(nullptr);
+      }
+      if (patternVal->getType() == matchVal->getType()) {
         if (matchVal->getType()->isIntegerTy()) {
-          cond = builder()->CreateICmpEQ(matchVal, patternVal, "matchcmp");
-        } else if (matchVal->getType()->isFloatingPointTy()) {
-          cond = builder()->CreateFCmpOEQ(matchVal, patternVal, "matchcmp");
+          return builder()->CreateICmpEQ(matchVal, patternVal, "matchcmp");
+        }
+        if (matchVal->getType()->isFloatingPointTy()) {
+          return builder()->CreateFCmpOEQ(matchVal, patternVal, "matchcmp");
+        }
+      }
+      return static_cast<llvm::Value *>(nullptr);
+    };
+
+    llvm::Value *cond = nullptr;
+    if (!always && pattern && pattern->value) {
+      cond = emitPatternCond(pattern->value.get());
+      for (const auto &alternative : pattern->alternatives) {
+        llvm::Value *altCond = emitPatternCond(alternative.get());
+        if (altCond) {
+          cond = cond ? builder()->CreateOr(cond, altCond, "matchor")
+                      : altCond;
         }
       }
     }

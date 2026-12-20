@@ -3456,28 +3456,48 @@ SemanticAnalyzer::analyzeMatchStmt(ast::MatchStmt *matchStmt) {
     matchType = analyzeExpression(matchStmt->expr.get());
   }
 
+  auto forEachPatternValue = [](ast::Pattern *pattern, auto &&fn) {
+    if (!pattern || pattern->isDefault) {
+      return;
+    }
+    if (pattern->value) {
+      fn(pattern->value.get());
+    }
+    for (auto &alternative : pattern->alternatives) {
+      if (alternative) {
+        fn(alternative.get());
+      }
+    }
+  };
+
   for (auto &arm : matchStmt->arms) {
     if (!arm) {
       continue;
     }
     symbolTable.enterScope();
 
-    if (arm->pattern && !arm->pattern->isDefault &&
-        arm->pattern->value) {
-      if (auto *ident = dynamic_cast<ast::Identifier *>(
-              arm->pattern->value.get())) {
-        if (matchType) {
-          auto binding = std::make_shared<VariableSymbol>(
-              ident->name, matchType, ast::VariableKind::Let);
-          symbolTable.addSymbol(binding);
+    if (arm->pattern && !arm->pattern->isDefault) {
+      const bool hasAlternatives = !arm->pattern->alternatives.empty();
+      forEachPatternValue(arm->pattern.get(), [&](ast::Expression *expr) {
+        if (auto *ident = dynamic_cast<ast::Identifier *>(expr)) {
+          if (hasAlternatives) {
+            error("Match binding pattern cannot be combined with '|'",
+                  *arm->pattern);
+            return;
+          }
+          if (matchType) {
+            auto binding = std::make_shared<VariableSymbol>(
+                ident->name, matchType, ast::VariableKind::Let);
+            symbolTable.addSymbol(binding);
+          }
+          return;
         }
-      } else {
-        auto patternType = analyzeExpression(arm->pattern->value.get());
+        auto patternType = analyzeExpression(expr);
         if (matchType && patternType && matchType->isPrimitive() &&
             !isTypeCompatible(matchType, patternType)) {
           error("Match pattern type mismatch", *arm->pattern);
         }
-      }
+      });
     }
 
     if (arm->guard) {
@@ -3507,24 +3527,31 @@ SemanticAnalyzer::analyzeMatchStmt(ast::MatchStmt *matchStmt) {
     }
   }
   if (enumName.empty()) {
+    bool foundEnum = false;
     for (const auto &arm : matchStmt->arms) {
-      if (!arm || !arm->pattern || arm->pattern->isDefault) {
+      if (!arm || !arm->pattern || foundEnum) {
         continue;
       }
-      if (auto *member =
-              dynamic_cast<ast::MemberExpr *>(arm->pattern->value.get())) {
-        if (auto *object =
-                dynamic_cast<ast::Identifier *>(member->object.get())) {
-          std::string patternEnumName = object->name;
-          const TypeMetadata *patternMetadata =
-              resolveEnumMetadata(patternEnumName);
-          if (patternMetadata && patternMetadata->isEnum) {
-            object->name = patternMetadata->name;
-            enumName = patternMetadata->name;
-            break;
+      forEachPatternValue(arm->pattern.get(),
+                          [&](ast::Expression *patternExpr) {
+        if (foundEnum) {
+          return;
+        }
+        if (auto *member =
+                dynamic_cast<ast::MemberExpr *>(patternExpr)) {
+          if (auto *object =
+                  dynamic_cast<ast::Identifier *>(member->object.get())) {
+            std::string patternEnumName = object->name;
+            const TypeMetadata *patternMetadata =
+                resolveEnumMetadata(patternEnumName);
+            if (patternMetadata && patternMetadata->isEnum) {
+              object->name = patternMetadata->name;
+              enumName = patternMetadata->name;
+              foundEnum = true;
+            }
           }
         }
-      }
+      });
     }
   }
   const TypeMetadata *metadata =
@@ -3541,14 +3568,17 @@ SemanticAnalyzer::analyzeMatchStmt(ast::MatchStmt *matchStmt) {
           hasDefault = true;
           continue;
         }
-        if (auto *member = dynamic_cast<ast::MemberExpr *>(
-                arm->pattern->value.get())) {
-          auto *object = dynamic_cast<ast::Identifier *>(
-              member->object.get());
-          if (object && object->name == metadata->name) {
-            covered.insert(member->member);
+        forEachPatternValue(arm->pattern.get(),
+                            [&](ast::Expression *patternExpr) {
+          if (auto *member =
+                  dynamic_cast<ast::MemberExpr *>(patternExpr)) {
+            auto *object = dynamic_cast<ast::Identifier *>(
+                member->object.get());
+            if (object && object->name == metadata->name) {
+              covered.insert(member->member);
+            }
           }
-        }
+        });
       }
       if (!hasDefault) {
         for (const auto &field : metadata->fields) {
