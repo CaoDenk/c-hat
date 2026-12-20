@@ -311,9 +311,11 @@ multiline_string ::= '"""' multiline_content '"""'
 
 ```cpp
 var name = "World";
-var message = "Hello, ${name}!";  // "Hello, World!"
-var calc = "1 + 2 = ${1 + 2}";    // "1 + 2 = 3"
+var message = $"Hello, {name}!";  // "Hello, World!"
+var calc = $"1 + 2 = {1 + 2}";    // "1 + 2 = 3"
 ```
+
+v1 中 `{{` / `}}` 表示字面量花括号；插值洞内可包含嵌套表达式和引号。
 
 #### 6.4.5 字符串字面量类型
 

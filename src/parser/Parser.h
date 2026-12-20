@@ -225,6 +225,10 @@ private:
   // 解析主表达式
   std::unique_ptr<ast::Expression> parsePrimaryExpr();
 
+  // 解析插值字符串字面量 $"..."
+  std::unique_ptr<ast::Expression>
+  parseInterpolatedString(const std::string &raw);
+
   // 解析后缀表达式
   std::unique_ptr<ast::Expression>
   parsePostfixExpr(std::unique_ptr<ast::Expression> expr);

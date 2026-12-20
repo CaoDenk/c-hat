@@ -4455,10 +4455,44 @@ LLVMCodeGenerator::generateLiteral(std::unique_ptr<ast::Literal> literal) {
   case ast::Literal::Type::Boolean:
     return llvm::ConstantInt::get(llvm::Type::getInt1Ty(context()),
                                   literal->value == "true" ? 1 : 0);
-  case ast::Literal::Type::Character:
-    return llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()),
-                                  literal->value.empty() ? 0
-                                                         : literal->value[0]);
+  case ast::Literal::Type::Character: {
+    std::string chValue = literal->value;
+    if (chValue.size() >= 2 && chValue.front() == '\'' &&
+        chValue.back() == '\'') {
+      chValue = chValue.substr(1, chValue.size() - 2);
+    }
+    unsigned char code = 0;
+    if (!chValue.empty()) {
+      if (chValue[0] == '\\' && chValue.size() >= 2) {
+        switch (chValue[1]) {
+        case 'n':
+          code = '\n';
+          break;
+        case 't':
+          code = '\t';
+          break;
+        case 'r':
+          code = '\r';
+          break;
+        case '\\':
+          code = '\\';
+          break;
+        case '\'':
+          code = '\'';
+          break;
+        case '0':
+          code = '\0';
+          break;
+        default:
+          code = static_cast<unsigned char>(chValue[1]);
+          break;
+        }
+      } else {
+        code = static_cast<unsigned char>(chValue[0]);
+      }
+    }
+    return llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), code);
+  }
   case ast::Literal::Type::Null:
     // null 必须生成空指针常量：默认分支的 i32 0 存进指针 alloca 只写 4 字节，
     // 作为实参还会被 coerceCallArgument 当成“按引用传参”包成 call.ref.tmp，
@@ -5611,9 +5645,270 @@ void LLVMCodeGenerator::registerOutDestructors(
   }
 }
 
+namespace {
+// 字符串插值运行时辅助：向缓冲追加字节，返回新的写入位置。
+// 所有辅助函数都自行限制写入 cap-1 以内，给结尾 NUL 留空间。
+llvm::Function *getOrCreateInterpAppendBytesFn(llvm::Module &M,
+                                               llvm::LLVMContext &Ctx) {
+  if (auto *existing = M.getFunction("__c_hat_interp_append_bytes")) {
+    return existing;
+  }
+  auto *ptrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *i8Ty = llvm::Type::getInt8Ty(Ctx);
+  auto *i64Ty = llvm::Type::getInt64Ty(Ctx);
+  auto *ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, i64Ty, ptrTy, i64Ty},
+                                     false);
+  auto *fn = llvm::Function::Create(
+      ft, llvm::Function::InternalLinkage, "__c_hat_interp_append_bytes", &M);
+  auto args = fn->arg_begin();
+  llvm::Value *dst = &*args++;
+  llvm::Value *cap = &*args++;
+  llvm::Value *pos = &*args++;
+  llvm::Value *src = &*args++;
+  llvm::Value *srcLen = &*args;
+
+  auto *entryBB = llvm::BasicBlock::Create(Ctx, "entry", fn);
+  auto *bodyBB = llvm::BasicBlock::Create(Ctx, "body", fn);
+  auto *loopBB = llvm::BasicBlock::Create(Ctx, "copy.loop", fn);
+  auto *endBB = llvm::BasicBlock::Create(Ctx, "copy.end", fn);
+  auto *doneBB = llvm::BasicBlock::Create(Ctx, "done", fn);
+
+  llvm::IRBuilder<> hb(entryBB);
+  auto *zero = llvm::ConstantInt::get(i64Ty, 0);
+  auto *one = llvm::ConstantInt::get(i64Ty, 1);
+  auto *capPositive = hb.CreateICmpSGT(cap, zero, "cap.pos");
+  auto *capMinusOne = hb.CreateSub(cap, one, "cap.minus1");
+  llvm::Value *limit =
+      hb.CreateSelect(capPositive, capMinusOne, zero, "limit");
+  llvm::Value *avail = hb.CreateSub(limit, pos, "avail");
+  auto *hasRoom = hb.CreateICmpSGT(avail, zero, "has.room");
+  hb.CreateCondBr(hasRoom, bodyBB, doneBB);
+
+  hb.SetInsertPoint(bodyBB);
+  auto *tooBig = hb.CreateICmpSGT(srcLen, avail, "too.big");
+  llvm::Value *copyLen = hb.CreateSelect(tooBig, avail, srcLen, "copy.len");
+  auto *hasCopy = hb.CreateICmpSGT(copyLen, zero, "has.copy");
+  hb.CreateCondBr(hasCopy, loopBB, endBB);
+
+  hb.SetInsertPoint(loopBB);
+  auto *idx = hb.CreatePHI(i64Ty, 2, "idx");
+  idx->addIncoming(zero, bodyBB);
+  auto *srcPtr = hb.CreateGEP(i8Ty, src, {idx}, "src.ptr");
+  auto *ch = hb.CreateLoad(i8Ty, srcPtr, "ch");
+  auto *dstIdx = hb.CreateAdd(pos, idx, "dst.idx");
+  auto *dstPtr = hb.CreateGEP(i8Ty, dst, {dstIdx}, "dst.ptr");
+  hb.CreateStore(ch, dstPtr);
+  auto *idxNext = hb.CreateAdd(idx, one, "idx.next");
+  idx->addIncoming(idxNext, loopBB);
+  auto *more = hb.CreateICmpSLT(idxNext, copyLen, "more");
+  hb.CreateCondBr(more, loopBB, endBB);
+
+  hb.SetInsertPoint(endBB);
+  auto *newPos = hb.CreateAdd(pos, copyLen, "new.pos");
+  hb.CreateRet(newPos);
+
+  hb.SetInsertPoint(doneBB);
+  hb.CreateRet(pos);
+  return fn;
+}
+
+// 追加 NUL 结尾的 C 字符串。
+llvm::Function *getOrCreateInterpAppendCstrFn(llvm::Module &M,
+                                              llvm::LLVMContext &Ctx) {
+  if (auto *existing = M.getFunction("__c_hat_interp_append_cstr")) {
+    return existing;
+  }
+  auto *ptrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *i8Ty = llvm::Type::getInt8Ty(Ctx);
+  auto *i64Ty = llvm::Type::getInt64Ty(Ctx);
+  auto *ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, i64Ty, ptrTy}, false);
+  auto *fn = llvm::Function::Create(
+      ft, llvm::Function::InternalLinkage, "__c_hat_interp_append_cstr", &M);
+  auto args = fn->arg_begin();
+  llvm::Value *dst = &*args++;
+  llvm::Value *cap = &*args++;
+  llvm::Value *pos = &*args++;
+  llvm::Value *src = &*args;
+
+  auto *entryBB = llvm::BasicBlock::Create(Ctx, "entry", fn);
+  auto *loopBB = llvm::BasicBlock::Create(Ctx, "loop", fn);
+  auto *bodyBB = llvm::BasicBlock::Create(Ctx, "body", fn);
+  auto *doneBB = llvm::BasicBlock::Create(Ctx, "done", fn);
+
+  llvm::IRBuilder<> hb(entryBB);
+  auto *zero = llvm::ConstantInt::get(i64Ty, 0);
+  auto *one = llvm::ConstantInt::get(i64Ty, 1);
+  auto *zeroCh = llvm::ConstantInt::get(i8Ty, 0);
+  auto *capPositive = hb.CreateICmpSGT(cap, zero, "cap.pos");
+  auto *capMinusOne = hb.CreateSub(cap, one, "cap.minus1");
+  llvm::Value *limit =
+      hb.CreateSelect(capPositive, capMinusOne, zero, "limit");
+  hb.CreateBr(loopBB);
+
+  hb.SetInsertPoint(loopBB);
+  auto *curPos = hb.CreatePHI(i64Ty, 2, "pos.phi");
+  curPos->addIncoming(pos, entryBB);
+  auto *curSrc = hb.CreatePHI(ptrTy, 2, "src.phi");
+  curSrc->addIncoming(src, entryBB);
+  auto *ch = hb.CreateLoad(i8Ty, curSrc, "ch");
+  auto *notNul = hb.CreateICmpNE(ch, zeroCh, "not.nul");
+  auto *hasRoom = hb.CreateICmpSLT(curPos, limit, "room");
+  auto *canCopy = hb.CreateAnd(notNul, hasRoom, "can.copy");
+  hb.CreateCondBr(canCopy, bodyBB, doneBB);
+
+  hb.SetInsertPoint(bodyBB);
+  auto *dstPtr = hb.CreateGEP(i8Ty, dst, {curPos}, "dst.ptr");
+  hb.CreateStore(ch, dstPtr);
+  auto *posNext = hb.CreateAdd(curPos, one, "pos.next");
+  auto *srcNext = hb.CreateGEP(i8Ty, curSrc, {one}, "src.next");
+  curPos->addIncoming(posNext, bodyBB);
+  curSrc->addIncoming(srcNext, bodyBB);
+  hb.CreateBr(loopBB);
+
+  hb.SetInsertPoint(doneBB);
+  hb.CreateRet(curPos);
+  return fn;
+}
+
+// 追加有符号/无符号 64 位整数十进制表示。
+llvm::Function *getOrCreateInterpAppendIntFn(llvm::Module &M,
+                                             llvm::LLVMContext &Ctx,
+                                             bool isSigned) {
+  const char *name = isSigned ? "__c_hat_interp_append_i64"
+                              : "__c_hat_interp_append_u64";
+  if (auto *existing = M.getFunction(name)) {
+    return existing;
+  }
+  auto *ptrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *i8Ty = llvm::Type::getInt8Ty(Ctx);
+  auto *i32Ty = llvm::Type::getInt32Ty(Ctx);
+  auto *i64Ty = llvm::Type::getInt64Ty(Ctx);
+  auto *ft = llvm::FunctionType::get(i64Ty, {ptrTy, i64Ty, i64Ty, i64Ty}, false);
+  auto *fn = llvm::Function::Create(ft, llvm::Function::InternalLinkage, name,
+                                    &M);
+  auto args = fn->arg_begin();
+  llvm::Value *dst = &*args++;
+  llvm::Value *cap = &*args++;
+  llvm::Value *pos = &*args++;
+  llvm::Value *value = &*args;
+
+  auto *entryBB = llvm::BasicBlock::Create(Ctx, "entry", fn);
+  auto *zeroBB = llvm::BasicBlock::Create(Ctx, "zero", fn);
+  auto *digitsLoopBB = llvm::BasicBlock::Create(Ctx, "digits.loop", fn);
+  auto *afterDigitsBB = llvm::BasicBlock::Create(Ctx, "digits.done", fn);
+  auto *signBB = llvm::BasicBlock::Create(Ctx, "sign", fn);
+  auto *copyPrepBB = llvm::BasicBlock::Create(Ctx, "copy.prep", fn);
+  auto *copyLoopBB = llvm::BasicBlock::Create(Ctx, "copy.loop", fn);
+  auto *copyBodyBB = llvm::BasicBlock::Create(Ctx, "copy.body", fn);
+  auto *copyDoneBB = llvm::BasicBlock::Create(Ctx, "copy.done", fn);
+
+  llvm::IRBuilder<> hb(entryBB);
+  auto *zero = llvm::ConstantInt::get(i64Ty, 0);
+  auto *one = llvm::ConstantInt::get(i64Ty, 1);
+  auto *ten = llvm::ConstantInt::get(i64Ty, 10);
+  auto *digitCharBase = llvm::ConstantInt::get(i64Ty, static_cast<uint64_t>('0'));
+  // tmp[24] 足够容纳 64 位整数的最长十进制表示（含符号）。
+  auto *tmpTy = llvm::ArrayType::get(i8Ty, 24);
+  auto *tmpAlloca = hb.CreateAlloca(tmpTy, nullptr, "digits.tmp");
+  auto *zero32 = llvm::ConstantInt::get(i32Ty, 0);
+  llvm::Value *isNeg = llvm::ConstantInt::getFalse(Ctx);
+  llvm::Value *absValue = value;
+  if (isSigned) {
+    auto *negCmp = hb.CreateICmpSLT(value, zero, "is.neg");
+    auto *negValue = hb.CreateSub(zero, value, "neg.value");
+    absValue = hb.CreateSelect(negCmp, negValue, value, "abs.value");
+    isNeg = negCmp;
+  }
+  auto *isZero = hb.CreateICmpEQ(absValue, zero, "is.zero");
+  hb.CreateCondBr(isZero, zeroBB, digitsLoopBB);
+
+  hb.SetInsertPoint(zeroBB);
+  auto *zeroPtr =
+      hb.CreateGEP(tmpTy, tmpAlloca, {zero32, zero32}, "zero.slot");
+  hb.CreateStore(llvm::ConstantInt::get(i8Ty, static_cast<uint64_t>('0')),
+                 zeroPtr);
+  hb.CreateBr(afterDigitsBB);
+
+  hb.SetInsertPoint(digitsLoopBB);
+  auto *curAbs = hb.CreatePHI(i64Ty, 2, "cur.abs");
+  curAbs->addIncoming(absValue, entryBB);
+  auto *count = hb.CreatePHI(i64Ty, 2, "count");
+  count->addIncoming(zero, entryBB);
+  auto *digit = hb.CreateURem(curAbs, ten, "digit");
+  auto *nextAbs = hb.CreateUDiv(curAbs, ten, "next.abs");
+  auto *ch64 = hb.CreateAdd(digit, digitCharBase, "digit.ch64");
+  auto *ch = hb.CreateIntCast(ch64, i8Ty, false, "digit.ch");
+  auto *count32 = hb.CreateIntCast(count, i32Ty, false, "count32");
+  auto *slot = hb.CreateGEP(tmpTy, tmpAlloca, {zero32, count32}, "slot");
+  hb.CreateStore(ch, slot);
+  auto *countNext = hb.CreateAdd(count, one, "count.next");
+  auto *digitsDone = hb.CreateICmpEQ(nextAbs, zero, "digits.done");
+  curAbs->addIncoming(nextAbs, digitsLoopBB);
+  count->addIncoming(countNext, digitsLoopBB);
+  hb.CreateCondBr(digitsDone, afterDigitsBB, digitsLoopBB);
+
+  hb.SetInsertPoint(afterDigitsBB);
+  auto *finalCount = hb.CreatePHI(i64Ty, 2, "final.count");
+  finalCount->addIncoming(one, zeroBB);
+  finalCount->addIncoming(countNext, digitsLoopBB);
+  auto *capPositive = hb.CreateICmpSGT(cap, zero, "cap.pos");
+  auto *capMinusOne = hb.CreateSub(cap, one, "cap.minus1");
+  llvm::Value *limit =
+      hb.CreateSelect(capPositive, capMinusOne, zero, "limit");
+  auto *needSign = hb.CreateAnd(isNeg, hb.CreateICmpSLT(pos, limit), "need.sign");
+  hb.CreateCondBr(needSign, signBB, copyPrepBB);
+
+  hb.SetInsertPoint(signBB);
+  auto *signPtr = hb.CreateGEP(i8Ty, dst, {pos}, "sign.ptr");
+  hb.CreateStore(
+      llvm::ConstantInt::get(i8Ty, static_cast<uint64_t>('-')), signPtr);
+  auto *posAfterSign = hb.CreateAdd(pos, one, "pos.sign");
+  hb.CreateBr(copyPrepBB);
+
+  hb.SetInsertPoint(copyPrepBB);
+  auto *startPos = hb.CreatePHI(i64Ty, 2, "start.pos");
+  startPos->addIncoming(pos, afterDigitsBB);
+  startPos->addIncoming(posAfterSign, signBB);
+  hb.CreateBr(copyLoopBB);
+
+  hb.SetInsertPoint(copyLoopBB);
+  auto *outIdx = hb.CreatePHI(i64Ty, 2, "out.idx");
+  outIdx->addIncoming(zero, copyPrepBB);
+  auto *writePos = hb.CreatePHI(i64Ty, 2, "write.pos");
+  writePos->addIncoming(startPos, copyPrepBB);
+  auto *stillDigits = hb.CreateICmpSLT(outIdx, finalCount, "still.digits");
+  auto *room = hb.CreateICmpSLT(writePos, limit, "room");
+  auto *canCopy = hb.CreateAnd(stillDigits, room, "can.copy");
+  hb.CreateCondBr(canCopy, copyBodyBB, copyDoneBB);
+
+  hb.SetInsertPoint(copyBodyBB);
+  auto *digitIdx = hb.CreateSub(finalCount, one, "digit.idx.base");
+  digitIdx = hb.CreateSub(digitIdx, outIdx, "digit.idx");
+  auto *digitIdx32 = hb.CreateIntCast(digitIdx, i32Ty, false, "digit.idx32");
+  auto *digitSlot =
+      hb.CreateGEP(tmpTy, tmpAlloca, {zero32, digitIdx32}, "digit.slot");
+  auto *digitByte = hb.CreateLoad(i8Ty, digitSlot, "digit.byte");
+  auto *outPtr = hb.CreateGEP(i8Ty, dst, {writePos}, "out.ptr");
+  hb.CreateStore(digitByte, outPtr);
+  auto *outIdxNext = hb.CreateAdd(outIdx, one, "out.idx.next");
+  auto *writePosNext = hb.CreateAdd(writePos, one, "write.pos.next");
+  outIdx->addIncoming(outIdxNext, copyBodyBB);
+  writePos->addIncoming(writePosNext, copyBodyBB);
+  hb.CreateBr(copyLoopBB);
+
+  hb.SetInsertPoint(copyDoneBB);
+  hb.CreateRet(writePos);
+  return fn;
+}
+} // namespace
+
 // 生成调用表达式
 llvm::Value *
 LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
+  if (auto *ident = dynamic_cast<ast::Identifier *>(callExpr->callee.get());
+      ident && ident->name == "__c_hat_interp") {
+    return generateInterpolationExpr(callExpr.get());
+  }
   std::vector<std::string> outArgNames(callExpr->args.size());
   for (size_t i = 0; i < callExpr->args.size(); ++i) {
     if (auto *unary =
@@ -6042,6 +6337,193 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
 }
 
 // 生成成员表达式
+llvm::Value *LLVMCodeGenerator::generateInterpolationExpr(
+    ast::CallExpr *callExpr) {
+  llvm::LLVMContext &ctx = context();
+  auto *i8Ty = llvm::Type::getInt8Ty(ctx);
+  auto *i64Ty = llvm::Type::getInt64Ty(ctx);
+  auto *i32Ty = llvm::Type::getInt32Ty(ctx);
+  constexpr int64_t kInterpCapacity = 1024;
+  auto *bufArrayTy = llvm::ArrayType::get(i8Ty, kInterpCapacity);
+  llvm::AllocaInst *bufAlloca =
+      createEntryAlloca(bufArrayTy, "interp.buf");
+  auto *zero32 = llvm::ConstantInt::get(i32Ty, 0);
+  llvm::Value *buf = builder()->CreateInBoundsGEP(
+      bufArrayTy, bufAlloca, {zero32, zero32}, "interp.buf.ptr");
+  llvm::Value *capVal = llvm::ConstantInt::get(i64Ty, kInterpCapacity);
+  llvm::Value *pos = llvm::ConstantInt::get(i64Ty, 0);
+
+  auto *appendBytesFn =
+      getOrCreateInterpAppendBytesFn(*module(), ctx);
+  auto *appendCstrFn = getOrCreateInterpAppendCstrFn(*module(), ctx);
+
+  auto makeGlobalCstr = [&](const std::string &text) -> llvm::Value * {
+    llvm::Constant *constant =
+        llvm::ConstantDataArray::getString(ctx, text, true);
+    auto *global = new llvm::GlobalVariable(
+        *module(), constant->getType(), true,
+        llvm::GlobalValue::PrivateLinkage, constant, ".interp.lit");
+    llvm::Value *indices[] = {zero32, zero32};
+    return builder()->CreateInBoundsGEP(
+        constant->getType(), global,
+        llvm::ArrayRef<llvm::Value *>(indices, 2));
+  };
+
+  for (auto &arg : callExpr->args) {
+    auto semanticType = getExpressionSemanticType(arg.get());
+    auto baseType =
+        semanticType ? types::unwrapReadonly(semanticType) : nullptr;
+    if (!baseType) {
+      error("Missing semantic type in string interpolation argument",
+            arg.get());
+      return nullptr;
+    }
+    llvm::Value *argVal = generateExpression(std::move(arg));
+    if (!argVal) {
+      error("Failed to generate string interpolation argument");
+      return nullptr;
+    }
+
+    if (std::dynamic_pointer_cast<types::LiteralViewType>(baseType)) {
+      if (!argVal->getType()->isPointerTy()) {
+        error("String literal interpolation argument is not a pointer");
+        return nullptr;
+      }
+      pos = builder()->CreateCall(appendCstrFn,
+                                  {buf, capVal, pos, argVal}, "interp.pos");
+      continue;
+    }
+
+    if (auto *sliceType =
+            dynamic_cast<types::SliceType *>(baseType.get())) {
+      auto elem = types::unwrapReadonly(sliceType->getElementType());
+      auto *prim = dynamic_cast<types::PrimitiveType *>(elem.get());
+      if (!prim || prim->getKind() != types::PrimitiveType::Kind::Byte) {
+        error("String interpolation only supports byte slices");
+        return nullptr;
+      }
+      if (argVal->getType()->isStructTy() &&
+          argVal->getType()->getStructNumElements() == 2) {
+        llvm::Value *ptrVal =
+            builder()->CreateExtractValue(argVal, {0}, "interp.slice.ptr");
+        llvm::Value *lenVal =
+            builder()->CreateExtractValue(argVal, {1}, "interp.slice.len");
+        if (!lenVal->getType()->isIntegerTy(64)) {
+          lenVal = builder()->CreateIntCast(lenVal, i64Ty, false,
+                                            "interp.slice.len64");
+        }
+        pos = builder()->CreateCall(
+            appendBytesFn, {buf, capVal, pos, ptrVal, lenVal},
+            "interp.pos");
+      } else if (argVal->getType()->isPointerTy()) {
+        pos = builder()->CreateCall(appendCstrFn,
+                                    {buf, capVal, pos, argVal}, "interp.pos");
+      } else {
+        error("Unsupported byte slice representation in interpolation");
+        return nullptr;
+      }
+      continue;
+    }
+
+    if (dynamic_cast<types::PointerType *>(baseType.get())) {
+      if (!argVal->getType()->isPointerTy()) {
+        error("Byte pointer interpolation argument is not a pointer");
+        return nullptr;
+      }
+      pos = builder()->CreateCall(appendCstrFn,
+                                  {buf, capVal, pos, argVal}, "interp.pos");
+      continue;
+    }
+
+    auto *prim = dynamic_cast<types::PrimitiveType *>(baseType.get());
+    if (!prim) {
+      error("Unsupported type in string interpolation: " + baseType->toString());
+      return nullptr;
+    }
+    switch (prim->getKind()) {
+    case types::PrimitiveType::Kind::Bool: {
+      llvm::Value *boolVal = argVal;
+      if (!boolVal->getType()->isIntegerTy(1)) {
+        boolVal = builder()->CreateICmpNE(
+            boolVal, llvm::ConstantInt::get(boolVal->getType(), 0),
+            "interp.bool");
+      }
+      llvm::Value *truePtr = makeGlobalCstr("true");
+      llvm::Value *falsePtr = makeGlobalCstr("false");
+      llvm::Value *selPtr =
+          builder()->CreateSelect(boolVal, truePtr, falsePtr, "interp.bool.ptr");
+      llvm::Value *selLen = builder()->CreateSelect(
+          boolVal, llvm::ConstantInt::get(i64Ty, 4),
+          llvm::ConstantInt::get(i64Ty, 5), "interp.bool.len");
+      pos = builder()->CreateCall(
+          appendBytesFn, {buf, capVal, pos, selPtr, selLen}, "interp.pos");
+      break;
+    }
+    case types::PrimitiveType::Kind::Char: {
+      llvm::Value *charVal = argVal;
+      if (!charVal->getType()->isIntegerTy(8)) {
+        charVal = builder()->CreateIntCast(charVal, i8Ty, false,
+                                           "interp.char");
+      }
+      llvm::AllocaInst *charSlot =
+          createEntryAlloca(i8Ty, "interp.char.slot");
+      builder()->CreateStore(charVal, charSlot);
+      pos = builder()->CreateCall(
+          appendBytesFn,
+          {buf, capVal, pos, static_cast<llvm::Value *>(charSlot),
+           llvm::ConstantInt::get(i64Ty, 1)},
+          "interp.pos");
+      break;
+    }
+    case types::PrimitiveType::Kind::Byte:
+    case types::PrimitiveType::Kind::SByte:
+    case types::PrimitiveType::Kind::Short:
+    case types::PrimitiveType::Kind::UShort:
+    case types::PrimitiveType::Kind::Int:
+    case types::PrimitiveType::Kind::UInt:
+    case types::PrimitiveType::Kind::Long:
+    case types::PrimitiveType::Kind::ULong: {
+      bool isUnsigned =
+          prim->getKind() == types::PrimitiveType::Kind::Byte ||
+          prim->getKind() == types::PrimitiveType::Kind::UShort ||
+          prim->getKind() == types::PrimitiveType::Kind::UInt ||
+          prim->getKind() == types::PrimitiveType::Kind::ULong;
+      llvm::Value *intVal = argVal;
+      if (!intVal->getType()->isIntegerTy()) {
+        error("Integer interpolation argument is not an integer value");
+        return nullptr;
+      }
+      auto *intTy = llvm::cast<llvm::IntegerType>(intVal->getType());
+      if (intTy->getBitWidth() < 64) {
+        intVal = builder()->CreateIntCast(intVal, i64Ty, !isUnsigned,
+                                          "interp.int64");
+      } else if (intTy->getBitWidth() > 64) {
+        intVal = builder()->CreateTrunc(intVal, i64Ty, "interp.int64");
+      }
+      auto *appendIntFn =
+          getOrCreateInterpAppendIntFn(*module(), ctx, !isUnsigned);
+      pos = builder()->CreateCall(
+          appendIntFn, {buf, capVal, pos, intVal}, "interp.pos");
+      break;
+    }
+    default:
+      error("Unsupported primitive type in string interpolation: " +
+            prim->toString());
+      return nullptr;
+    }
+  }
+
+  llvm::Value *nulPtr =
+      builder()->CreateGEP(i8Ty, buf, {pos}, "interp.nul.ptr");
+  builder()->CreateStore(llvm::ConstantInt::get(i8Ty, 0), nulPtr);
+
+  llvm::StructType *sliceTy = getOrCreateSliceType(i8Ty);
+  llvm::Value *slice = llvm::UndefValue::get(sliceTy);
+  slice = builder()->CreateInsertValue(slice, buf, {0}, "interp.slice");
+  slice = builder()->CreateInsertValue(slice, pos, {1}, "interp.slice");
+  return slice;
+}
+
 llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     std::unique_ptr<ast::MemberExpr> memberExpr) {
   if (!memberExpr->resolvedGlobalName.empty()) {

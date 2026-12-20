@@ -288,7 +288,7 @@ delete arr;
 
 ### 2.15 `as` / 字符串插值
 
-- `$"Hello {name}"`：语法糖，编译器只负责解析和 lowering；实际格式化/拼接由标准库插值 API 完成，不在编译器内硬编码格式化规则
+- `$"Hello {name}"`：语法糖，编译器负责解析和 lowering；最终目标是实际格式化/拼接由标准库插值 API 完成。当前 v1 experimental 实现先采用编译器内建 lowering：支持整数/`char`/`bool`/`literalview`/`byte![]`/`byte^`，`{{`/`}}` 转义，结果为 `byte![]` 切片（栈上 1024 字节缓冲，浮点暂不支持，`std.text` Handler 协议待接入）
 - `x as T`：设计为 checked conversion，失败时走错误处理；位级转换应使用单独的 `unsafe cast`/`bitcast`，不要混用 `as`
 - `self~`：移动接收者 v1 experimental 已实现（消费调用方普通变量并关闭其析构 flag；方法内可从 self~ 转发到 self~）
 - 以上三项在 v1 先标记为 experimental，不进入稳定 canonical form
@@ -328,9 +328,9 @@ delete arr;
    - 失败时走 nullable/Result 错误处理。
    - 位级转换使用单独的 `unsafe cast`/`bitcast`。
 
-8. **字符串插值 lowering 到标准库协议，v1 experimental。**
-   - 默认实现由 `std.text` 提供。
-   - 自定义标准库可实现自己的插值协议。
+8. **字符串插值 v1 experimental。**
+   - 当前实现：编译器 lowering 到内建调用，返回 `byte![]`（栈上 1024 字节缓冲），支持整数/`char`/`bool`/`literalview`/`byte![]`/`byte^`，浮点暂不支持。
+   - 目标协议由 `std.text` 提供；自定义标准库可实现自己的插值协议（Handler 协议尚未接入）。
 
 9. **`self~` v1 experimental。**
    - 语法保留，不进入稳定语义。

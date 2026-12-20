@@ -433,7 +433,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 81 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块，共 240 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 92 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值，共 315 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 
@@ -448,7 +448,7 @@ extern "C" {
 | `case x => ...` / `default => ...` | 改为 `x => ...` / `_ => ...` |
 | `for (var x in xs)` / `for (var x : xs)` | 改为 `foreach (var x : xs)` |
 | 数组字面量 `{1, 2, 3}` | 改为 `[1, 2, 3]` |
-| `$"Hello {name}"` 字符串插值 | 尚未实现 |
+| `$"Hello {name}"` 字符串插值 | v1 experimental 已实现：支持整数/char/bool/`literalview`/`byte![]`/`byte^`，`{{`/`}}` 转义，洞内支持嵌套表达式与引号；结果类型为 `byte![]`，栈上 1024 字节缓冲（当前函数帧内有效）；浮点暂不支持；`std.text` Handler 协议尚未接入 |
 | `x as T` 安全转换 | 尚未实现 |
 | `self~` 移动接收者 | v1 已实现（experimental：消费调用方变量并关闭其析构 flag，方法内可从 self~ 转发到 self~） |
 | `obj.@[field]` | 当前文档/实现使用 `obj.[field]` |

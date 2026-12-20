@@ -14,6 +14,7 @@
 #include "../types/TupleType.h"
 #include "../types/UnionType.h"
 #include "../types/PointerType.h"
+#include "../types/PrimitiveType.h"
 #include "../types/ReferenceType.h"
 #include "ModuleSymbol.h"
 #include "ClassSymbol.h"
@@ -5107,6 +5108,78 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
         return analyzeCallExpr(callExpr);
       }
     }
+  }
+
+  // printf 风格的字符串插值内建调用：$"..." 在 parser 里 lowered 为
+  // __c_hat_interp(chunk, expr, chunk, ...)。这里分析每个实参并校验其
+  // 可格式化类型；v1 返回只读 byte 切片 byte![]。
+  if (auto *identifier =
+          dynamic_cast<ast::Identifier *>(callExpr->callee.get());
+      identifier && identifier->name == "__c_hat_interp") {
+    if (callExpr->args.empty()) {
+      error("Empty interpolation expression");
+      return nullptr;
+    }
+    for (auto &arg : callExpr->args) {
+      auto argType = analyzeExpression(arg.get());
+      if (!argType) {
+        error("Invalid argument type in string interpolation", *arg);
+        return nullptr;
+      }
+      auto base = types::unwrapReadonly(argType);
+      if (std::dynamic_pointer_cast<types::LiteralViewType>(base)) {
+        continue;
+      }
+      if (auto *slice = dynamic_cast<types::SliceType *>(base.get())) {
+        auto elem = types::unwrapReadonly(slice->getElementType());
+        if (auto *prim = dynamic_cast<types::PrimitiveType *>(elem.get());
+            prim && prim->getKind() == types::PrimitiveType::Kind::Byte) {
+          continue;
+        }
+        error("String interpolation only supports byte slices", *arg);
+        return nullptr;
+      }
+      if (auto *ptr = dynamic_cast<types::PointerType *>(base.get())) {
+        auto pointee = types::unwrapReadonly(ptr->getPointeeType());
+        if (auto *prim = dynamic_cast<types::PrimitiveType *>(pointee.get());
+            prim && prim->getKind() == types::PrimitiveType::Kind::Byte) {
+          continue;
+        }
+        error("String interpolation only supports byte pointers", *arg);
+        return nullptr;
+      }
+      if (auto *prim = dynamic_cast<types::PrimitiveType *>(base.get())) {
+        switch (prim->getKind()) {
+        case types::PrimitiveType::Kind::Bool:
+        case types::PrimitiveType::Kind::Byte:
+        case types::PrimitiveType::Kind::SByte:
+        case types::PrimitiveType::Kind::Short:
+        case types::PrimitiveType::Kind::UShort:
+        case types::PrimitiveType::Kind::Int:
+        case types::PrimitiveType::Kind::UInt:
+        case types::PrimitiveType::Kind::Long:
+        case types::PrimitiveType::Kind::ULong:
+        case types::PrimitiveType::Kind::Char:
+          continue;
+        case types::PrimitiveType::Kind::Float:
+        case types::PrimitiveType::Kind::Double:
+        case types::PrimitiveType::Kind::Fp16:
+        case types::PrimitiveType::Kind::Bf16:
+          error("String interpolation does not support floating-point values yet",
+                *arg);
+          return nullptr;
+        default:
+          break;
+        }
+      }
+      error("Unsupported type in string interpolation: " + base->toString(),
+            *arg);
+      return nullptr;
+    }
+    auto byteType = types::TypeFactory::getPrimitiveType(
+        types::PrimitiveType::Kind::Byte);
+    return std::make_shared<types::SliceType>(
+        types::TypeFactory::getReadonlyType(byteType));
   }
 
   // 分析参数类型。等待 out 解析的 &late 参数先不触发读取检查。

@@ -100,6 +100,7 @@ enum class TokenType {
   FloatingLiteral,
   CharacterLiteral,
   StringLiteral,
+  InterpolatedString,
   BooleanLiteral,
 
   // 操作符

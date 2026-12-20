@@ -66,6 +66,9 @@ private:
   // 处理字符串字面量
   std::optional<Token> processString();
 
+  // 处理插值字符串字面量 $"..."
+  std::optional<Token> processInterpolatedString();
+
   // 处理注释
   std::optional<Token> processComment();
 

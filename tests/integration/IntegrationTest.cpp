@@ -3518,3 +3518,52 @@ TEST_CASE("Integration: runtime bounds abort", "[integration][bounds]") {
       "}\n");
 }
 #endif
+
+TEST_CASE("Integration: string interpolation basic",
+          "[integration][string][interpolation]") {
+  const std::string stdlibDir =
+      std::string(C_HAT_SOURCE_DIR) + "/stdlib";
+  REQUIRE(compileAndRunWithModules(
+      "import std.string;\n"
+      "func main() -> int {\n"
+      "    var s = $\"Hello {42} {-7} {true} {false} {'A'} {{ok}}\";\n"
+      "    if (!equal(s, \"Hello 42 -7 true false A {ok}\")) { return 1; }\n"
+      "    if (!equal($\"calc {(1 + 2) * 3}\", \"calc 9\")) { return 2; }\n"
+      "    long big = 1000000;\n"
+      "    big = big * 1234567;\n"
+      "    big = 0 - big;\n"
+      "    if (!equal($\"n={big}\", \"n=-1234567000000\")) { return 3; }\n"
+      "    if (!equal($\"s={\"xy\"}!\", \"s=xy!\")) { return 4; }\n"
+      "    return 42;\n"
+      "}\n",
+      stdlibDir) == 42);
+}
+
+TEST_CASE("Integration: string interpolation byte slice",
+          "[integration][string][interpolation]") {
+  const std::string stdlibDir =
+      std::string(C_HAT_SOURCE_DIR) + "/stdlib";
+  REQUIRE(compileAndRunWithModules(
+      "import std.string;\n"
+      "func greet(byte![] name, int n) -> int {\n"
+      "    var msg = $\"Hello {name}! n={n}\";\n"
+      "    if (!equal(msg, \"Hello C^! n=42\")) { return 1; }\n"
+      "    if (length(msg) != 14) { return 2; }\n"
+      "    if (msg.len != 14) { return 3; }\n"
+      "    return 42;\n"
+      "}\n"
+      "func main() -> int { return greet(\"C^\", 42); }\n",
+      stdlibDir) == 42);
+}
+
+TEST_CASE("Integration: string interpolation rejects unsupported float",
+          "[integration][string][interpolation]") {
+  const std::string stdlibDir =
+      std::string(C_HAT_SOURCE_DIR) + "/stdlib";
+  REQUIRE(compileAndRunWithModules(
+      "func main() -> int {\n"
+      "    var s = $\"{1.5}\";\n"
+      "    return 0;\n"
+      "}\n",
+      stdlibDir) == -2);
+}

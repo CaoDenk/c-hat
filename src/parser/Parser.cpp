@@ -2828,6 +2828,11 @@ std::unique_ptr<ast::Expression> Parser::parsePrimaryExpr() {
   } else if (match(lexer::TokenType::StringLiteral)) {
     std::string value = previousToken->getValue();
     expr = std::make_unique<ast::Literal>(ast::Literal::Type::String, value);
+  } else if (match(lexer::TokenType::InterpolatedString)) {
+    expr = parseInterpolatedString(previousToken->getValue());
+    if (!expr) {
+      return nullptr;
+    }
   } else if (match(lexer::TokenType::True)) {
     expr = std::make_unique<ast::Literal>(ast::Literal::Type::Boolean, "true");
   } else if (match(lexer::TokenType::False)) {
@@ -2892,6 +2897,120 @@ std::unique_ptr<ast::Expression> Parser::parsePrimaryExpr() {
   }
 
   return parsePostfixExpr(std::move(expr));
+}
+
+// 解析插值字符串字面量 $"..."
+std::unique_ptr<ast::Expression>
+Parser::parseInterpolatedString(const std::string &raw) {
+  if (raw.size() < 3 || raw[0] != '$' || raw[1] != '"' || raw.back() != '"') {
+    error("Invalid interpolated string literal");
+    return nullptr;
+  }
+  std::string interior = raw.substr(2, raw.size() - 3);
+  std::vector<std::unique_ptr<ast::Expression>> args;
+  std::string chunk;
+
+  auto flushChunk = [&]() {
+    if (!chunk.empty()) {
+      args.push_back(std::make_unique<ast::Literal>(
+          ast::Literal::Type::String, "\"" + chunk + "\""));
+      chunk.clear();
+    }
+  };
+
+  size_t i = 0;
+  while (i < interior.size()) {
+    char c = interior[i];
+    if (c == '\\') {
+      chunk += c;
+      ++i;
+      if (i < interior.size()) {
+        chunk += interior[i];
+        ++i;
+      }
+      continue;
+    }
+    if (c == '{' && i + 1 < interior.size() && interior[i + 1] == '{') {
+      chunk += '{';
+      i += 2;
+      continue;
+    }
+    if (c == '}' && i + 1 < interior.size() && interior[i + 1] == '}') {
+      chunk += '}';
+      i += 2;
+      continue;
+    }
+    if (c == '{') {
+      size_t start = i + 1;
+      size_t j = start;
+      int depth = 1;
+      while (j < interior.size() && depth > 0) {
+        char h = interior[j];
+        if (h == '"' || h == '\'') {
+          char quote = h;
+          ++j;
+          while (j < interior.size()) {
+            if (interior[j] == '\\') {
+              j += 2;
+              continue;
+            }
+            if (interior[j] == quote) {
+              ++j;
+              break;
+            }
+            ++j;
+          }
+          continue;
+        }
+        if (h == '{') {
+          ++depth;
+        } else if (h == '}') {
+          --depth;
+          if (depth == 0) {
+            break;
+          }
+        }
+        ++j;
+      }
+      if (depth != 0) {
+        error("Unterminated interpolation hole");
+        return nullptr;
+      }
+      std::string exprSrc = interior.substr(start, j - start);
+      size_t first = exprSrc.find_first_not_of(" \t\r\n");
+      size_t last = exprSrc.find_last_not_of(" \t\r\n");
+      if (first == std::string::npos) {
+        error("Empty interpolation hole");
+        return nullptr;
+      }
+      exprSrc = exprSrc.substr(first, last - first + 1);
+      flushChunk();
+      Parser subParser(exprSrc);
+      auto expr = subParser.parseExpression();
+      if (!expr) {
+        error("Invalid expression in interpolation hole: " + exprSrc);
+        return nullptr;
+      }
+      args.push_back(std::move(expr));
+      i = j + 1;
+      continue;
+    }
+    chunk += c;
+    ++i;
+  }
+  flushChunk();
+
+  if (args.empty()) {
+    return std::make_unique<ast::Literal>(ast::Literal::Type::String, "\"\"");
+  }
+  if (args.size() == 1) {
+    if (auto *lit = dynamic_cast<ast::Literal *>(args[0].get());
+        lit && lit->type == ast::Literal::Type::String) {
+      return std::move(args[0]);
+    }
+  }
+  return std::make_unique<ast::CallExpr>(
+      std::make_unique<ast::Identifier>("__c_hat_interp"), std::move(args));
 }
 
 // 解析后缀表达式

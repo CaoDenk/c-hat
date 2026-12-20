@@ -361,6 +361,9 @@ std::string Token::toString() const {
   case TokenType::StringLiteral:
     typeStr = "StringLiteral";
     break;
+  case TokenType::InterpolatedString:
+    typeStr = "InterpolatedString";
+    break;
   case TokenType::BooleanLiteral:
     typeStr = "BooleanLiteral";
     break;
@@ -591,6 +594,11 @@ std::optional<Token> Lexer::nextToken() {
     return processString();
   }
 
+  // 处理插值字符串字面量 $"..."
+  if (c == '$' && peekChar() == '"') {
+    return processInterpolatedString();
+  }
+
   // 处理注释
   if (c == '/') {
     return processComment();
@@ -812,6 +820,139 @@ std::optional<Token> Lexer::processString() {
     // 错误：未闭合的字符串字面量
     return std::nullopt;
   }
+}
+
+// 处理插值字符串字面量 $"..."
+std::optional<Token> Lexer::processInterpolatedString() {
+  int startLine = line;
+  int startColumn = column;
+  std::string literal = "$";
+  advance(); // 消费 '$'
+  column++;
+  literal += '"';
+  advance(); // 消费 '"'
+  column++;
+
+  int depth = 0;
+  while (!isEOF()) {
+    char c = currentChar();
+    if (depth == 0) {
+      if (c == '"') {
+        literal += '"';
+        advance();
+        column++;
+        return Token(TokenType::InterpolatedString, literal, startLine,
+                     startColumn);
+      }
+      if (c == '\\') {
+        literal += c;
+        advance();
+        column++;
+        if (!isEOF()) {
+          if (currentChar() == '\n') {
+            line++;
+            column = 1;
+          } else {
+            column++;
+          }
+          literal += currentChar();
+          advance();
+        }
+        continue;
+      }
+      if (c == '{') {
+        if (peekChar() == '{') {
+          literal += "{{";
+          advance(2);
+          column += 2;
+          continue;
+        }
+        depth = 1;
+        literal += c;
+        advance();
+        column++;
+        continue;
+      }
+      if (c == '}') {
+        if (peekChar() == '}') {
+          literal += "}}";
+          advance(2);
+          column += 2;
+          continue;
+        }
+        literal += c;
+        advance();
+        column++;
+        continue;
+      }
+    } else {
+      // 洞内跳过嵌套字符串/字符字面量，避免其中的引号或花括号干扰配对。
+      if (c == '"' || c == '\'') {
+        char quote = c;
+        literal += c;
+        advance();
+        column++;
+        while (!isEOF() && currentChar() != quote) {
+          char inner = currentChar();
+          if (inner == '\\') {
+            literal += inner;
+            advance();
+            column++;
+            if (!isEOF()) {
+              if (currentChar() == '\n') {
+                line++;
+                column = 1;
+              } else {
+                column++;
+              }
+              literal += currentChar();
+              advance();
+            }
+          } else {
+            if (inner == '\n') {
+              line++;
+              column = 1;
+            } else {
+              column++;
+            }
+            literal += inner;
+            advance();
+          }
+        }
+        if (!isEOF() && currentChar() == quote) {
+          literal += quote;
+          advance();
+          column++;
+        }
+        continue;
+      }
+      if (c == '{') {
+        depth++;
+        literal += c;
+        advance();
+        column++;
+        continue;
+      }
+      if (c == '}') {
+        depth--;
+        literal += c;
+        advance();
+        column++;
+        continue;
+      }
+    }
+
+    if (c == '\n') {
+      line++;
+      column = 1;
+    } else {
+      column++;
+    }
+    literal += c;
+    advance();
+  }
+
+  return std::nullopt;
 }
 
 // 处理注释

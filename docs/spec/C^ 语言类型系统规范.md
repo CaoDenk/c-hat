@@ -265,9 +265,9 @@ var s = "hello"; // 类型为 literalview
 // 可以隐式转换为 string
 string hello = "Hello, World!"; // literalview 隐式转换为 string
 
-// 字符串插值（尚未实现）
+// 字符串插值（v1 experimental 已实现，类型为 byte![]）
 // int age = 30;
-// string message = $"My age is {age}";
+// byte![] message = $"My age is {age}";
 
 // 原始字符串（尚未实现）
 // string path = r"C:\\Users\\Name\\Documents";
@@ -551,7 +551,7 @@ C^ 语言的类型系统设计兼顾了类型安全、性能和表达能力：
 - **丰富的基础类型**：满足不同场景的需求
 - **安全的指针类型**：区分非空指针和可空指针
 - **灵活的数组和切片**：支持固定大小和动态大小的序列
-- **现代化的字符串处理**：字符串插值、原始字符串等是设计目标，当前尚未实现
+- **现代化的字符串处理**：字符串插值 v1 experimental 已实现（返回 `byte![]`）；原始字符串、多行字符串和 `std.text` Handler 协议仍在设计中
 - **强大的元组类型**：方便地组合多个值
 - **函数类型**：支持一等函数
 - **类型推断**：减少冗余代码
