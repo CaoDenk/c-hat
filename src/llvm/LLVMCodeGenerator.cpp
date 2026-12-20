@@ -2889,12 +2889,26 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
       currentSretType_ = returnType;
     }
     llvm::Value *thisArg = nullptr;
+    bool isMovableSelfMethod = false;
+    for (const auto &paramNode : funcDecl->params) {
+      if (auto *param = dynamic_cast<ast::Parameter *>(paramNode.get())) {
+        if (param->isSelf && param->isSelfMovable) {
+          isMovableSelfMethod = true;
+          break;
+        }
+      }
+    }
     if (!funcDecl->isStatic) {
       thisArg = &(*argIt++);
       thisArg->setName("self");
       // 成员函数体内通过 self 访问当前对象；单继承下 base 与 self 同址。
       namedValues_["self"] = thisArg;
       namedValues_["base"] = thisArg;
+      // self~ 移动接收者：接收者所有权已转移进方法，方法返回/异常清理时
+      // 自动析构一次，调用方的析构 flag 已在调用点关闭。
+      if (isMovableSelfMethod) {
+        registerDestructorForClassName(thisArg, className);
+      }
     }
 
     // 处理其他参数

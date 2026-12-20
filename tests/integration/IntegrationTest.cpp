@@ -1190,7 +1190,8 @@ TEST_CASE("Integration: explicit move semantics v1", "[integration][move]") {
 }
 
 TEST_CASE("Integration: self~ movable receiver v1", "[integration][move][self]") {
-  // 调用 self~ 方法会消费接收者变量，并关闭调用方自动析构标志。
+  // 调用 self~ 方法会消费接收者变量，并关闭调用方自动析构标志；
+  // 接收者在 self~ 方法返回时自动析构一次。
   REQUIRE(compileAndRun(
       "var destroyed = 0;\n"
       "class Res {\n"
@@ -1205,7 +1206,7 @@ TEST_CASE("Integration: self~ movable receiver v1", "[integration][move][self]")
       "        if (r.consume() != 42) { return 1; }\n"
       "    }\n"
       "    return destroyed;\n"
-      "}\n") == 0);
+      "}\n") == 1);
 
   // 消费后的接收者不能再次使用。
   REQUIRE(compileAndRun(
@@ -1250,7 +1251,8 @@ TEST_CASE("Integration: self~ movable receiver v1", "[integration][move][self]")
       "}\n"
       "func main() -> int { Res r = Res(1); return r.forward(); }\n") == -2);
 
-  // self~ 方法可以把 self 继续转发给另一个 self~ 方法，调用方同样被消费。
+  // self~ 方法可以把 self 继续转发给另一个 self~ 方法，调用方同样被消费，
+  // 且接收者析构只发生一次（在最终消费它的 self~ 方法返回时）。
   REQUIRE(compileAndRun(
       "var destroyed = 0;\n"
       "class Res {\n"
@@ -1266,7 +1268,26 @@ TEST_CASE("Integration: self~ movable receiver v1", "[integration][move][self]")
       "        if (r.forward() != 42) { return 1; }\n"
       "    }\n"
       "    return destroyed;\n"
-      "}\n") == 0);
+      "}\n") == 1);
+  // self~ 方法提前 return 时接收者仍只析构一次。
+  REQUIRE(compileAndRun(
+      "var destroyed = 0;\n"
+      "class Res {\n"
+      "    public int id;\n"
+      "    public Res(int i) { id = i; }\n"
+      "    public ~Res() { destroyed = destroyed + 1; }\n"
+      "    public func consume(self~) -> int {\n"
+      "        if (self.id == 0) { return 0; }\n"
+      "        return self.id;\n"
+      "    }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        Res r = Res(5);\n"
+      "        if (r.consume() != 5) { return 1; }\n"
+      "    }\n"
+      "    return destroyed;\n"
+      "}\n") == 1);
 }
 
 TEST_CASE("Integration: returning views of local stack storage is rejected",

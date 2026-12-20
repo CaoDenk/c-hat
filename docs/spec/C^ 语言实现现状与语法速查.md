@@ -142,7 +142,7 @@ public:
 
 - `self`：可变接收者（默认）。
 - `self!`：只读接收者，已强制检查：禁止修改 `self` 字段/元素、复合赋值，以及把 `self` 成员取可变引用/地址传给可变 `T&` 参数；只读访问仍正常。
-- `self~`：移动接收者 v1（experimental）：调用点必须是可移动的普通变量；调用后接收者进入 moved 状态并关闭调用方自动析构 flag；`self~` 方法间可转发 `self`；`let`/const/只读 `self!` 与非 `self~` 方法中的 `self` 均拒绝。
+- `self~`：移动接收者 v1（experimental）：调用点必须是可移动的普通变量；调用后接收者进入 moved 状态并关闭调用方自动析构 flag，方法返回/清理时自动析构接收者一次；`self~` 方法间可转发 `self`；`let`/const/只读 `self!` 与非 `self~` 方法中的 `self` 均拒绝。
 - **`this` 不是 C^ 关键字**：源码中的 `this` 会被当作普通标识符，通常报“未声明标识符”；请统一写 `self`。
 - 只读方法也可以写成参数列表后的 `!`：`func length()! -> int`。
 - `get` / `set` 是属性关键字，普通方法不要叫 `get` / `set`；用 `get_value` / `set_value`。
