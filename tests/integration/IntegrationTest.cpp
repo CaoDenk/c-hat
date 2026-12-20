@@ -1465,6 +1465,54 @@ TEST_CASE("Integration: properties", "[integration][class]") {
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: self! immutable receiver is enforced",
+          "[integration][class][self]") {
+  REQUIRE(compileAndRun(
+      "class Counter {\n"
+      "    int x;\n"
+      "    Counter() { x = 0; }\n"
+      "    func bad(self!) -> int { self.x = 42; return self.x; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Counter^ c = new Counter();\n"
+      "    return c->bad();\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "class Counter {\n"
+      "    int x;\n"
+      "    Counter() { x = 40; }\n"
+      "    func bump(self!) -> int { self.x += 1; return self.x; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Counter^ c = new Counter();\n"
+      "    return c->bump();\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func bump_ref(int& r) { r = r + 1; }\n"
+      "class Counter {\n"
+      "    int x;\n"
+      "    Counter() { x = 40; }\n"
+      "    func bad(self!) -> int { bump_ref(&self.x); return self.x; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Counter^ c = new Counter();\n"
+      "    return c->bad();\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "class Counter {\n"
+      "    int x;\n"
+      "    Counter() { x = 42; }\n"
+      "    func read(self!) -> int { return self.x; }\n"
+      "    func assign(int v) { self.x = v; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Counter^ c = new Counter();\n"
+      "    int a = c->read();\n"
+      "    c->assign(42);\n"
+      "    return a + c->read() - 42;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: inheritance", "[integration][class]") {
   REQUIRE(compileAndRun(
       "class Animal {\n"

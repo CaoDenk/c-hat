@@ -46,6 +46,10 @@ public:
   long long getConstIntValue() const { return *constIntValue_; }
   void setConstIntValue(long long value) { constIntValue_ = value; }
 
+  // self! 只读接收者：禁止通过它修改字段或传递可变引用。
+  bool isImmutableReceiver() const { return immutableReceiver_; }
+  void setImmutableReceiver(bool immutable) { immutableReceiver_ = immutable; }
+
 private:
   std::shared_ptr<types::Type> type;
   ast::VariableKind kind_;
@@ -54,6 +58,7 @@ private:
   bool localStack_ = false;
   bool holdsLocalStackView_ = false;
   std::optional<long long> constIntValue_;
+  bool immutableReceiver_ = false;
 };
 
 } // namespace semantic

@@ -467,6 +467,11 @@ private:
 
   // 当前方法是否为 static（用于检查静态方法体内非法访问非静态成员）
   bool currentFuncIsStatic_ = false;
+  // 当前方法是否声明了 self! 只读接收者。
+  bool currentSelfIsImmutable_ = false;
+
+  // 判断赋值/修改目标的根对象是否为 self! 只读接收者。
+  bool isImmutableReceiverRoot(const ast::Expression *expr);
 
   // 当前函数中引用的标签
   std::set<std::string> currentFunctionLabels_;

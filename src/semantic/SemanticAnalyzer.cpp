@@ -972,12 +972,27 @@ void SemanticAnalyzer::analyzeFunctionDecl(
   // 保存并设置当前函数是否为静态
   bool previousIsStatic = currentFuncIsStatic_;
   currentFuncIsStatic_ = funcDecl->isStatic;
+  bool previousSelfImmutable = currentSelfIsImmutable_;
+  currentSelfIsImmutable_ = false;
 
   // 类成员函数默认注入隐式 self，支持构造函数/普通方法体内直接使用 self.x
   // 但静态方法不注入 self
   if (currentClassType && !funcDecl->isStatic) {
+    bool hasImmutableSelfParam = false;
+    for (auto &param : funcDecl->params) {
+      if (auto *paramNode = dynamic_cast<ast::Parameter *>(param.get())) {
+        if (paramNode->isSelf && paramNode->isSelfImmutable) {
+          hasImmutableSelfParam = true;
+          break;
+        }
+      }
+    }
     auto implicitSelfSymbol =
         std::make_shared<VariableSymbol>("self", currentClassType);
+    if (hasImmutableSelfParam) {
+      implicitSelfSymbol->setImmutableReceiver(true);
+      currentSelfIsImmutable_ = true;
+    }
     symbolTable.addSymbol(implicitSelfSymbol);
   }
 
@@ -986,9 +1001,15 @@ void SemanticAnalyzer::analyzeFunctionDecl(
     if (auto *paramNode = dynamic_cast<ast::Parameter *>(param.get())) {
       // 处理 self 参数
       if (paramNode->isSelf) {
+        if (paramNode->isSelfImmutable) {
+          currentSelfIsImmutable_ = true;
+        }
         if (currentClassType) {
           auto selfSymbol = std::make_shared<VariableSymbol>(paramNode->name,
                                                              currentClassType);
+          if (paramNode->isSelfImmutable) {
+            selfSymbol->setImmutableReceiver(true);
+          }
           symbolTable.addSymbol(selfSymbol);
         }
         continue;
@@ -1089,6 +1110,7 @@ void SemanticAnalyzer::analyzeFunctionDecl(
 
   currentFunctionReturnType_ = previousReturnType;
   currentFuncIsStatic_ = previousIsStatic;
+  currentSelfIsImmutable_ = previousSelfImmutable;
   currentFunctionIsCoroutine_ = previousIsCoroutine;
 
   // 退出函数作用域
@@ -3142,6 +3164,30 @@ SemanticAnalyzer::evaluateConstIntExpr(const ast::Expression *expr) {
   return std::nullopt;
 }
 
+bool SemanticAnalyzer::isImmutableReceiverRoot(const ast::Expression *expr) {
+  const ast::Expression *current = expr;
+  while (current) {
+    if (auto *ident = dynamic_cast<const ast::Identifier *>(current)) {
+      auto symbol = symbolTable.lookupSymbol(ident->name);
+      auto var = std::dynamic_pointer_cast<VariableSymbol>(symbol);
+      return var && var->isImmutableReceiver();
+    }
+    if (auto *member = dynamic_cast<const ast::MemberExpr *>(current)) {
+      current = member->object.get();
+      continue;
+    }
+    if (auto *sub = dynamic_cast<const ast::SubscriptExpr *>(current)) {
+      current = sub->object.get();
+      continue;
+    }
+    if (dynamic_cast<const ast::BaseExpr *>(current)) {
+      return currentSelfIsImmutable_;
+    }
+    return false;
+  }
+  return false;
+}
+
 bool SemanticAnalyzer::referencesLocalStackStorage(
     const ast::Expression *expr) {
   if (!expr) {
@@ -4167,6 +4213,28 @@ unwrapReferenceType(const std::shared_ptr<types::Type> &type) {
 
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
+  // self! 只读接收者：禁止直接修改其字段/元素（含复合赋值）。
+  switch (binaryExpr->op) {
+  case ast::BinaryExpr::Op::Assign:
+  case ast::BinaryExpr::Op::AddAssign:
+  case ast::BinaryExpr::Op::SubAssign:
+  case ast::BinaryExpr::Op::MulAssign:
+  case ast::BinaryExpr::Op::DivAssign:
+  case ast::BinaryExpr::Op::ModAssign:
+  case ast::BinaryExpr::Op::AndAssign:
+  case ast::BinaryExpr::Op::OrAssign:
+  case ast::BinaryExpr::Op::XorAssign:
+  case ast::BinaryExpr::Op::ShlAssign:
+  case ast::BinaryExpr::Op::ShrAssign:
+    if (isImmutableReceiverRoot(binaryExpr->left.get())) {
+      error("Cannot modify object through immutable self!", *binaryExpr);
+      return nullptr;
+    }
+    break;
+  default:
+    break;
+  }
+
   // 处理赋值操作
   if (binaryExpr->op == ast::BinaryExpr::Op::Assign) {
     std::shared_ptr<types::Type> leftType;
@@ -4527,8 +4595,8 @@ SemanticAnalyzer::analyzeUnaryExpr(ast::UnaryExpr *unaryExpr) {
         isConstVar = varSymbol->isConst();
       }
     }
-    // 如果操作数是 const 变量，包装类型为 ReadonlyType
-    if (isConstVar) {
+    // 如果操作数是 const 变量或只读 self! 的成员，包装类型为 ReadonlyType
+    if (isConstVar || isImmutableReceiverRoot(unaryExpr->expr.get())) {
       operandType = std::make_shared<types::ReadonlyType>(operandType);
     }
     return std::make_shared<types::PointerType>(operandType);
@@ -4540,6 +4608,10 @@ SemanticAnalyzer::analyzeUnaryExpr(ast::UnaryExpr *unaryExpr) {
     }
     if (operandType->isReference()) {
       return operandType;
+    }
+    if (isImmutableReceiverRoot(unaryExpr->expr.get())) {
+      return std::make_shared<types::ReferenceType>(
+          std::make_shared<types::ReadonlyType>(operandType));
     }
     return std::make_shared<types::ReferenceType>(operandType);
   }
@@ -5285,7 +5357,8 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
             auto argRefType =
                 std::dynamic_pointer_cast<types::ReferenceType>(argType);
             auto argBaseType = argRefType ? argRefType->getBaseType() : nullptr;
-            if (!argBaseType || !isTypeCompatible(refBaseType, argBaseType)) {
+            if (!argBaseType || argBaseType->isReadonly() ||
+                !isTypeCompatible(refBaseType, argBaseType)) {
               isViable = false;
               break;
             }
