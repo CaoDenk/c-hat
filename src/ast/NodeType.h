@@ -27,6 +27,7 @@ enum class NodeType {
   ReflectionExpr,
   BuiltinVarExpr,
   ConditionalExpr,
+  CastExpr,
   TypeIsExpr,
   TypeofExpr,
   SizeofExpr,

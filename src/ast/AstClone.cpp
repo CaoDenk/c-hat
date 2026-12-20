@@ -221,6 +221,17 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
     return std::make_unique<StructInitExpr>(std::move(type),
                                             std::move(fields));
   }
+  if (auto *cast = dynamic_cast<const CastExpr *>(expr)) {
+    std::unique_ptr<Expression> operand;
+    if (cast->expr) {
+      operand = cloneExprImpl(cast->expr.get(), subst);
+    }
+    std::unique_ptr<Type> target;
+    if (cast->targetType) {
+      target = cloneTypeImpl(cast->targetType.get(), subst);
+    }
+    return std::make_unique<CastExpr>(std::move(operand), std::move(target));
+  }
   if (auto *typeIs = dynamic_cast<const TypeIsExpr *>(expr)) {
     return std::make_unique<TypeIsExpr>(
         cloneTypeImpl(typeIs->type.get(), subst), typeIs->kind);

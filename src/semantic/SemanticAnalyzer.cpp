@@ -4268,6 +4268,9 @@ SemanticAnalyzer::analyzeExpressionImpl(ast::Expression *expression) {
   case ast::NodeType::TypeIsExpr:
     return analyzeTypeIsExpr(
         static_cast<ast::TypeIsExpr *>(expression));
+  case ast::NodeType::CastExpr:
+    return analyzeCastExpr(
+        static_cast<ast::CastExpr *>(expression));
   case ast::NodeType::TypeofExpr:
     return analyzeTypeofExpr(
         static_cast<ast::TypeofExpr *>(expression));
@@ -6470,6 +6473,218 @@ SemanticAnalyzer::analyzeTypeIsExpr(ast::TypeIsExpr *typeIsExpr) {
   return types::TypeFactory::getPrimitiveType(types::PrimitiveType::Kind::Bool);
 }
 
+namespace {
+bool classHasVTableForCast(const types::ClassType &cls) {
+  // 对齐 LLVMCodeGenerator::generateClassDecl 的规则：只有根类引入虚表，
+  // 或基类已有虚表时才继承虚表；非虚基类 + 派生新虚方法暂不支持。
+  if (!cls.getBaseClasses().empty()) {
+    for (const auto &base : cls.getBaseClasses()) {
+      if (base && classHasVTableForCast(*base)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (!cls.getInterfaces().empty()) {
+    return true;
+  }
+  for (const auto &[name, method] : cls.getMethods()) {
+    (void)name;
+    if (method.isVirtual || method.isOverride) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isByteLikeForCast(const std::shared_ptr<types::Type> &type) {
+  auto plain = types::unwrapReadonly(type);
+  auto primitive = std::dynamic_pointer_cast<types::PrimitiveType>(plain);
+  return primitive &&
+         primitive->getKind() == types::PrimitiveType::Kind::Byte;
+}
+
+std::shared_ptr<types::ClassType>
+unwrapClassPointerForCast(const std::shared_ptr<types::Type> &type) {
+  auto ptr = std::dynamic_pointer_cast<types::PointerType>(type);
+  if (!ptr) {
+    return nullptr;
+  }
+  auto pointee = types::unwrapReadonly(ptr->getPointeeType());
+  auto cls = std::dynamic_pointer_cast<types::ClassType>(pointee);
+  if (cls && cls->getName() == "string") {
+    return nullptr;
+  }
+  return cls;
+}
+
+std::shared_ptr<types::InterfaceType>
+unwrapInterfacePointerForCast(const std::shared_ptr<types::Type> &type) {
+  auto ptr = std::dynamic_pointer_cast<types::PointerType>(type);
+  if (!ptr) {
+    return nullptr;
+  }
+  auto pointee = types::unwrapReadonly(ptr->getPointeeType());
+  return std::dynamic_pointer_cast<types::InterfaceType>(pointee);
+}
+} // namespace
+
+std::shared_ptr<types::Type>
+SemanticAnalyzer::analyzeCastExpr(ast::CastExpr *castExpr) {
+  if (!castExpr || !castExpr->expr || !castExpr->targetType) {
+    error("Invalid 'as' cast expression", *castExpr);
+    return nullptr;
+  }
+
+  auto operandType = analyzeExpression(castExpr->expr.get());
+  if (!operandType) {
+    return nullptr;
+  }
+  if (operandType->isReference()) {
+    operandType = unwrapReferenceType(operandType);
+  }
+  auto targetType = analyzeType(castExpr->targetType.get());
+  if (!targetType) {
+    error("Invalid target type in 'as' cast", *castExpr);
+    return nullptr;
+  }
+
+  // 同类型转换：no-op（例如 int as int、T^ as T^、I as I）。
+  if (operandType->toString() == targetType->toString()) {
+    return targetType;
+  }
+
+  // literalview -> byte![] / byte!^：把 C 字符串视图显式转成带长度的切片
+  // 或裸字节指针。
+  if (operandType->isLiteralView()) {
+    if (auto *slice = dynamic_cast<types::SliceType *>(targetType.get())) {
+      if (isByteLikeForCast(slice->getElementType())) {
+        return targetType;
+      }
+    }
+    if (auto *ptr = dynamic_cast<types::PointerType *>(targetType.get())) {
+      if (isByteLikeForCast(ptr->getPointeeType())) {
+        return targetType;
+      }
+    }
+    error("Unsupported 'as' cast from literalview to " +
+              targetType->toString(),
+          *castExpr);
+    return nullptr;
+  }
+
+  auto srcClassPtr = unwrapClassPointerForCast(operandType);
+  auto srcIfacePtr = unwrapInterfacePointerForCast(operandType);
+  auto srcIfaceVal =
+      std::dynamic_pointer_cast<types::InterfaceType>(operandType);
+
+  std::shared_ptr<types::ClassType> dstClass;
+  std::shared_ptr<types::InterfaceType> dstIface;
+  bool dstIsFatInterface = false;
+  bool dstIsIfacePointer = false;
+  if (auto *cls = dynamic_cast<types::ClassType *>(targetType.get())) {
+    if (cls->getName() == "string") {
+      error("Unsupported 'as' cast target type: string", *castExpr);
+      return nullptr;
+    }
+    dstClass = std::dynamic_pointer_cast<types::ClassType>(targetType);
+  } else if (auto *ptr = dynamic_cast<types::PointerType *>(targetType.get())) {
+    auto pointee = types::unwrapReadonly(ptr->getPointeeType());
+    dstClass = std::dynamic_pointer_cast<types::ClassType>(pointee);
+    if (dstClass && dstClass->getName() == "string") {
+      dstClass.reset();
+    }
+    dstIface = std::dynamic_pointer_cast<types::InterfaceType>(pointee);
+    dstIsIfacePointer = dstIface != nullptr;
+  } else if (auto *iface =
+                 dynamic_cast<types::InterfaceType *>(targetType.get())) {
+    (void)iface;
+    dstIface = std::dynamic_pointer_cast<types::InterfaceType>(targetType);
+    dstIsFatInterface = dstIface != nullptr;
+  }
+
+  // 指向类：checked downcast/crosscast（失败返回空指针），静态上转直接通过。
+  if (dstClass) {
+    std::shared_ptr<types::Type> resultType = targetType;
+    if (dynamic_cast<types::ClassType *>(targetType.get())) {
+      resultType = std::make_shared<types::PointerType>(dstClass);
+    }
+    if (srcClassPtr) {
+      if (srcClassPtr->getName() == dstClass->getName() ||
+          srcClassPtr->isSubtypeOf(*dstClass)) {
+        return resultType;
+      }
+      if (!classHasVTableForCast(*srcClassPtr) ||
+          !classHasVTableForCast(*dstClass)) {
+        error("Checked 'as' cast between non-polymorphic classes is not "
+              "supported: " +
+                  operandType->toString() + " as " + targetType->toString(),
+              *castExpr);
+        return nullptr;
+      }
+      return resultType;
+    }
+    if (srcIfacePtr || srcIfaceVal) {
+      if (!classHasVTableForCast(*dstClass)) {
+        error("Checked 'as' cast target class has no runtime type "
+              "information: " +
+                  dstClass->getName(),
+              *castExpr);
+        return nullptr;
+      }
+      return resultType;
+    }
+    error("Unsupported 'as' cast from " + operandType->toString() + " to " +
+              targetType->toString(),
+          *castExpr);
+    return nullptr;
+  }
+
+  // 目标为接口：class 确实实现接口（或接口派生）时允许静态转换。
+  if (dstIface) {
+    if (srcClassPtr) {
+      if (!srcClassPtr->implements(*dstIface)) {
+        error("Class " + srcClassPtr->getName() +
+                  " does not implement interface " + dstIface->getName(),
+              *castExpr);
+        return nullptr;
+      }
+      return targetType;
+    }
+    if (srcIfacePtr) {
+      if (!srcIfacePtr->implements(*dstIface)) {
+        error("Unsupported interface-to-interface 'as' cast: " +
+                  operandType->toString() + " as " + targetType->toString(),
+              *castExpr);
+        return nullptr;
+      }
+      return targetType;
+    }
+    if (srcIfaceVal) {
+      if (!srcIfaceVal->implements(*dstIface)) {
+        error("Unsupported interface-to-interface 'as' cast: " +
+                  operandType->toString() + " as " + targetType->toString(),
+              *castExpr);
+        return nullptr;
+      }
+      if (!dstIsFatInterface && !dstIsIfacePointer) {
+        error("Invalid interface cast target", *castExpr);
+        return nullptr;
+      }
+      return targetType;
+    }
+    error("Unsupported 'as' cast from " + operandType->toString() + " to " +
+              targetType->toString(),
+          *castExpr);
+    return nullptr;
+  }
+
+  error("Unsupported 'as' cast from " + operandType->toString() + " to " +
+            targetType->toString(),
+        *castExpr);
+  return nullptr;
+}
+
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeSizeofExpr(ast::SizeofExpr *sizeofExpr) {
   if (!sizeofExpr || !sizeofExpr->type) {
@@ -8268,6 +8483,11 @@ bool SemanticAnalyzer::containsAwaitOrYield(ast::Expression *expr) {
 
   case ast::NodeType::TypeIsExpr: {
     return false;
+  }
+
+  case ast::NodeType::CastExpr: {
+    auto *castExpr = static_cast<ast::CastExpr *>(expr);
+    return containsAwaitOrYield(castExpr->expr.get());
   }
 
   case ast::NodeType::TypeofExpr: {

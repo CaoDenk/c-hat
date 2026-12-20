@@ -315,6 +315,10 @@ private:
   std::shared_ptr<types::Type>
   analyzeTypeIsExpr(ast::TypeIsExpr *typeIsExpr);
 
+  // 分析 as 安全转换表达式
+  std::shared_ptr<types::Type>
+  analyzeCastExpr(ast::CastExpr *castExpr);
+
   // 分析 typeof 表达式
   std::shared_ptr<types::Type>
   analyzeTypeofExpr(ast::TypeofExpr *typeofExpr);

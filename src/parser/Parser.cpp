@@ -2590,11 +2590,22 @@ std::unique_ptr<ast::Expression> Parser::parseIsExpr() {
   return left;
 }
 
-// 解析关系表达式
+// 解析关系表达式（与 as 同级，均左结合：x as int < 10 => (x as int) < 10）
 std::unique_ptr<ast::Expression> Parser::parseRelationalExpr() {
   auto left = parseShiftExpr();
 
   while (true) {
+    if (match(lexer::TokenType::As)) {
+      auto target = parseType();
+      if (!target) {
+        error("Expected type after 'as'");
+        return left;
+      }
+      left = std::make_unique<ast::CastExpr>(std::move(left),
+                                             std::move(target));
+      continue;
+    }
+
     ast::BinaryExpr::Op op;
     if (match(lexer::TokenType::Lt)) {
       op = ast::BinaryExpr::Op::Lt;

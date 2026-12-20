@@ -3567,3 +3567,117 @@ TEST_CASE("Integration: string interpolation rejects unsupported float",
       "}\n",
       stdlibDir) == -2);
 }
+
+TEST_CASE("Integration: as checked class downcast",
+          "[integration][cast][class]") {
+  REQUIRE(compileAndRun(
+      "class Animal {\n"
+      "    public int x;\n"
+      "    public Animal() { x = 1; }\n"
+      "    public virtual func speak() -> int { return 1; }\n"
+      "}\n"
+      "class Dog : Animal {\n"
+      "    public Dog() : base() {}\n"
+      "    public override func speak() -> int { return 2; }\n"
+      "}\n"
+      "class Cow : Animal {\n"
+      "    public Cow() : base() {}\n"
+      "    public override func speak() -> int { return 3; }\n"
+      "}\n"
+      "class Cat : Animal {\n"
+      "    public Cat() : base() {}\n"
+      "    public override func speak() -> int { return 4; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Animal^ a = new Dog();\n"
+      "    Dog^ d = a as Dog;\n"
+      "    if (d == null) { return 1; }\n"
+      "    if (d->speak() != 2) { return 2; }\n"
+      "    Animal^ c = new Cow();\n"
+      "    Dog^ bad = c as Dog;\n"
+      "    if (bad != null) { return 3; }\n"
+      "    Animal^ other = new Cat();\n"
+      "    if ((other as Cat) == null) { return 4; }\n"
+      "    if ((other as Dog) != null) { return 5; }\n"
+      "    Animal^ n = null;\n"
+      "    Dog^ nd = n as Dog;\n"
+      "    if (nd != null) { return 6; }\n"
+      "    Dog^ dog = new Dog();\n"
+      "    Animal^ up = dog as Animal;\n"
+      "    if (up == null) { return 7; }\n"
+      "    if ((up as Dog) == null) { return 8; }\n"
+      "    if (up as Cow != null) { return 9; }\n"
+      "    Animal^ up2 = dog as Animal^;\n"
+      "    if (up2 == null) { return 10; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: as checked interface downcast and fat value",
+          "[integration][cast][interface]") {
+  REQUIRE(compileAndRun(
+      "interface Drawable { func draw() -> int; }\n"
+      "class Circle : Drawable {\n"
+      "    public func draw() -> int { return 42; }\n"
+      "}\n"
+      "class Square : Drawable {\n"
+      "    public func draw() -> int { return 7; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Drawable^ d = new Circle();\n"
+      "    Circle^ c = d as Circle;\n"
+      "    if (c == null) { return 1; }\n"
+      "    if (c->draw() != 42) { return 2; }\n"
+      "    Drawable^ s = new Square();\n"
+      "    if ((s as Circle) != null) { return 3; }\n"
+      "    Drawable^ dn = d as Drawable^;\n"
+      "    if (dn == null) { return 4; }\n"
+      "    Drawable fat = new Circle() as Drawable;\n"
+      "    Circle^ c2 = fat as Circle;\n"
+      "    if (c2 == null) { return 5; }\n"
+      "    if (c2->draw() != 42) { return 6; }\n"
+      "    Drawable^ fatPtr = fat as Drawable^;\n"
+      "    if (fatPtr == null) { return 7; }\n"
+      "    if (fatPtr->draw() != 42) { return 8; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: as literalview to byte slice and pointer",
+          "[integration][cast][literalview]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    byte![] s = \"hello\" as byte![];\n"
+      "    if (s.len != 5) { return 1; }\n"
+      "    if (s[0] != 'h') { return 2; }\n"
+      "    byte!^ p = \"world\" as byte!^;\n"
+      "    if (p == null) { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: as cast precedence and errors",
+          "[integration][cast][semantic]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int x = 5;\n"
+      "    if (x as int < 10) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class A { public A() {} }\n"
+      "class B : A { public B() : base() {} }\n"
+      "func main() -> int {\n"
+      "    A^ a = new B();\n"
+      "    B^ b = a as B;\n"
+      "    return 0;\n"
+      "}\n") == -2);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int x = 1;\n"
+      "    var y = x as long;\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}

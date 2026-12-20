@@ -304,6 +304,8 @@ private:
   llvm::Value *
   generateTypeIsExpr(std::unique_ptr<ast::TypeIsExpr> typeIsExpr);
   llvm::Value *
+  generateCastExpr(std::unique_ptr<ast::CastExpr> castExpr);
+  llvm::Value *
   generateTypeofExpr(std::unique_ptr<ast::TypeofExpr> typeofExpr);
   llvm::Value *
   generateSizeofExpr(std::unique_ptr<ast::SizeofExpr> sizeofExpr);

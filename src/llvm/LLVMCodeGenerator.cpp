@@ -3753,6 +3753,9 @@ LLVMCodeGenerator::generateExpression(std::unique_ptr<ast::Expression> expr) {
   case ast::NodeType::TypeIsExpr:
     return generateTypeIsExpr(std::unique_ptr<ast::TypeIsExpr>(
         static_cast<ast::TypeIsExpr *>(expr.release())));
+  case ast::NodeType::CastExpr:
+    return generateCastExpr(std::unique_ptr<ast::CastExpr>(
+        static_cast<ast::CastExpr *>(expr.release())));
   case ast::NodeType::TypeofExpr:
     return generateTypeofExpr(std::unique_ptr<ast::TypeofExpr>(
         static_cast<ast::TypeofExpr *>(expr.release())));
@@ -7757,6 +7760,334 @@ llvm::Value *LLVMCodeGenerator::generateTypeIsExpr(
   // 编译期求值：检查类型是否匹配
   // 简化实现：总是返回 true（后续可扩展为实际类型检查）
   return llvm::ConstantInt::getTrue(context());
+}
+
+// 生成 as 安全转换表达式。
+llvm::Value *LLVMCodeGenerator::generateCastExpr(
+    std::unique_ptr<ast::CastExpr> castExpr) {
+  auto resultType = getExpressionSemanticType(castExpr.get());
+  std::shared_ptr<types::Type> operandType;
+  if (castExpr && castExpr->expr) {
+    operandType = getExpressionSemanticType(castExpr->expr.get());
+  }
+  if (!resultType || !operandType) {
+    error("Missing semantic type for 'as' cast", castExpr.get());
+    return nullptr;
+  }
+
+  llvm::Value *value = generateExpression(std::move(castExpr->expr));
+  if (!value) {
+    return nullptr;
+  }
+
+  llvm::Type *ptrType = llvm::PointerType::getUnqual(context());
+  llvm::Value *nullPtr =
+      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptrType));
+
+  // 同类型转换（含 bare class 目标归一化成 Class^ 后与源同型）：no-op。
+  if (operandType->toString() == resultType->toString()) {
+    return value;
+  }
+
+  // 1) literalview as byte![] / byte!^
+  if (operandType->isLiteralView()) {
+    if (resultType->isSlice()) {
+      llvm::Type *sliceType = lowerSemanticType(resultType);
+      if (!sliceType || !sliceType->isStructTy()) {
+        error("Failed to lower slice type in 'as' cast", castExpr.get());
+        return nullptr;
+      }
+      if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
+        if (alloca->getAllocatedType()->isPointerTy()) {
+          value = builder()->CreateLoad(ptrType, alloca, "as.litview.load");
+        }
+      }
+      if (!value->getType()->isPointerTy()) {
+        error("Expected literalview pointer in 'as' cast", castExpr.get());
+        return nullptr;
+      }
+      llvm::FunctionCallee strlenFn = module()->getOrInsertFunction(
+          "strlen",
+          llvm::FunctionType::get(llvm::Type::getInt64Ty(context()),
+                                  {ptrType}, false));
+      llvm::Value *len =
+          builder()->CreateCall(strlenFn, {value}, "as.strlen");
+      llvm::Value *sliceValue = llvm::UndefValue::get(sliceType);
+      sliceValue = builder()->CreateInsertValue(sliceValue, value, 0,
+                                                "as.slice.ptr");
+      return builder()->CreateInsertValue(sliceValue, len, 1,
+                                          "as.slice.len");
+    }
+    // literalview as byte!^：直接返回裸指针。
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
+      if (alloca->getAllocatedType()->isPointerTy()) {
+        value = builder()->CreateLoad(ptrType, alloca, "as.litptr.load");
+      }
+    }
+    return value;
+  }
+
+  auto srcClassPtr = std::dynamic_pointer_cast<types::ClassType>(
+      [&]() -> std::shared_ptr<types::Type> {
+        auto ptr =
+            std::dynamic_pointer_cast<types::PointerType>(operandType);
+        if (!ptr) {
+          return nullptr;
+        }
+        auto pointee = types::unwrapReadonly(ptr->getPointeeType());
+        auto cls = std::dynamic_pointer_cast<types::ClassType>(pointee);
+        if (cls && cls->getName() == "string") {
+          return nullptr;
+        }
+        return cls;
+      }());
+  auto srcIfacePtr = [&]() -> std::shared_ptr<types::InterfaceType> {
+    auto ptr = std::dynamic_pointer_cast<types::PointerType>(operandType);
+    if (!ptr) {
+      return nullptr;
+    }
+    auto pointee = types::unwrapReadonly(ptr->getPointeeType());
+    return std::dynamic_pointer_cast<types::InterfaceType>(pointee);
+  }();
+  auto srcIfaceVal =
+      std::dynamic_pointer_cast<types::InterfaceType>(operandType);
+
+  // 规范化运行期值：raw 对象指针去掉 alloca 包装；fat 接口值从 alloca load。
+  auto normalizeRawPointer = [&]() {
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
+      if (alloca->getAllocatedType()->isPointerTy()) {
+        value = builder()->CreateLoad(ptrType, alloca, "as.ptr.load");
+      }
+    }
+  };
+
+  auto isTargetOrDerived = [&](const std::string &targetName,
+                               const std::string &candidate) {
+    std::string current = candidate;
+    std::unordered_set<std::string> seen;
+    while (!current.empty() && seen.insert(current).second) {
+      if (current == targetName) {
+        return true;
+      }
+      if (interfaceNames_.count(current) > 0) {
+        return false;
+      }
+      auto baseIt = classBaseNames_.find(current);
+      if (baseIt == classBaseNames_.end()) {
+        return false;
+      }
+      current = baseIt->second;
+    }
+    return false;
+  };
+
+  // 运行期 vtable 检查：dataPtr 来自对象指针或接口 fat 值；tablePtr 为
+  // 已知接口 vtable 时直接使用，否则从对象首字段加载。
+  auto emitCheckedClassCast = [&](llvm::Value *dataPtr, llvm::Value *tablePtr,
+                                  const std::string &targetName) {
+    if (!dataPtr || !dataPtr->getType()->isPointerTy()) {
+      error("Invalid operand in 'as' cast to " + targetName,
+            castExpr.get());
+      return static_cast<llvm::Value *>(nullPtr);
+    }
+    std::vector<llvm::GlobalVariable *> candidates;
+    for (const auto &[clsName, vtable] : vtables_) {
+      if (isTargetOrDerived(targetName, clsName)) {
+        candidates.push_back(vtable);
+      }
+    }
+    if (candidates.empty()) {
+      error("No runtime type information available for target class: " +
+                targetName,
+            castExpr.get());
+      return static_cast<llvm::Value *>(nullPtr);
+    }
+    llvm::Function *func = builder()->GetInsertBlock()->getParent();
+    llvm::BasicBlock *entryBB = builder()->GetInsertBlock();
+    llvm::BasicBlock *checkBB =
+        llvm::BasicBlock::Create(context(), "as.check", func);
+    llvm::BasicBlock *doneBB =
+        llvm::BasicBlock::Create(context(), "as.done");
+    llvm::Value *isNull =
+        builder()->CreateICmpEQ(dataPtr, nullPtr, "as.isnull");
+    builder()->CreateCondBr(isNull, doneBB, checkBB);
+
+    builder()->SetInsertPoint(checkBB);
+    llvm::Value *vptr = tablePtr;
+    if (!vptr) {
+      vptr = builder()->CreateLoad(ptrType, dataPtr, "as.vptr");
+    }
+    llvm::Value *matched = nullptr;
+    for (auto *vtable : candidates) {
+      llvm::Value *candidate =
+          builder()->CreateBitCast(vtable, ptrType, "as.candidate");
+      llvm::Value *eq =
+          builder()->CreateICmpEQ(vptr, candidate, "as.vtable.eq");
+      matched = matched ? builder()->CreateOr(matched, eq, "as.vtable.match")
+                        : eq;
+    }
+    llvm::Value *castResult = builder()->CreateSelect(
+        matched, dataPtr, nullPtr, "as.result.value");
+    builder()->CreateBr(doneBB);
+
+    func->insert(func->end(), doneBB);
+    builder()->SetInsertPoint(doneBB);
+    llvm::PHINode *phi =
+        builder()->CreatePHI(ptrType, 2, "as.result");
+    phi->addIncoming(nullPtr, entryBB);
+    phi->addIncoming(castResult, checkBB);
+    return static_cast<llvm::Value *>(phi);
+  };
+
+  // 2) 目标为类指针（bare class 目标语义类型为 Class^）。
+  std::shared_ptr<types::ClassType> dstClass;
+  if (auto *cls = dynamic_cast<types::ClassType *>(resultType.get())) {
+    if (cls->getName() != "string") {
+      dstClass = std::dynamic_pointer_cast<types::ClassType>(resultType);
+    }
+  } else if (auto *ptr =
+                 dynamic_cast<types::PointerType *>(resultType.get())) {
+    auto pointee = types::unwrapReadonly(ptr->getPointeeType());
+    dstClass = std::dynamic_pointer_cast<types::ClassType>(pointee);
+  }
+  if (dstClass) {
+    if (srcClassPtr) {
+      if (srcClassPtr->getName() == dstClass->getName() ||
+          srcClassPtr->isSubtypeOf(*dstClass)) {
+        normalizeRawPointer();
+        return value;
+      }
+      normalizeRawPointer();
+      return emitCheckedClassCast(value, nullptr, dstClass->getName());
+    }
+    if (srcIfaceVal) {
+      llvm::Type *fatType = lowerSemanticType(operandType);
+      if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
+        llvm::Type *allocated = alloca->getAllocatedType();
+        if (allocated->isStructTy()) {
+          value = builder()->CreateLoad(allocated, alloca, "as.fat.load");
+        }
+      }
+      if (fatType && value->getType()->isStructTy()) {
+        llvm::Value *dataPtr =
+            builder()->CreateExtractValue(value, 0, "as.iface.data");
+        llvm::Value *vptr =
+            builder()->CreateExtractValue(value, 1, "as.iface.vptr");
+        return emitCheckedClassCast(dataPtr, vptr, dstClass->getName());
+      }
+      error("Expected interface value in 'as' cast", castExpr.get());
+      return nullptr;
+    }
+    if (srcIfacePtr) {
+      normalizeRawPointer();
+      return emitCheckedClassCast(value, nullptr, dstClass->getName());
+    }
+    error("Unsupported 'as' cast to class " + dstClass->getName(),
+          castExpr.get());
+    return nullptr;
+  }
+
+  // 3) 目标为接口：fat 接口值或接口指针（底层就是对象指针）。
+  std::shared_ptr<types::InterfaceType> dstIface;
+  bool dstIsFat = false;
+  if (auto *iface = dynamic_cast<types::InterfaceType *>(resultType.get())) {
+    (void)iface;
+    dstIface = std::dynamic_pointer_cast<types::InterfaceType>(resultType);
+    dstIsFat = true;
+  } else if (auto *ptr =
+                 dynamic_cast<types::PointerType *>(resultType.get())) {
+    auto pointee = types::unwrapReadonly(ptr->getPointeeType());
+    dstIface = std::dynamic_pointer_cast<types::InterfaceType>(pointee);
+  }
+  if (dstIface) {
+    if (srcIfaceVal) {
+      llvm::Type *srcFatType = lowerSemanticType(operandType);
+      if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
+        llvm::Type *allocated = alloca->getAllocatedType();
+        if (allocated->isStructTy()) {
+          value = builder()->CreateLoad(allocated, alloca, "as.fat.load");
+        }
+      }
+      if (!srcFatType || !value->getType()->isStructTy()) {
+        error("Expected interface value in 'as' cast", castExpr.get());
+        return nullptr;
+      }
+      llvm::Value *dataPtr =
+          builder()->CreateExtractValue(value, 0, "as.iface.data");
+      llvm::Value *vptr =
+          builder()->CreateExtractValue(value, 1, "as.iface.vptr");
+      if (!dstIsFat) {
+        // 接口指针在运行期就是对象指针。
+        return dataPtr;
+      }
+      llvm::Type *dstFatType = lowerSemanticType(resultType);
+      if (!dstFatType || !dstFatType->isStructTy()) {
+        error("Failed to lower interface fat type in 'as' cast",
+              castExpr.get());
+        return nullptr;
+      }
+      llvm::Value *fatValue = llvm::UndefValue::get(dstFatType);
+      fatValue = builder()->CreateInsertValue(fatValue, dataPtr, 0,
+                                              "as.iface.conv");
+      return builder()->CreateInsertValue(fatValue, vptr, 1,
+                                          "as.iface.conv.vptr");
+    }
+
+    if (srcClassPtr || srcIfacePtr) {
+      normalizeRawPointer();
+      if (!dstIsFat) {
+        // class^ -> I^ 或 I^ -> BaseI^：接口指针直接指向对象。
+        return value;
+      }
+      llvm::Type *dstFatType = lowerSemanticType(resultType);
+      if (!dstFatType || !dstFatType->isStructTy()) {
+        error("Failed to lower interface fat type in 'as' cast",
+              castExpr.get());
+        return nullptr;
+      }
+      if (!value->getType()->isPointerTy()) {
+        error("Expected object pointer in 'as' cast", castExpr.get());
+        return nullptr;
+      }
+      // 构造 {data, vptr}；空对象指针返回 {null, null}，避免解引用空指针。
+      llvm::Function *func = builder()->GetInsertBlock()->getParent();
+      llvm::BasicBlock *entryBB = builder()->GetInsertBlock();
+      llvm::BasicBlock *checkBB =
+          llvm::BasicBlock::Create(context(), "as.fat.check", func);
+      llvm::BasicBlock *doneBB =
+          llvm::BasicBlock::Create(context(), "as.fat.done");
+      llvm::Value *isNull =
+          builder()->CreateICmpEQ(value, nullPtr, "as.obj.isnull");
+      builder()->CreateCondBr(isNull, doneBB, checkBB);
+      builder()->SetInsertPoint(checkBB);
+      llvm::Value *vptr = builder()->CreateLoad(ptrType, value, "as.obj.vptr");
+      builder()->CreateBr(doneBB);
+      func->insert(func->end(), doneBB);
+      builder()->SetInsertPoint(doneBB);
+      llvm::PHINode *dataPhi =
+          builder()->CreatePHI(ptrType, 2, "as.fat.data");
+      dataPhi->addIncoming(nullPtr, entryBB);
+      dataPhi->addIncoming(value, checkBB);
+      llvm::PHINode *vptrPhi =
+          builder()->CreatePHI(ptrType, 2, "as.fat.vptr");
+      vptrPhi->addIncoming(nullPtr, entryBB);
+      vptrPhi->addIncoming(vptr, checkBB);
+      llvm::Value *fatValue = llvm::UndefValue::get(dstFatType);
+      fatValue = builder()->CreateInsertValue(fatValue, dataPhi, 0,
+                                              "as.obj.data");
+      return builder()->CreateInsertValue(fatValue, vptrPhi, 1,
+                                          "as.obj.table");
+    }
+
+    error("Unsupported 'as' cast to interface " + dstIface->getName(),
+          castExpr.get());
+    return nullptr;
+  }
+
+  error("Unsupported 'as' cast from " + operandType->toString() + " to " +
+            resultType->toString(),
+        castExpr.get());
+  return nullptr;
 }
 
 // 生成 typeof 表达式

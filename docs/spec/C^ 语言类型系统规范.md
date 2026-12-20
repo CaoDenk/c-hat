@@ -445,12 +445,12 @@ int^ int_ptr = (int^)ptr; // 显式转换
 C^ 提供了安全的类型转换操作符 `as`，用于安全地转换引用类型：
 
 ```cpp
-// 安全类型转换（设计：失败返回可空类型）
+// 安全类型转换（v1 实现：失败返回 null 指针，不抛出异常）
 class Base {}
 class Derived : Base {}
 
 Base^ b = new Derived();
-Derived? d = b as Derived; // 注意：`as` 目前尚未实现
+Derived^ d = b as Derived; // 运行时 vtable 校验；失败为 null
 
 if (d != null) {
     // 转换成功
@@ -541,7 +541,7 @@ Base^ b = new Derived();
 Other^ o = (Other^)b; // 运行时错误：类型转换失败
 
 // 安全转换
-Other^ safe_o = b as Other; // 返回 null，不抛出异常
+Other^ safe_o = b as Other; // 返回 null，不抛出异常（要求 Base/Other 为多态类）
 ```
 
 ## 13. 总结
