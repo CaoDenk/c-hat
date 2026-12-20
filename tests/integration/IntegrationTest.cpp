@@ -1114,7 +1114,7 @@ TEST_CASE("Integration: returning views of local stack storage is rejected",
   REQUIRE(compileAndRun(
       "func f() -> int^ {\n"
       "    int x = 1;\n"
-      "    return &x;\n"
+      "    return ^x;\n"
       "}\n"
       "func main() -> int { return 0; }\n") == -2);
 
@@ -1138,6 +1138,43 @@ TEST_CASE("Integration: returning views of local stack storage is rejected",
       "    int[3] a = [1, 2, 3];\n"
       "    int^ p = a.ptr;\n"
       "    return p;\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+
+  // 经字段 / 数组元素 / 堆对象构造参数转发。
+  REQUIRE(compileAndRun(
+      "struct Holder { int^ p; }\n"
+      "func f() -> int^ {\n"
+      "    int x = 1;\n"
+      "    Holder h = Holder(^x);\n"
+      "    return h.p;\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+  REQUIRE(compileAndRun(
+      "struct Holder { int^ p; }\n"
+      "func f() -> Holder {\n"
+      "    int x = 1;\n"
+      "    Holder h = Holder(^x);\n"
+      "    return h;\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+  REQUIRE(compileAndRun(
+      "struct Holder { int^ p; }\n"
+      "func f() -> Holder {\n"
+      "    int x = 1;\n"
+      "    Holder[1] hs = [Holder(^x)];\n"
+      "    return hs[0];\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+  REQUIRE(compileAndRun(
+      "class Box {\n"
+      "    public int^ p;\n"
+      "    public Box(int^ q) { p = q; }\n"
+      "}\n"
+      "func f() -> Box^ {\n"
+      "    int x = 1;\n"
+      "    Box^ b = new Box(^x);\n"
+      "    return b;\n"
       "}\n"
       "func main() -> int { return 0; }\n") == -2);
 

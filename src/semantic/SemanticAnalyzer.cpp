@@ -3060,9 +3060,14 @@ bool SemanticAnalyzer::referencesLocalStackStorage(
   }
   if (auto *member = dynamic_cast<const ast::MemberExpr *>(expr)) {
     if (member->member == "ptr") {
-      auto *var = lookupLocal(member->object.get());
-      if (var && ((var->getType() && var->getType()->isArray()) ||
-                  var->holdsLocalStackView())) {
+      return referencesLocalStackStorage(member->object.get());
+    }
+    if (referencesLocalStackStorage(member->object.get())) {
+      auto memberType = model_.getExpressionType(member);
+      if (memberType &&
+          (memberType->isSlice() || memberType->isPointer() ||
+           memberType->isReference() || memberType->isClass() ||
+           memberType->isArray() || memberType->isTuple())) {
         return true;
       }
     }
@@ -3074,6 +3079,64 @@ bool SemanticAnalyzer::referencesLocalStackStorage(
         range && (range->op == ast::BinaryExpr::Op::Range ||
                   range->op == ast::BinaryExpr::Op::RangeInclusive)) {
       return referencesLocalStackStorage(sub->object.get());
+    }
+    auto elementType = model_.getExpressionType(sub);
+    bool baseTainted = false;
+    if (dynamic_cast<const ast::Identifier *>(sub->object.get())) {
+      auto *var = lookupLocal(sub->object.get());
+      baseTainted = var && var->holdsLocalStackView();
+    } else {
+      baseTainted = referencesLocalStackStorage(sub->object.get());
+    }
+    if (elementType &&
+        (elementType->isSlice() || elementType->isPointer() ||
+         elementType->isReference() || elementType->isClass() ||
+         elementType->isTuple()) &&
+        baseTainted) {
+      return true;
+    }
+    return false;
+  }
+  if (auto *arrayInit = dynamic_cast<const ast::ArrayInitExpr *>(expr)) {
+    if (arrayInit->isRepeat()) {
+      return referencesLocalStackStorage(arrayInit->repeatValue.get());
+    }
+    for (const auto &element : arrayInit->elements) {
+      if (referencesLocalStackStorage(element.get())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *structInit = dynamic_cast<const ast::StructInitExpr *>(expr)) {
+    for (const auto &field : structInit->fields) {
+      if (referencesLocalStackStorage(field.second.get())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *tuple = dynamic_cast<const ast::TupleExpr *>(expr)) {
+    for (const auto &element : tuple->elements) {
+      if (referencesLocalStackStorage(element.get())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *newExpr = dynamic_cast<const ast::NewExpr *>(expr)) {
+    for (const auto &arg : newExpr->args) {
+      if (referencesLocalStackStorage(arg.get())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *call = dynamic_cast<const ast::CallExpr *>(expr)) {
+    for (const auto &arg : call->args) {
+      if (referencesLocalStackStorage(arg.get())) {
+        return true;
+      }
     }
     return false;
   }
@@ -3096,7 +3159,9 @@ SemanticAnalyzer::analyzeReturnStmt(ast::ReturnStmt *returnStmt) {
     if (currentFunctionReturnType_ && returnType &&
         (currentFunctionReturnType_->isSlice() ||
          currentFunctionReturnType_->isPointer() ||
-         currentFunctionReturnType_->isReference()) &&
+         currentFunctionReturnType_->isReference() ||
+         currentFunctionReturnType_->isClass() ||
+         currentFunctionReturnType_->isTuple()) &&
         referencesLocalStackStorage(returnStmt->expr.get())) {
       error("Returning pointer/slice/reference to local stack storage",
             *returnStmt);
