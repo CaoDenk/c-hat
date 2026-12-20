@@ -350,7 +350,8 @@ extern "C" {
 | `out T&` | 已实现标量/固定数组/POD struct/普通 class、带析构对象、late let 首次初始化及 return 路径检查；FFI out 待扩展 |
 | `[value; N]` | 已实现整数字面量 N、标量/指针元素；编译期常量与复杂元素待扩展 |
 | `late` 数组整体赋值 | 已实现：整体赋值/批量初始化后可用；逐元素写入仍报未初始化 |
-| `comptime { ... }` 块 | 解析失败（当前只支持部分 comptime 语句） |
+| `comptime { ... }` 块 | 已可解析并执行；普通块当前仍按运行时语句生成，不作为稳定语义承诺 |
+| `comptime if (const_expr)` | 语义阶段常量折叠，只分析/生成选中分支，未选分支不参与语义检查与 codegen；条件必须为常量布尔表达式（字面量、`const bool`、整数常量比较/逻辑运算） |
 | 反射 `Fold` / `Expansion` | codegen 仍是 “not implemented” |
 | 协程 `await/yield` | 只有部分语法/分析 |
 

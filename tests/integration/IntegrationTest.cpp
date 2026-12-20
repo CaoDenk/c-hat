@@ -388,6 +388,32 @@ TEST_CASE("Integration: match statement", "[integration][match]") {
       "}\n") == -2);
 }
 
+TEST_CASE("Integration: comptime if selects branch at compile time",
+          "[integration][comptime]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    comptime if (true) { return 42; } else { return 0; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+  // 未选中分支中的非法标识符不参与语义分析，证明是编译期消除。
+  REQUIRE(compileAndRun(
+      "const bool FLAG = 1 + 1 == 2;\n"
+      "func main() -> int {\n"
+      "    comptime if (FLAG) { return 42; } else { return missing; }\n"
+      "    return 0;\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    comptime if (false) { return missing; } else { return 42; }\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int x = 1;\n"
+      "    comptime if (x) { return 42; }\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: foreach", "[integration][foreach]") {
   REQUIRE(compileAndRun(
       "func main() -> int {\n"

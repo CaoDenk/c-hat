@@ -751,9 +751,19 @@ void SemanticAnalyzer::analyzeVariableDecl(ast::VariableDecl *varDecl) {
   if (varDecl->isConst && varDecl->initializer) {
     if (auto constValue = evaluateConstIntExpr(varDecl->initializer.get())) {
       variableSymbol->setConstIntValue(*constValue);
-      // 把常量整数初始值归一化为字面量，codegen 的全局初始化与克隆路径都只认字面量。
-      varDecl->initializer = std::make_unique<ast::Literal>(
-          ast::Literal::Type::Integer, std::to_string(*constValue));
+      // 把常量初始值归一化为字面量，codegen 的全局初始化与克隆路径都只认字面量。
+      bool isBoolConst = false;
+      if (auto primitive =
+              std::dynamic_pointer_cast<types::PrimitiveType>(varType)) {
+        isBoolConst = primitive->getKind() == types::PrimitiveType::Kind::Bool;
+      }
+      if (isBoolConst) {
+        varDecl->initializer = std::make_unique<ast::Literal>(
+            ast::Literal::Type::Boolean, *constValue ? "true" : "false");
+      } else {
+        varDecl->initializer = std::make_unique<ast::Literal>(
+            ast::Literal::Type::Integer, std::to_string(*constValue));
+      }
     }
   }
   symbolTable.addSymbol(variableSymbol);
@@ -3022,6 +3032,9 @@ SemanticAnalyzer::evaluateConstIntExpr(const ast::Expression *expr) {
     return std::nullopt;
   }
   if (auto *literal = dynamic_cast<const ast::Literal *>(expr)) {
+    if (literal->type == ast::Literal::Type::Boolean) {
+      return literal->value == "true" ? 1LL : 0LL;
+    }
     if (literal->type != ast::Literal::Type::Integer) {
       return std::nullopt;
     }
@@ -3106,6 +3119,22 @@ SemanticAnalyzer::evaluateConstIntExpr(const ast::Expression *expr) {
       return *left | *right;
     case ast::BinaryExpr::Op::Xor:
       return *left ^ *right;
+    case ast::BinaryExpr::Op::Eq:
+      return *left == *right ? 1LL : 0LL;
+    case ast::BinaryExpr::Op::Ne:
+      return *left != *right ? 1LL : 0LL;
+    case ast::BinaryExpr::Op::Lt:
+      return *left < *right ? 1LL : 0LL;
+    case ast::BinaryExpr::Op::Le:
+      return *left <= *right ? 1LL : 0LL;
+    case ast::BinaryExpr::Op::Gt:
+      return *left > *right ? 1LL : 0LL;
+    case ast::BinaryExpr::Op::Ge:
+      return *left >= *right ? 1LL : 0LL;
+    case ast::BinaryExpr::Op::LogicAnd:
+      return (*left != 0 && *right != 0) ? 1LL : 0LL;
+    case ast::BinaryExpr::Op::LogicOr:
+      return (*left != 0 || *right != 0) ? 1LL : 0LL;
     default:
       return std::nullopt;
     }
@@ -3825,6 +3854,26 @@ SemanticAnalyzer::analyzeComptimeStmt(ast::ComptimeStmt *comptimeStmt) {
     // 检查是否是 ComptimeForStmt
     if (auto *comptimeFor = dynamic_cast<ast::ComptimeForStmt *>(comptimeStmt->stmt.get())) {
       return analyzeComptimeForStmt(comptimeFor);
+    }
+    // comptime if：条件必须能在语义阶段折叠，只分析并保留选中分支，
+    // 未选中分支不参与语义分析与 codegen（真正的编译期选择）。
+    if (auto *comptimeIf =
+            dynamic_cast<ast::ComptimeIfStmt *>(comptimeStmt->stmt.get())) {
+      auto condValue = evaluateConstIntExpr(comptimeIf->condition.get());
+      if (!condValue) {
+        error("comptime if condition must be a constant boolean expression",
+              *comptimeIf);
+        return nullptr;
+      }
+      std::unique_ptr<ast::Statement> chosen =
+          *condValue != 0 ? std::move(comptimeIf->thenBranch)
+                          : std::move(comptimeIf->elseBranch);
+      if (!chosen) {
+        chosen = std::make_unique<ast::CompoundStmt>(
+            std::vector<std::unique_ptr<ast::Node>>{});
+      }
+      comptimeStmt->stmt = std::move(chosen);
+      return analyzeStatement(comptimeStmt->stmt.get());
     }
     return analyzeStatement(comptimeStmt->stmt.get());
   }
