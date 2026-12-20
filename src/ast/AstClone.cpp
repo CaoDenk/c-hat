@@ -90,6 +90,10 @@ std::unique_ptr<Pattern> clonePattern(const Pattern *pattern,
     if (fieldPattern.value) {
       copy.value = cloneExprImpl(fieldPattern.value.get(), subst);
     }
+    if (fieldPattern.nestedPattern) {
+      copy.nestedPattern = std::shared_ptr<Pattern>(
+          clonePattern(fieldPattern.nestedPattern.get(), subst).release());
+    }
     cloned->fieldPatterns.push_back(std::move(copy));
   }
   return cloned;

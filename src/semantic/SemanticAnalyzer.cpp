@@ -3545,6 +3545,56 @@ SemanticAnalyzer::analyzeMatchStmt(ast::MatchStmt *matchStmt) {
     }
   };
 
+  auto resolveStructPattern = [&](auto &&self, ast::Pattern *pattern,
+                                  std::shared_ptr<types::Type> valueType)
+      -> void {
+    if (!pattern || pattern->structName.empty()) {
+      return;
+    }
+    if (!pattern->alternatives.empty()) {
+      error("Struct pattern cannot be combined with '|'", *pattern);
+      return;
+    }
+    if (!valueType || !valueType->isClass()) {
+      error("Struct pattern requires a class/struct match value", *pattern);
+      return;
+    }
+    auto classType = std::dynamic_pointer_cast<types::ClassType>(valueType);
+    const TypeMetadata *metadata =
+        MetadataRegistry::instance().getType(classType->getName());
+    if (!metadata) {
+      error("Unknown struct pattern type: " + pattern->structName, *pattern);
+      return;
+    }
+    if (metadata->fields.size() != pattern->fieldPatterns.size()) {
+      error("Struct pattern field count does not match type " +
+                classType->getName(),
+            *pattern);
+      return;
+    }
+    pattern->structName = classType->getName();
+    for (size_t i = 0; i < pattern->fieldPatterns.size(); ++i) {
+      auto &fieldPattern = pattern->fieldPatterns[i];
+      const auto &fieldMeta = metadata->fields[i];
+      auto fieldType = classType->getFieldType(fieldMeta.name);
+      if (fieldPattern.nestedPattern) {
+        self(self, fieldPattern.nestedPattern.get(), fieldType);
+      } else if (!fieldPattern.bindingName.empty()) {
+        if (fieldType) {
+          auto binding = std::make_shared<VariableSymbol>(
+              fieldPattern.bindingName, fieldType, ast::VariableKind::Let);
+          symbolTable.addSymbol(binding);
+        }
+      } else if (fieldPattern.value) {
+        auto patternType = analyzeExpression(fieldPattern.value.get());
+        if (fieldType && patternType && fieldType->isPrimitive() &&
+            !isTypeCompatible(fieldType, patternType)) {
+          error("Struct field pattern type mismatch", *pattern);
+        }
+      }
+    }
+  };
+
   for (auto &arm : matchStmt->arms) {
     if (!arm) {
       continue;
@@ -3554,48 +3604,7 @@ SemanticAnalyzer::analyzeMatchStmt(ast::MatchStmt *matchStmt) {
     if (arm->pattern && !arm->pattern->isDefault) {
       const bool hasAlternatives = !arm->pattern->alternatives.empty();
       if (!arm->pattern->structName.empty()) {
-        if (hasAlternatives) {
-          error("Struct pattern cannot be combined with '|'", *arm->pattern);
-        } else if (!matchType || !matchType->isClass()) {
-          error("Struct pattern requires a class/struct match value",
-                *arm->pattern);
-        } else {
-          auto classType =
-              std::dynamic_pointer_cast<types::ClassType>(matchType);
-          const TypeMetadata *metadata =
-              MetadataRegistry::instance().getType(classType->getName());
-          if (!metadata) {
-            error("Unknown struct pattern type: " +
-                      arm->pattern->structName,
-                  *arm->pattern);
-          } else if (metadata->fields.size() !=
-                     arm->pattern->fieldPatterns.size()) {
-            error("Struct pattern field count does not match type " +
-                      classType->getName(),
-                  *arm->pattern);
-          } else {
-            arm->pattern->structName = classType->getName();
-            for (size_t i = 0; i < arm->pattern->fieldPatterns.size(); ++i) {
-              auto &fieldPattern = arm->pattern->fieldPatterns[i];
-              const auto &fieldMeta = metadata->fields[i];
-              auto fieldType = classType->getFieldType(fieldMeta.name);
-              if (!fieldPattern.bindingName.empty()) {
-                if (fieldType) {
-                  auto binding = std::make_shared<VariableSymbol>(
-                      fieldPattern.bindingName, fieldType,
-                      ast::VariableKind::Let);
-                  symbolTable.addSymbol(binding);
-                }
-              } else if (fieldPattern.value) {
-                auto patternType = analyzeExpression(fieldPattern.value.get());
-                if (fieldType && patternType && fieldType->isPrimitive() &&
-                    !isTypeCompatible(fieldType, patternType)) {
-                  error("Struct field pattern type mismatch", *arm->pattern);
-                }
-              }
-            }
-          }
-        }
+        resolveStructPattern(resolveStructPattern, arm->pattern.get(), matchType);
       } else {
       forEachPatternValue(arm->pattern.get(), [&](ast::Expression *expr) {
         if (auto *ident = dynamic_cast<ast::Identifier *>(expr)) {

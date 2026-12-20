@@ -8058,7 +8058,8 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
   // 从当前块跳到第一个检查块；所有检查/分支块按顺序插入函数末尾。
   builder()->CreateBr(armCount > 0 ? checkBBs[0] : endBB);
 
-  auto isAlwaysMatch = [](ast::Pattern *pattern) {
+  std::function<bool(ast::Pattern *)> isAlwaysMatch =
+      [&](ast::Pattern *pattern) -> bool {
     if (!pattern) {
       return false;
     }
@@ -8067,7 +8068,11 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
     }
     if (!pattern->structName.empty()) {
       for (const auto &field : pattern->fieldPatterns) {
-        if (!field.isWildcard && field.bindingName.empty()) {
+        if (field.nestedPattern) {
+          if (!isAlwaysMatch(field.nestedPattern.get())) {
+            return false;
+          }
+        } else if (!field.isWildcard && field.bindingName.empty()) {
           return false;
         }
       }
@@ -8163,10 +8168,11 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
     };
 
     llvm::Value *cond = nullptr;
-    if (pattern && !pattern->structName.empty()) {
-      llvm::Value *structVal = matchVal;
+    std::function<void(ast::Pattern *, llvm::Value *)> emitStructPattern =
+        [&](ast::Pattern *structPattern, llvm::Value *rawValue) {
+      llvm::Value *structVal = rawValue;
       if (structVal->getType()->isPointerTy()) {
-        auto structTypeIt = structTypes_.find(pattern->structName);
+        auto structTypeIt = structTypes_.find(structPattern->structName);
         if (structTypeIt != structTypes_.end()) {
           structVal = builder()->CreateLoad(structTypeIt->second, structVal,
                                             "match.struct");
@@ -8174,35 +8180,40 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
       }
       if (!structVal->getType()->isStructTy()) {
         error("Struct pattern requires struct value at runtime");
-      } else {
-        auto *structTy = llvm::cast<llvm::StructType>(structVal->getType());
-        for (size_t i = 0; i < pattern->fieldPatterns.size(); ++i) {
-          const auto &fieldPattern = pattern->fieldPatterns[i];
-          if (i >= structTy->getNumElements()) {
-            error("Struct pattern field index out of range");
-            break;
-          }
-          llvm::Value *fieldVal = builder()->CreateExtractValue(
-              structVal, static_cast<unsigned>(i), "match.field");
-          if (!fieldPattern.bindingName.empty()) {
-            boundNames.push_back(fieldPattern.bindingName);
-            llvm::AllocaInst *binding = createEntryAlloca(
-                fieldVal->getType(), fieldPattern.bindingName + ".bind");
-            builder()->CreateStore(fieldVal, binding);
-            namedValues_[fieldPattern.bindingName] = binding;
-          } else if (fieldPattern.value) {
-            llvm::Value *fieldCond =
-                emitPatternCond(fieldPattern.value.get(), fieldVal);
-            if (!fieldCond) {
-              error("Unsupported struct field pattern comparison");
-            } else {
-              cond = cond ? builder()->CreateAnd(cond, fieldCond,
-                                                 "match.struct.and")
-                          : fieldCond;
-            }
+        return;
+      }
+      auto *structTy = llvm::cast<llvm::StructType>(structVal->getType());
+      for (size_t i = 0; i < structPattern->fieldPatterns.size(); ++i) {
+        const auto &fieldPattern = structPattern->fieldPatterns[i];
+        if (i >= structTy->getNumElements()) {
+          error("Struct pattern field index out of range");
+          break;
+        }
+        llvm::Value *fieldVal = builder()->CreateExtractValue(
+            structVal, static_cast<unsigned>(i), "match.field");
+        if (fieldPattern.nestedPattern) {
+          emitStructPattern(fieldPattern.nestedPattern.get(), fieldVal);
+        } else if (!fieldPattern.bindingName.empty()) {
+          boundNames.push_back(fieldPattern.bindingName);
+          llvm::AllocaInst *binding = createEntryAlloca(
+              fieldVal->getType(), fieldPattern.bindingName + ".bind");
+          builder()->CreateStore(fieldVal, binding);
+          namedValues_[fieldPattern.bindingName] = binding;
+        } else if (fieldPattern.value) {
+          llvm::Value *fieldCond =
+              emitPatternCond(fieldPattern.value.get(), fieldVal);
+          if (!fieldCond) {
+            error("Unsupported struct field pattern comparison");
+          } else {
+            cond = cond ? builder()->CreateAnd(cond, fieldCond,
+                                               "match.struct.and")
+                        : fieldCond;
           }
         }
       }
+    };
+    if (pattern && !pattern->structName.empty()) {
+      emitStructPattern(pattern, matchVal);
     } else if (!always && pattern && pattern->value) {
       cond = emitPatternCond(pattern->value.get(), matchVal);
       for (const auto &alternative : pattern->alternatives) {

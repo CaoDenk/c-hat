@@ -1410,6 +1410,24 @@ TEST_CASE("Integration: match struct destructuring", "[integration][match]") {
       "    if (classify(Point(0, 0)) != 0) { return 4; }\n"
       "    return 42;\n"
       "}\n") == 42);
+  // 嵌套结构解构。
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "struct Segment { Point a; Point b; }\n"
+      "func classify(Segment s) -> int {\n"
+      "    match (s) {\n"
+      "        Segment(Point(0, 0), Point(x, y)) => { return x * 10 + y; }\n"
+      "        Segment(Point(x1, y1), Point(x2, y2)) => {\n"
+      "            return x1 * 1000 + y1 * 100 + x2 * 10 + y2;\n"
+      "        }\n"
+      "    }\n"
+      "    return -1;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (classify(Segment(Point(0, 0), Point(3, 4))) != 34) { return 1; }\n"
+      "    if (classify(Segment(Point(1, 2), Point(3, 4))) != 1234) { return 2; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
   // 字段数量不匹配要被语义拒绝。
   REQUIRE(compileAndRun(
       "struct Point { int x; int y; }\n"

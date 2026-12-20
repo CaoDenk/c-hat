@@ -4102,16 +4102,15 @@ std::unique_ptr<ast::Pattern> Parser::parsePattern() {
           if (!fieldPattern) {
             return nullptr;
           }
-          if (!fieldPattern->structName.empty()) {
-            error("Nested struct pattern is not supported yet");
-            return nullptr;
-          }
           if (!fieldPattern->alternatives.empty()) {
             error("Alternatives are not supported inside struct pattern");
             return nullptr;
           }
           ast::StructFieldPattern field;
-          if (fieldPattern->isDefault) {
+          if (!fieldPattern->structName.empty()) {
+            field.nestedPattern =
+                std::shared_ptr<ast::Pattern>(fieldPattern.release());
+          } else if (fieldPattern->isDefault) {
             field.isWildcard = true;
           } else if (auto *ident = dynamic_cast<ast::Identifier *>(
                          fieldPattern->value.get())) {

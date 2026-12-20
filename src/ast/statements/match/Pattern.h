@@ -8,11 +8,14 @@
 namespace c_hat {
 namespace ast {
 
-// 结构体字段模式：绑定名 / 通配符 / 字面量或枚举值。
+class Pattern;
+
+// 结构体字段模式：绑定名 / 通配符 / 字面量或枚举值 / 嵌套结构模式。
 struct StructFieldPattern {
     std::string bindingName;
     bool isWildcard = false;
     std::unique_ptr<Expression> value;
+    std::shared_ptr<Pattern> nestedPattern;
 };
 
 // 模式
