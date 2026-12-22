@@ -3172,6 +3172,45 @@ SemanticAnalyzer::evaluateConstIntExpr(const ast::Expression *expr) {
     }
   }
   if (auto *binary = dynamic_cast<const ast::BinaryExpr *>(expr)) {
+    // 编译期字符串字面量比较：用于 `comptime if (field.name == "x")`。
+    if (binary->op == ast::BinaryExpr::Op::Eq ||
+        binary->op == ast::BinaryExpr::Op::Ne) {
+      auto decodeString = [](const ast::Expression *node)
+          -> std::optional<std::string> {
+        auto *literal = dynamic_cast<const ast::Literal *>(node);
+        if (!literal || literal->type != ast::Literal::Type::String) {
+          return std::nullopt;
+        }
+        std::string value = literal->value;
+        if (value.size() >= 2 && value.front() == '"' &&
+            value.back() == '"') {
+          value = value.substr(1, value.size() - 2);
+        }
+        std::string decoded;
+        for (size_t i = 0; i < value.size(); ++i) {
+          if (value[i] == '\\' && i + 1 < value.size()) {
+            char next = value[i + 1];
+            if (next == 'n') decoded += '\n';
+            else if (next == 't') decoded += '\t';
+            else if (next == 'r') decoded += '\r';
+            else decoded += next;
+            ++i;
+          } else {
+            decoded += value[i];
+          }
+        }
+        return decoded;
+      };
+      auto leftString = decodeString(binary->left.get());
+      auto rightString = decodeString(binary->right.get());
+      if (leftString && rightString) {
+        bool equal = *leftString == *rightString;
+        if (binary->op == ast::BinaryExpr::Op::Ne) {
+          equal = !equal;
+        }
+        return equal ? 1LL : 0LL;
+      }
+    }
     auto left = evaluateConstIntExpr(binary->left.get());
     auto right = evaluateConstIntExpr(binary->right.get());
     if (!left || !right) {
@@ -4572,11 +4611,33 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
             dynamic_cast<ast::MemberExpr *>(forStmt->condition.get())) {
       auto *refl =
           dynamic_cast<ast::ReflectionExpr *>(member->object.get());
-      if (refl && refl->kind == ast::ReflectionExpr::TargetKind::Type &&
-          (member->member == "fields" || member->member == "methods")) {
+      if (refl && (member->member == "fields" || member->member == "methods")) {
         std::string typeName;
-        if (auto *named = dynamic_cast<ast::NamedType *>(refl->type.get())) {
-          typeName = named->name;
+        if (refl->kind == ast::ReflectionExpr::TargetKind::Type) {
+          if (auto *named = dynamic_cast<ast::NamedType *>(refl->type.get())) {
+            typeName = named->name;
+          }
+        } else if (refl->kind == ast::ReflectionExpr::TargetKind::Typeof &&
+                   refl->expression) {
+          auto reflectedType = analyzeExpression(refl->expression.get());
+          while (reflectedType) {
+            if (auto ro = std::dynamic_pointer_cast<types::ReadonlyType>(
+                    reflectedType)) {
+              reflectedType = ro->getBaseType();
+            } else if (auto ref = std::dynamic_pointer_cast<types::ReferenceType>(
+                           reflectedType)) {
+              reflectedType = ref->getBaseType();
+            } else if (auto ptr = std::dynamic_pointer_cast<types::PointerType>(
+                           reflectedType)) {
+              reflectedType = ptr->getPointeeType();
+            } else {
+              break;
+            }
+          }
+          if (auto classType =
+                  std::dynamic_pointer_cast<types::ClassType>(reflectedType)) {
+            typeName = classType->getName();
+          }
         }
         const TypeMetadata *metadata =
             typeName.empty() ? nullptr

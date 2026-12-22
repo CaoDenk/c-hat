@@ -567,6 +567,23 @@ TEST_CASE("Integration: comptime unrolls @T.fields and @T.methods",
       "    }\n"
       "    return r;\n"
       "}\n") == 35);
+
+  // @typeof(expr).fields 与编译期字符串比较（comptime if (field.name == "x")）。
+  REQUIRE(compileAndRun(
+      "struct Point {\n"
+      "    int x;\n"
+      "    int y;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Point p = Point(10, 20);\n"
+      "    int r = 0;\n"
+      "    comptime for (var f : @typeof(p).fields) {\n"
+      "        comptime if (f.name == \"x\") { r += p.[f]; }\n"
+      "        comptime if (f.name == \"y\") { r += p.[f] * 2; }\n"
+      "        comptime if (f.name != \"z\") { r += 1; }\n"
+      "    }\n"
+      "    return r;\n"
+      "}\n") == 52);
 }
 
 TEST_CASE("Integration: foreach", "[integration][foreach]") {
