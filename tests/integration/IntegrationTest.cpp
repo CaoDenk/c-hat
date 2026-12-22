@@ -584,6 +584,22 @@ TEST_CASE("Integration: comptime unrolls @T.fields and @T.methods",
       "    }\n"
       "    return r;\n"
       "}\n") == 52);
+
+  // field.type 与 typeof(内置类型) 的编译期比较。
+  REQUIRE(compileAndRun(
+      "struct Point {\n"
+      "    int x;\n"
+      "    long y;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    int r = 0;\n"
+      "    comptime for (var f : @Point.fields) {\n"
+      "        comptime if (f.type == typeof(int)) { r += 10; }\n"
+      "        comptime if (typeof(long) == f.type) { r += 20; }\n"
+      "        comptime if (f.type != typeof(int)) { r += 1; }\n"
+      "    }\n"
+      "    return r;\n"
+      "}\n") == 31);
 }
 
 TEST_CASE("Integration: foreach", "[integration][foreach]") {

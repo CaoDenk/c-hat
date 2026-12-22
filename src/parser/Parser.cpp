@@ -2794,6 +2794,15 @@ std::unique_ptr<ast::Expression> Parser::parseUnaryExpr() {
     return std::make_unique<ast::SizeofExpr>(std::move(type));
   } else if (match(lexer::TokenType::Typeof)) {
     expect(lexer::TokenType::LParen, "Expected '(' after 'typeof'");
+    // typeof(int) 这类类型目标与 typeof(expr) 区分：仅在内置类型关键字时尝试类型解析。
+    if (isTypeKeyword()) {
+      ParserState typeState = saveState();
+      auto targetType = parseType();
+      if (targetType && match(lexer::TokenType::RParen)) {
+        return std::make_unique<ast::TypeofExpr>(std::move(targetType));
+      }
+      restoreState(typeState);
+    }
     auto expr = parseExpression();
     if (!expr) {
       error("Expected expression in typeof expression");

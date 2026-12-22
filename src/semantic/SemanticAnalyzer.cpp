@@ -4275,6 +4275,46 @@ std::unique_ptr<ast::Expression> rewriteMetaExpr(
     return expr;
   }
   if (auto *binary = dynamic_cast<ast::BinaryExpr *>(expr.get())) {
+    // field.type == typeof(T) / typeof(T) == field.type 编译期折叠。
+    if (binary->op == ast::BinaryExpr::Op::Eq ||
+        binary->op == ast::BinaryExpr::Op::Ne) {
+      auto isFieldTypeAccess = [&](const ast::Expression *candidate) {
+        auto *member = dynamic_cast<const ast::MemberExpr *>(candidate);
+        if (!member || member->member != "type") {
+          return false;
+        }
+        auto *objIdent =
+            dynamic_cast<const ast::Identifier *>(member->object.get());
+        return objIdent && objIdent->name == loopVar;
+      };
+      auto getTypeofTarget = [](const ast::Expression *candidate)
+          -> const ast::Type * {
+        auto *typeofExpr = dynamic_cast<const ast::TypeofExpr *>(candidate);
+        return typeofExpr && typeofExpr->targetType
+                   ? typeofExpr->targetType.get()
+                   : nullptr;
+      };
+      const ast::Type *targetType = nullptr;
+      if (isFieldTypeAccess(binary->left.get())) {
+        targetType = getTypeofTarget(binary->right.get());
+      } else if (isFieldTypeAccess(binary->right.get())) {
+        targetType = getTypeofTarget(binary->left.get());
+      }
+      auto typeProp = props.find("type");
+      if (targetType && typeProp != props.end()) {
+        std::string fieldTypeName = typeProp->second.value;
+        if (fieldTypeName.size() >= 2 && fieldTypeName.front() == '"' &&
+            fieldTypeName.back() == '"') {
+          fieldTypeName = fieldTypeName.substr(1, fieldTypeName.size() - 2);
+        }
+        bool equal = fieldTypeName == targetType->toString();
+        if (binary->op == ast::BinaryExpr::Op::Ne) {
+          equal = !equal;
+        }
+        return std::make_unique<ast::Literal>(ast::Literal::Type::Boolean,
+                                              equal ? "true" : "false");
+      }
+    }
     binary->left = rewriteMetaExpr(std::move(binary->left), loopVar, props,
                                    isFieldLoop, fieldName, indexVarName);
     binary->right = rewriteMetaExpr(std::move(binary->right), loopVar, props,
@@ -4700,6 +4740,8 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
                                   field.isPublic ? "true" : "false"};
             props["is_mutable"] = {ast::Literal::Type::Boolean,
                                    field.isMutable ? "true" : "false"};
+            props["type"] = {ast::Literal::Type::String,
+                             "\"" + escapeLiteral(field.typeName) + "\""};
           } else {
             const auto &method = metadata->methods[idx];
             entryName = method.name;
@@ -7806,11 +7848,12 @@ SemanticAnalyzer::analyzeSizeofExpr(ast::SizeofExpr *sizeofExpr) {
 
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeTypeofExpr(ast::TypeofExpr *typeofExpr) {
-  // typeof(expr) 返回 Type 类型
-  if (typeofExpr->expr) {
+  // typeof(expr) / typeof(Type) 返回 typeinfo 类型
+  if (typeofExpr->targetType) {
+    analyzeType(typeofExpr->targetType.get());
+  } else if (typeofExpr->expr) {
     analyzeExpression(typeofExpr->expr.get());
   }
-  // 返回 typeinfo 类型
   auto typeInfoType = std::make_shared<types::ClassType>("typeinfo");
   return typeInfoType;
 }
