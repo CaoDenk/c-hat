@@ -12,6 +12,9 @@ std::string TupleType::toString() const {
             oss << ", ";
         }
         oss << elementTypes[i]->toString();
+        if (i < fieldNames.size() && !fieldNames[i].empty()) {
+            oss << " " << fieldNames[i];
+        }
     }
     oss << ")";
     return oss.str();

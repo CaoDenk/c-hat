@@ -7783,7 +7783,7 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
       }
     }
   }
-  if (!propertyOwner.empty()) {
+  if (!memberExpr->tupleFieldAccess && !propertyOwner.empty()) {
     auto getterIt = functions_.find(propertyOwner + "_get_" + memberName);
     std::string getterOwner = propertyOwner;
     while (getterIt == functions_.end()) {
@@ -7874,19 +7874,22 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
   }
 
   // 语义层不填 memberIndex；用当前类/结构体的字段表补上。
-  std::string structName = memberExpr->structName;
-  if (structName.empty()) {
-    structName = semanticOwnerName;
-  }
-  if (structName.empty()) {
-    structName = currentClassName_;
-  }
-  if (!structName.empty()) {
-    auto infoIt = structInfo_.find(structName);
-    if (infoIt != structInfo_.end()) {
-      auto fieldIt = infoIt->second.find(memberName);
-      if (fieldIt != infoIt->second.end()) {
-        idx = fieldIt->second;
+  std::string structName;
+  if (!memberExpr->tupleFieldAccess) {
+    structName = memberExpr->structName;
+    if (structName.empty()) {
+      structName = semanticOwnerName;
+    }
+    if (structName.empty()) {
+      structName = currentClassName_;
+    }
+    if (!structName.empty()) {
+      auto infoIt = structInfo_.find(structName);
+      if (infoIt != structInfo_.end()) {
+        auto fieldIt = infoIt->second.find(memberName);
+        if (fieldIt != infoIt->second.end()) {
+          idx = fieldIt->second;
+        }
       }
     }
   }
@@ -12471,6 +12474,49 @@ LLVMCodeGenerator::getExpressionLValue(std::unique_ptr<ast::Expression> expr) {
         return global;
       }
     }
+    if (memberExpr->tupleFieldAccess) {
+      std::shared_ptr<types::Type> ownerType;
+      if (semanticModel_) {
+        ownerType = getExpressionSemanticType(memberExpr->object.get());
+      }
+      while (ownerType) {
+        if (auto ref =
+                std::dynamic_pointer_cast<types::ReferenceType>(ownerType)) {
+          ownerType = ref->getBaseType();
+        } else if (auto ro =
+                       std::dynamic_pointer_cast<types::ReadonlyType>(ownerType)) {
+          ownerType = ro->getBaseType();
+        } else if (auto ptr =
+                       std::dynamic_pointer_cast<types::PointerType>(ownerType)) {
+          ownerType = ptr->getPointeeType();
+        } else {
+          break;
+        }
+      }
+      if (!ownerType || !ownerType->isTuple()) {
+        return nullptr;
+      }
+      auto *tupleStructType =
+          llvm::dyn_cast_or_null<llvm::StructType>(lowerSemanticType(ownerType));
+      if (!tupleStructType) {
+        return nullptr;
+      }
+      llvm::Value *objectPtr =
+          getExpressionLValue(std::move(memberExpr->object));
+      if (!objectPtr) {
+        return nullptr;
+      }
+      if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(objectPtr)) {
+        if (alloca->getAllocatedType()->isPointerTy()) {
+          objectPtr = builder()->CreateLoad(alloca->getAllocatedType(), alloca,
+                                            "tuple.obj.load");
+        }
+      }
+      return builder()->CreateStructGEP(tupleStructType, objectPtr,
+                                        memberExpr->memberIndex,
+                                        memberExpr->member + ".ptr");
+    }
+
     std::string structName = memberExpr->structName;
     if (structName.empty()) {
       structName = currentClassName_;

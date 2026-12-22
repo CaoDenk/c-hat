@@ -8409,6 +8409,23 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
     return nullptr;
   }
 
+  // 命名元组字段访问：p.x / p.y。
+  if (objectType->isTuple()) {
+    auto tupleType = std::dynamic_pointer_cast<types::TupleType>(objectType);
+    if (!tupleType) {
+      error("Invalid tuple type in member expression", *memberExpr);
+      return nullptr;
+    }
+    int fieldIndex = tupleType->getFieldIndex(memberExpr->member);
+    if (fieldIndex < 0) {
+      error("Unknown tuple field: " + memberExpr->member, *memberExpr);
+      return nullptr;
+    }
+    memberExpr->memberIndex = static_cast<unsigned>(fieldIndex);
+    memberExpr->tupleFieldAccess = true;
+    return tupleType->getElementTypes()[static_cast<size_t>(fieldIndex)];
+  }
+
   // 接口方法访问：接口指针指向实现类对象，调用按接口槽位动态派发。
   if (objectType->isInterface()) {
     auto interfaceType =
@@ -9690,6 +9707,26 @@ SemanticAnalyzer::analyzeTupleType(const ast::TupleType *tupleType) {
       return nullptr;
     }
     elementTypes.push_back(type);
+  }
+  if (!tupleType->fieldNames.empty()) {
+    if (tupleType->fieldNames.size() != elementTypes.size()) {
+      error("Named tuple field name count does not match element count",
+            *tupleType);
+      return nullptr;
+    }
+    std::set<std::string> seenNames;
+    for (const auto &name : tupleType->fieldNames) {
+      if (name.empty()) {
+        error("Named tuple fields must all have names", *tupleType);
+        return nullptr;
+      }
+      if (!seenNames.insert(name).second) {
+        error("Duplicate named tuple field: " + name, *tupleType);
+        return nullptr;
+      }
+    }
+    return std::make_shared<types::TupleType>(elementTypes,
+                                              tupleType->fieldNames);
   }
   return std::make_shared<types::TupleType>(elementTypes);
 }

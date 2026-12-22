@@ -176,6 +176,7 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
     cloned->virtualDispatch = member->virtualDispatch;
     cloned->interfaceValueDispatch = member->interfaceValueDispatch;
     cloned->movableReceiverCall = member->movableReceiverCall;
+    cloned->tupleFieldAccess = member->tupleFieldAccess;
     return cloned;
   }
   if (auto *subscript = dynamic_cast<const SubscriptExpr *>(expr)) {

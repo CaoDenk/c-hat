@@ -365,8 +365,9 @@ std::unique_ptr<ast::Declaration> Parser::parseDeclaration() {
       kind = ast::VariableKind::Let;
     }
 
-    // 检查是否是元组解构（接下来是 ( ）
-    if (check(lexer::TokenType::LParen)) {
+    // 检查是否是元组解构（接下来是 ( 且不是元组类型变量声明）
+    if (check(lexer::TokenType::LParen) &&
+        !isTupleTypeVariableDeclaration()) {
       // 尝试解析元组解构声明
       auto tupleDestructuringDecl =
           parseTupleDestructuringDecl(specifiers, isLate, kind);
@@ -708,12 +709,8 @@ std::unique_ptr<ast::VariableDecl> Parser::tryParseVariableDecl() {
       kind = ast::VariableKind::Let;
     }
 
-    // 检查是否是元组解构（接下来是 ( ）
-    if (check(lexer::TokenType::LParen)) {
-      restoreState(state);
-      return nullptr;
-    }
-
+    // 元组类型变量声明（如 `(int x, int y) p = ...;`）不再在这里排除，
+// 由 tryParseVariableDecl 解析；元组解构由 parseDeclaration/parseStatement 先判断。
     std::unique_ptr<ast::Node> type;
     // Explicit 必须写类型；late let 也必须写类型；late var 仍然非法。
     if (kind == ast::VariableKind::Explicit ||
@@ -2158,8 +2155,9 @@ std::unique_ptr<ast::Statement> Parser::parseStatement() {
       kind = ast::VariableKind::Let;
     }
 
-    // 检查是否是元组解构（接下来是 ( ）
-    if (check(lexer::TokenType::LParen)) {
+    // 检查是否是元组解构（接下来是 ( 且不是元组类型变量声明）
+    if (check(lexer::TokenType::LParen) &&
+        !isTupleTypeVariableDeclaration()) {
       // 尝试解析元组解构声明
       auto tupleDestructuringDecl =
           parseTupleDestructuringDecl(specifiers, isLate, kind);
@@ -3713,10 +3711,17 @@ std::unique_ptr<ast::Type> Parser::parseType() {
     advance(); // 消费 LParen
 
     std::vector<std::unique_ptr<ast::Type>> elementTypes;
+    std::vector<std::string> fieldNames;
     if (!check(lexer::TokenType::RParen)) {
       do {
         // 使用 parseBasicType 而不是 parseType，避免消耗逗号
         elementTypes.push_back(parseBasicType());
+        std::string fieldName;
+        if (check(lexer::TokenType::Identifier)) {
+          fieldName = currentToken->getValue();
+          advance();
+        }
+        fieldNames.push_back(std::move(fieldName));
       } while (match(lexer::TokenType::Comma));
     }
 
@@ -3727,9 +3732,27 @@ std::unique_ptr<ast::Type> Parser::parseType() {
       return nullptr;
     }
 
+    bool hasNamed = false;
+    bool hasUnnamed = false;
+    for (const auto &name : fieldNames) {
+      if (name.empty()) {
+        hasUnnamed = true;
+      } else {
+        hasNamed = true;
+      }
+    }
+    if (hasNamed && hasUnnamed) {
+      error("Named tuple type requires names for all elements");
+      return nullptr;
+    }
+    if (!hasNamed) {
+      fieldNames.clear();
+    }
+
     // 检查是否是只读类型
     std::unique_ptr<ast::Type> tupleType =
-        std::make_unique<ast::TupleType>(std::move(elementTypes));
+        std::make_unique<ast::TupleType>(std::move(elementTypes),
+                                         std::move(fieldNames));
     if (match(lexer::TokenType::Not)) {
       tupleType = std::make_unique<ast::ReadonlyType>(std::move(tupleType));
     }
@@ -4244,6 +4267,26 @@ std::vector<std::unique_ptr<ast::Requirement>> Parser::parseRequirementList() {
   }
 
   return requirements;
+}
+
+// 检查当前 '(' 是否开始一个元组类型变量声明（如 `(int x, int y) p = ...;`），
+// 以区别于元组解构声明 `(a, b) = ...;`。
+bool Parser::isTupleTypeVariableDeclaration() {
+  if (!check(lexer::TokenType::LParen)) {
+    return false;
+  }
+  ParserState state = saveState();
+  bool result = false;
+  try {
+    auto type = parseType();
+    if (type && check(lexer::TokenType::Identifier)) {
+      result = true;
+    }
+  } catch (...) {
+    result = false;
+  }
+  restoreState(state);
+  return result;
 }
 
 // 检查当前token是否为类型开始

@@ -25,6 +25,7 @@ public:
     cloned->virtualDispatch = virtualDispatch;
     cloned->interfaceValueDispatch = interfaceValueDispatch;
     cloned->movableReceiverCall = movableReceiverCall;
+    cloned->tupleFieldAccess = tupleFieldAccess;
     return cloned;
   }
 
@@ -38,6 +39,8 @@ public:
   bool interfaceValueDispatch = false;
   // 调用 self~ 移动接收者方法：调用点会消费接收者变量。
   bool movableReceiverCall = false;
+  // 命名元组字段访问（memberIndex 为字段下标）。
+  bool tupleFieldAccess = false;
 };
 
 } // namespace ast

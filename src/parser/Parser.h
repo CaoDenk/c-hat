@@ -369,6 +369,7 @@ private:
 
   // 检查当前token是否为类型关键字
   bool isTypeKeyword() const;
+  bool isTupleTypeVariableDeclaration();
 
   // 保存和恢复解析状态（用于尝试解析）
   struct ParserState {

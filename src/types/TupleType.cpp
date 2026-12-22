@@ -7,6 +7,11 @@ namespace types {
 TupleType::TupleType(std::vector<std::shared_ptr<Type>> elementTypes)
     : elementTypes(std::move(elementTypes)) {}
 
+TupleType::TupleType(std::vector<std::shared_ptr<Type>> elementTypes,
+                     std::vector<std::string> fieldNames)
+    : elementTypes(std::move(elementTypes)),
+      fieldNames(std::move(fieldNames)) {}
+
 std::string TupleType::toString() const {
   std::string result = "(";
   for (size_t i = 0; i < elementTypes.size(); i++) {
@@ -14,6 +19,9 @@ std::string TupleType::toString() const {
       result += ", ";
     }
     result += elementTypes[i]->toString();
+    if (i < fieldNames.size() && !fieldNames[i].empty()) {
+      result += " " + fieldNames[i];
+    }
   }
   result += ")";
   return result;

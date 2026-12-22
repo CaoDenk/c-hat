@@ -2508,6 +2508,63 @@ TEST_CASE("Integration: tuple access and destructuring", "[integration][tuple]")
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: named tuple field access", "[integration][tuple]") {
+  REQUIRE(compileAndRun(
+      "func sum((int a, int b) p) -> int {\n"
+      "    return p.a + p.b;\n"
+      "}\n"
+      "func make() -> (int x, int y) { return (10, 20); }\n"
+      "func main() -> int {\n"
+      "    (int x, int y) p = (10, 20);\n"
+      "    if (p.x != 10) { return 1; }\n"
+      "    if (p.y != 20) { return 2; }\n"
+      "    if (p[0] != 10) { return 3; }\n"
+      "    if (p[1] != 20) { return 4; }\n"
+      "    p.x = 30;\n"
+      "    p.y += 2;\n"
+      "    if (p.x != 30) { return 5; }\n"
+      "    if (p.y != 22) { return 6; }\n"
+      "    if (sum((1, 2)) != 3) { return 7; }\n"
+      "    var q = make();\n"
+      "    if (q.x != 10) { return 8; }\n"
+      "    if (q.y != 20) { return 9; }\n"
+      "    if (sum(q) != 30) { return 10; }\n"
+      "    var (a, b) = q;\n"
+      "    if (a != 10 || b != 20) { return 11; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 函数形参上的命名元组字段可读写。
+  REQUIRE(compileAndRun(
+      "func bump((int a, int b) p) -> int {\n"
+      "    p.a = p.a + 1;\n"
+      "    return p.a * 10 + p.b;\n"
+      "}\n"
+      "func main() -> int { return bump((1, 2)); }\n") == 22);
+
+  // 未知字段名、无名元组字段访问、重复字段名均报错。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    (int x, int y) p = (1, 2);\n"
+      "    return p.z;\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var p = (1, 2);\n"
+      "    return p.x;\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    (int x, int x) p = (1, 2);\n"
+      "    return p.x;\n"
+      "}\n") == -2);
+  REQUIRE(parseRejects(
+      "func main() -> int {\n"
+      "    (int x, int) p = (1, 2);\n"
+      "    return 0;\n"
+      "}\n"));
+}
+
 TEST_CASE("Integration: tuple ordered comparison", "[integration][tuple]") {
   // 逐元素字典序：先比较第一个不同元素，包含嵌套元组与浮点字段。
   REQUIRE(compileAndRun(
