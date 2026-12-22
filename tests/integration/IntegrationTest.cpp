@@ -1230,6 +1230,27 @@ TEST_CASE("Integration: new array and delete[]", "[integration][array]") {
       "    delete[] a;\n"
       "    return r;\n"
       "}\n") == 45);
+
+  // 运行时大小的 new T[n]：分配、写入、返回切片并释放。
+  REQUIRE(compileAndRun(
+      "func make_fill(byte fill, long n) -> byte[] {\n"
+      "    var a = new byte[n];\n"
+      "    long i = 0;\n"
+      "    while (i < n) { a[i] = fill; i = i + 1; }\n"
+      "    return a;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    long n = 33;\n"
+      "    var a = new byte[n];\n"
+      "    a[0] = 65;\n"
+      "    a[32] = 66;\n"
+      "    if (a.len != 33 || a[0] != 65 || a[32] != 66) { return 1; }\n"
+      "    var b = make_fill(67, 4);\n"
+      "    if (b.len != 4 || b[0] != 67 || b[3] != 67) { return 2; }\n"
+      "    delete[] a;\n"
+      "    delete[] b;\n"
+      "    return 42;\n"
+      "}\n") == 42);
 }
 
 TEST_CASE("Integration: semantic expression types", "[integration][types]") {
@@ -3414,6 +3435,24 @@ TEST_CASE("Integration: generic function monomorphization", "[integration][gener
       "    if (p + q > 41.9) { return 42; }\n"
       "    return 0;\n"
       "}\n") == 42);
+
+  // 模板参数不再要求与实参位置一一对应：按形参类型模式推导。
+  REQUIRE(compileAndRun(
+      "func pick<T>(int n, T value) -> T {\n"
+      "    if (n > 0) { return value; }\n"
+      "    return value;\n"
+      "}\n"
+      "func sum_with_bias<T>(int bias, T[] items) -> int {\n"
+      "    int s = bias;\n"
+      "    long i = 0;\n"
+      "    while (i < items.len) { s = s + items[i]; i = i + 1; }\n"
+      "    return s;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    int a = pick(1, 20);\n"
+      "    int[2] arr = [10, 12];\n"
+      "    return a + sum_with_bias(0, arr);\n"
+      "}\n") == 42);
 }
 
 TEST_CASE("Integration: generic class monomorphization", "[integration][generics]") {
@@ -3754,7 +3793,9 @@ func main() -> int {
     to_json(m, &w);
     if (!json_writer_matches(&w, "{\"text\":\"a\\\"b\\\\c\\nd\"}")) { return 1; }
     Msg raw = from_json(m, "{\"text\":\"a\\\"b\"}");
-    if (raw.text.len != 4) { return 2; }
+    if (raw.text.len != 3 || raw.text[0] != 97 || raw.text[1] != 34 || raw.text[2] != 98) { return 2; }
+    Msg back = from_json(m, "{\"text\":\"a\\\"b\\\\c\\nd\"}");
+    if (back.text.len != 7 || back.text[3] != 92 || back.text[5] != 10 || back.text[6] != 100) { return 5; }
     var small = new byte[4];
     JsonWriter w2 = json_writer(small, 4);
     to_json(m, &w2);
@@ -3763,6 +3804,61 @@ func main() -> int {
     JsonReader^ bad = new_json_reader("{\"id\": tru}");
     P q = from_json_reader(p, bad);
     if (!json_reader_failed(bad)) { return 4; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
+
+  SECTION("array fields and unicode string decoding") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(import std.serde;
+struct Data {
+    int[] ints;
+    long[] longs;
+    bool[] flags;
+    byte[] bytes;
+    byte![] text;
+}
+struct Wrap {
+    int id;
+    Data data;
+}
+func main() -> int {
+    var ints = new int[3];
+    ints[0] = 1; ints[1] = 0 - 2; ints[2] = 3;
+    var longs = new long[2];
+    longs[0] = 0 - 5;
+    long big = 987654321;
+    big = big * 1000;
+    longs[1] = big;
+    var flags = new bool[2];
+    flags[0] = true; flags[1] = false;
+    var bytes = new byte[3];
+    bytes[0] = 65; bytes[1] = 0; bytes[2] = 255;
+    Data d = Data(ints, longs, flags, bytes, "hi");
+    Wrap wv = Wrap(9, d);
+    var buf = new byte[512];
+    JsonWriter w = json_writer(buf, 512);
+    to_json(wv, &w);
+    if (!json_writer_matches(&w, "{\"id\":9,\"data\":{\"ints\":[1,-2,3],\"longs\":[-5,987654321000],\"flags\":[true,false],\"bytes\":[65,0,255],\"text\":\"hi\"}}")) {
+        return 1;
+    }
+    var e1 = new int[0]; var e2 = new long[0]; var e3 = new bool[0]; var e4 = new byte[0];
+    Data seed = Data(e1, e2, e3, e4, "zz");
+    Wrap parsed = from_json(Wrap(0, seed), "{\"data\":{\"text\":\"\\u4f60\\u597d \\uD83D\\uDE00 \\\"x\\\"\\n\",\"bytes\":[1, 2 , 3],\"flags\":[false,true,true],\"longs\":[-9,123],\"ints\":[ ]},\"id\":7}");
+    if (parsed.id != 7) { return 2; }
+    if (parsed.data.ints.len != 0) { return 3; }
+    if (parsed.data.bytes.len != 3 || parsed.data.bytes[0] != 1 || parsed.data.bytes[2] != 3) { return 4; }
+    if (parsed.data.longs.len != 2 || parsed.data.longs[0] != 0 - 9 || parsed.data.longs[1] != 123) { return 5; }
+    if (parsed.data.flags.len != 3 || parsed.data.flags[0] || !parsed.data.flags[1] || !parsed.data.flags[2]) { return 6; }
+    byte![] s = parsed.data.text;
+    if (s.len != 16) { return 7; }
+    if (s[0] != 0 - 28 || s[1] != 0 - 67 || s[2] != 0 - 96) { return 8; }
+    if (s[3] != 0 - 27 || s[4] != 0 - 91 || s[5] != 0 - 67) { return 9; }
+    if (s[6] != 32) { return 10; }
+    if (s[7] != 0 - 16 || s[8] != 0 - 97 || s[9] != 0 - 104 || s[10] != 0 - 128) { return 11; }
+    if (s[11] != 32 || s[12] != 34 || s[13] != 120 || s[14] != 34 || s[15] != 10) { return 12; }
     return 42;
 }
 )CH",

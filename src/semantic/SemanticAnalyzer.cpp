@@ -1273,6 +1273,93 @@ static std::string reflectionTypeName(const ast::Type *type) {
   return type->toString();
 }
 
+// 从形参类型模式中推导模板参数对应的语义类型。
+// 例如模式 T[] / T![] 接收切片或数组实参时，抽出元素类型作为 T。
+static bool inferTemplateArgumentFromPattern(
+    const ast::Type *pattern, const std::shared_ptr<types::Type> &source,
+    const std::string &templateParamName,
+    std::shared_ptr<types::Type> &inferred) {
+  if (!pattern || !source) {
+    return false;
+  }
+  if (auto *named = dynamic_cast<const ast::NamedType *>(pattern)) {
+    if (named->name == templateParamName) {
+      inferred = source;
+      return true;
+    }
+    return false;
+  }
+  if (auto *slice = dynamic_cast<const ast::SliceType *>(pattern)) {
+    std::shared_ptr<types::Type> elementType;
+    if (auto sliceType =
+            std::dynamic_pointer_cast<types::SliceType>(source)) {
+      elementType = sliceType->getElementType();
+    } else if (auto arrayType =
+                   std::dynamic_pointer_cast<types::ArrayType>(source)) {
+      elementType = arrayType->getElementType();
+    }
+    if (!elementType) {
+      return false;
+    }
+    return inferTemplateArgumentFromPattern(slice->baseType.get(),
+                                             elementType,
+                                             templateParamName, inferred);
+  }
+  if (auto *array = dynamic_cast<const ast::ArrayType *>(pattern)) {
+    std::shared_ptr<types::Type> elementType;
+    if (auto sliceType =
+            std::dynamic_pointer_cast<types::SliceType>(source)) {
+      elementType = sliceType->getElementType();
+    } else if (auto arrayType =
+                   std::dynamic_pointer_cast<types::ArrayType>(source)) {
+      elementType = arrayType->getElementType();
+    }
+    if (!elementType) {
+      return false;
+    }
+    return inferTemplateArgumentFromPattern(array->baseType.get(),
+                                             elementType,
+                                             templateParamName, inferred);
+  }
+  if (auto *pointer = dynamic_cast<const ast::PointerType *>(pattern)) {
+    std::shared_ptr<types::Type> pointeeType;
+    if (auto pointerType =
+            std::dynamic_pointer_cast<types::PointerType>(source)) {
+      pointeeType = pointerType->getPointeeType();
+    }
+    if (!pointeeType) {
+      return false;
+    }
+    return inferTemplateArgumentFromPattern(pointer->baseType.get(),
+                                             pointeeType,
+                                             templateParamName, inferred);
+  }
+  if (auto *reference = dynamic_cast<const ast::ReferenceType *>(pattern)) {
+    std::shared_ptr<types::Type> baseType = source;
+    if (auto referenceType =
+            std::dynamic_pointer_cast<types::ReferenceType>(source)) {
+      baseType = referenceType->getBaseType();
+    }
+    return inferTemplateArgumentFromPattern(reference->baseType.get(),
+                                             baseType, templateParamName,
+                                             inferred);
+  }
+  if (auto *readonly = dynamic_cast<const ast::ReadonlyType *>(pattern)) {
+    return inferTemplateArgumentFromPattern(readonly->baseType.get(), source,
+                                             templateParamName, inferred);
+  }
+  if (auto *nullable = dynamic_cast<const ast::NullableType *>(pattern)) {
+    return inferTemplateArgumentFromPattern(nullable->baseType.get(), source,
+                                             templateParamName, inferred);
+  }
+  if (auto *generic = dynamic_cast<const ast::GenericType *>(pattern)) {
+    // 对 Box<T> 这类泛型类型，先尝试按类型名/参数拆解；当前仅支持基础类型。
+    (void)generic;
+    return false;
+  }
+  return false;
+}
+
 void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
   ModulePrefixGuard moduleGuard(currentModulePrefix_, classDecl->modulePrefix);
   // 保存当前的类名
@@ -6527,29 +6614,40 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
       }
     }
 
-    // 隐式泛型调用：从实参类型推导模板参数（只做简单的一一对应推导）。
-    if (identifier->templateArgs.empty()) {
-      auto genericIt = genericFunctions_.find(identifier->name);
-      std::string genericLookupName = identifier->name;
-      if (genericIt == genericFunctions_.end() &&
-          !currentModulePrefix_.empty()) {
-        genericLookupName = currentModulePrefix_ + identifier->name;
-        genericIt = genericFunctions_.find(genericLookupName);
+    // 统一解析泛型函数名：原名、当前模块前缀名、模块导入别名。
+    auto resolveGenericFunction =
+        [&](const std::string &lookupName)
+        -> std::pair<std::string, ast::FunctionDecl *> {
+      auto it = genericFunctions_.find(lookupName);
+      if (it != genericFunctions_.end()) {
+        return {lookupName, it->second};
       }
-      if (genericIt == genericFunctions_.end()) {
-        for (const auto &alias : moduleFunctionAliases_) {
-          if (alias.name == identifier->name) {
-            genericIt = genericFunctions_.find(alias.linkName);
-            if (genericIt != genericFunctions_.end()) {
-              genericLookupName = alias.linkName;
-              break;
-            }
+      if (!currentModulePrefix_.empty()) {
+        std::string prefixedName = currentModulePrefix_ + lookupName;
+        it = genericFunctions_.find(prefixedName);
+        if (it != genericFunctions_.end()) {
+          return {prefixedName, it->second};
+        }
+      }
+      for (const auto &alias : moduleFunctionAliases_) {
+        if (alias.name == lookupName) {
+          it = genericFunctions_.find(alias.linkName);
+          if (it != genericFunctions_.end()) {
+            return {alias.linkName, it->second};
           }
         }
       }
-      if (genericIt != genericFunctions_.end() && !argTypes.empty()) {
+      return {"", nullptr};
+    };
+
+    // 隐式泛型调用：按形参类型模式从实参类型推导模板参数。
+    if (identifier->templateArgs.empty()) {
+      auto resolved = resolveGenericFunction(identifier->name);
+      const std::string genericLookupName = resolved.first;
+      ast::FunctionDecl *genericDecl = resolved.second;
+      if (genericDecl && !argTypes.empty()) {
         std::vector<ast::TemplateParameter *> templateParams;
-        for (const auto &param : genericIt->second->templateParams) {
+        for (const auto &param : genericDecl->templateParams) {
           if (auto *tp = dynamic_cast<ast::TemplateParameter *>(param.get())) {
             templateParams.push_back(tp);
           }
@@ -6557,35 +6655,34 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
         if (!templateParams.empty()) {
           std::vector<std::unique_ptr<ast::Type>> inferredStorage;
           std::vector<ast::Type *> inferred;
-          for (size_t i = 0; i < templateParams.size(); ++i) {
-            const auto &source = argTypes[std::min(i, argTypes.size() - 1)];
-            std::shared_ptr<types::Type> sourceForInference = source;
-
-            // T[] 参数：从实参数组/切片推导元素类型。
-            if (i < genericIt->second->params.size()) {
-              if (auto *param = dynamic_cast<ast::Parameter *>(
-                      genericIt->second->params[i].get())) {
-                if (auto *sliceType =
-                        dynamic_cast<ast::SliceType *>(param->type.get())) {
-                  if (auto *elemType =
-                          dynamic_cast<ast::NamedType *>(
-                              sliceType->baseType.get());
-                      elemType && elemType->name == templateParams[i]->name) {
-                    if (source->isArray()) {
-                      sourceForInference =
-                          std::dynamic_pointer_cast<types::ArrayType>(source)
-                              ->getElementType();
-                    } else if (source->isSlice()) {
-                      sourceForInference =
-                          std::dynamic_pointer_cast<types::SliceType>(source)
-                              ->getElementType();
-                    }
-                  }
-                }
+          for (const auto &templateParam : templateParams) {
+            std::shared_ptr<types::Type> inferredType;
+            bool found = false;
+            for (size_t pi = 0;
+                 pi < genericDecl->params.size() && pi < argTypes.size();
+                 ++pi) {
+              auto *param = dynamic_cast<ast::Parameter *>(
+                  genericDecl->params[pi].get());
+              if (!param) {
+                continue;
+              }
+              auto *paramType =
+                  dynamic_cast<ast::Type *>(param->type.get());
+              if (!paramType) {
+                continue;
+              }
+              if (inferTemplateArgumentFromPattern(
+                      paramType, argTypes[pi], templateParam->name,
+                      inferredType)) {
+                found = true;
+                break;
               }
             }
-
-            auto astType = astTypeFromSemanticType(sourceForInference);
+            if (!found || !inferredType) {
+              inferred.clear();
+              break;
+            }
+            auto astType = astTypeFromSemanticType(inferredType);
             if (!astType) {
               inferred.clear();
               break;
@@ -6616,10 +6713,13 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
         }
       }
       if (allTypes) {
-        if (auto *specialized =
-                instantiateGenericFunction(identifier->name, typeArgs)) {
-          identifier->name = specialized->name;
-          identifier->templateArgs.clear();
+        auto resolved = resolveGenericFunction(identifier->name);
+        if (!resolved.first.empty()) {
+          if (auto *specialized = instantiateGenericFunction(
+                  resolved.first, typeArgs)) {
+            identifier->name = specialized->name;
+            identifier->templateArgs.clear();
+          }
         }
       }
     }
@@ -7423,6 +7523,56 @@ SemanticAnalyzer::analyzeNewExpr(ast::NewExpr *newExpr) {
     return nullptr;
   }
   if (auto *typeNode = dynamic_cast<ast::Type *>(newExpr->type.get())) {
+    // new T[count]：元素数量允许是运行时整数表达式，结果总是 T[]。
+    // 这里不能走 analyzeArrayType 的“固定数组大小必须编译期常量”路径。
+    if (auto *arrayType = dynamic_cast<ast::ArrayType *>(typeNode)) {
+      if (!arrayType->baseType) {
+        error("new array expression requires an element type", *newExpr);
+        return nullptr;
+      }
+      auto *baseTypeNode =
+          dynamic_cast<ast::Type *>(arrayType->baseType.get());
+      if (!baseTypeNode) {
+        error("Invalid array element type in new expression", *newExpr);
+        return nullptr;
+      }
+      auto elementType = analyzeType(baseTypeNode);
+      if (!elementType) {
+        error("Invalid array element type in new expression", *newExpr);
+        return nullptr;
+      }
+      if (!arrayType->size) {
+        error("new array expression requires a size", *newExpr);
+        return nullptr;
+      }
+      auto sizeType = analyzeExpression(arrayType->size.get());
+      if (!sizeType) {
+        error("Invalid array size expression in new expression", *newExpr);
+        return nullptr;
+      }
+      bool isIntegerSize = false;
+      if (auto primitive =
+              std::dynamic_pointer_cast<types::PrimitiveType>(sizeType)) {
+        isIntegerSize = primitive->isInteger();
+      }
+      if (!isIntegerSize) {
+        error("new array size must be an integer expression", *newExpr);
+        return nullptr;
+      }
+      if (auto constSize = evaluateConstIntExpr(arrayType->size.get())) {
+        if (*constSize < 0) {
+          error("new array size must be a non-negative integer", *newExpr);
+          return nullptr;
+        }
+      }
+      if (!newExpr->args.empty()) {
+        error("new array expression cannot take constructor arguments",
+              *newExpr);
+        return nullptr;
+      }
+      return std::make_shared<types::SliceType>(elementType);
+    }
+
     auto allocatedType = analyzeType(typeNode);
     if (!allocatedType) {
       error("Invalid type in new expression", *newExpr);
@@ -7438,11 +7588,6 @@ SemanticAnalyzer::analyzeNewExpr(ast::NewExpr *newExpr) {
       hasConstructor = true;
     }
     (void)hasConstructor;
-    // new T[n] 返回 T[] 切片；new T(...) 返回 T^。
-    if (allocatedType->isArray()) {
-      auto arrayType = std::dynamic_pointer_cast<types::ArrayType>(allocatedType);
-      return std::make_shared<types::SliceType>(arrayType->getElementType());
-    }
     return types::TypeFactory::getPointerType(allocatedType, false);
   }
   error("Invalid type in new expression", *newExpr);

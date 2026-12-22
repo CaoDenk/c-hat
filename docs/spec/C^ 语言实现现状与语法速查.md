@@ -256,14 +256,14 @@ func main() -> int {
 - **不是** `func<T> foo(...)`。
 - 关联类型用 `T.Item`，不是 `T::Item`。
 - 泛型函数/类在调用点做单态化：`id<int>` 生成 `id__int`，`Box<int>` 生成 `Box__int`。
-- 支持显式类型实参；也支持简单推导（`id(42)`、`first(a)` 从 `T[]` 推导元素类型）。
+- 支持显式类型实参；也支持按形参类型模式推导（如 `id(42)`、`first(a)` 从 `T[]` 推导元素类型；模板参数不必位于第 i 个实参位置，支持 `T` / `T[]` / `T![]` / `T^` / `T&` 等模式）。
 - `concept X<T> = requires (T a, T b) { { a + b } -> T; };` 已能解析并参与检查。
 - 泛型结构体也支持单态化：`struct Point<T>` → `Point__int`，字段/方法可用。
 - 类声明上的 `where` 约束会在实例化时检查，例如 `class Box<T> where Comparable<T>`。
 - 泛型类显式值构造 `Box<int>(42)` 与省略类型参数构造 `Box(42)`（从构造函数参数反推 T，可配合 `let b = Box(42);` 或 `Box<int> b = Box(42);`；支持嵌套 `Box(Box(42))`）均已可用；也可继续使用 `new Box<int>(...)`。嵌套泛型 `Box<Box<int>>` 通过拆分 `>>` 支持；泛型结构体同样支持从构造参数反推（`let p = Point(40, 2);`）。
 - 限制：
   - concept 检查目前覆盖常见内置概念和 requires 中的二元运算/成员方法；关联类型、嵌套 requires、复杂表达式还不完整。
-  - 推导只做简单的一一对应；不根据返回类型/上下文推导。
+  - 推导按形参类型模式匹配，不根据返回类型/上下文推导；复杂嵌套泛型类型拆解仍有限。
 
 ## 7. 模块与 FFI
 
@@ -308,7 +308,7 @@ extern "C" {
 - 字符串字面量可传给 `byte![]` 形参（按 NUL 终止计算长度）
 - 数组/切片属性 `.len` / `.ptr`；`.len` 类型为 `long`，切片 ABI 长度字段为 `long`，切片区间 `a[start..end]` / `a[start..=end]`
 - 数组变量赋予切片时保留 backing array 别名；支持 `out int[]&` 初始化切片描述符
-- `new T[n]` 返回切片、`delete[]` 释放底层数组（本次修复）
+- `new T[n]` 返回切片、支持运行时整数 n，`delete[]` 释放底层数组（动态长度本次修复）
 - 元组下标 `t[N]`、解构、作为函数参数/返回值（本次修复）
 - `if/else`
 - `while` / `for` / `do-while`（`do-while` 本次修复）
@@ -317,7 +317,7 @@ extern "C" {
 - `+=` / `-=` / `*=` / `++` / `--`（本次修复）
 - `extern "C"` 调用 libc（如 `puts`）
 - `import` 模块递归加载并合并到主程序；支持限定函数/变量访问 `A.foo()` / `A.g` 和别名 `X.foo()`（基础 whole-program 模式，无独立模块 ABI）
-- 标准库模块已可导入并测试：`std.core`（min/max/abs/clamp）、`std.core.Types`、`std.math.basic`、`std.mem`（zero/copy/fill/equal）、`std.string`（length/equal/find/starts_with/ends_with）、`std.io.Console`（println/print_int/println_int/print_bool/print_long/println_long/print_double/println_double）、`std.serde`（静态反射 JSON 序列化/反序列化 v1：`JsonWriter` / `json_writer` / `to_json` / `json_writer_matches`、`JsonReader` / `new_json_reader` / `from_json` / `from_json_reader` / `json_reader_failed`；支持 `int` / `long` / `bool` / `byte![]` / 嵌套 struct、`[Skip]` 与未知字段跳过，字符串反序列化为零拷贝视图且暂不反转义）
+- 标准库模块已可导入并测试：`std.core`（min/max/abs/clamp）、`std.core.Types`、`std.math.basic`、`std.mem`（zero/copy/fill/equal）、`std.string`（length/equal/find/starts_with/ends_with）、`std.io.Console`（println/print_int/println_int/print_bool/print_long/println_long/print_double/println_double）、`std.serde`（静态反射 JSON 序列化/反序列化：`JsonWriter` / `json_writer` / `to_json` / `json_writer_matches`、`JsonReader` / `new_json_reader` / `from_json` / `from_json_reader` / `json_reader_failed`；支持 `int` / `long` / `bool` / `byte![]` / `byte[]` / `int[]` / `long[]` / `bool[]` / 嵌套 struct，`[Skip]` 与未知字段跳过；`byte![]` 为 JSON 字符串且写出转义控制字符，读取支持标准转义与 `\uXXXX` 代理对解码，有转义时堆上解码、无转义保持零拷贝视图；其他切片为 JSON 数组，解析时按运行时长度分配）
 - `new T(args)` 会把构造参数传给构造函数（本次修复）
 - 类方法调用 `p.m()` / `p->m()`、裸字段名与 `self.x` 访问（本次修复）
 - 属性 getter/setter：`public get x -> T` / `public set x(value: T)`（本次修复）
@@ -338,7 +338,7 @@ extern "C" {
 - `foreach`：数组、切片、`a..b` / `a..=b` 范围、可选的 index 变量
 - `try/catch/throw`：基础抛出/捕获、跨函数抛出、嵌套 try、`catch (...)`、按类型顺序匹配 catch、未匹配继续向外抛；catch 外 defer/析构不会被提前执行（本版为 setjmp/longjmp 实现）
 - `defer`：块级作用域；支持表达式和多语句块；正常块退出、return、throw 时按 LIFO 执行；含 defer 的中间函数也会在异常穿过时执行清理
-- 泛型函数单态化：`id<int>` / `max_of(40, 42)` / `first(a)` / 递归泛型
+- 泛型函数单态化：`id<int>` / `max_of(40, 42)` / `first(a)` / 递归泛型；隐式推导按形参类型模式匹配（`T` 不必位于第 i 个实参位置，支持 `T[]`/`T![]`/`T^`/`T&` 解包）
 - 泛型类单态化：`Box<int>` / `Box<double>`（字段、构造、方法、类级 `where`、显式/隐式值构造 `Box<int>(42)` / `Box(42)`、嵌套泛型 `Box<Box<int>>`）
 - 泛型结构体单态化：`Point<int>` / `Pair<int, double>`（字段、方法、值构造 `Point<int>(...)`）
 - concept 检查：`Addable` / `Comparable` 等内置概念，以及自定义 `requires` 的基础能力检查
@@ -440,7 +440,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 101 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数、泛型隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`）、`std.serde` 静态反射 JSON 序列化/反序列化（嵌套结构体、`[Skip]`、未知字段、转义与错误状态），共 351 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 101 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片（含运行时长度 `new T[n]`）、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数、泛型按形参模式推导与隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`）、`std.serde` 静态反射 JSON 序列化/反序列化（嵌套结构体、`[Skip]`、未知字段、数组字段、转义与 Unicode 解码、错误状态），共 354 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 
