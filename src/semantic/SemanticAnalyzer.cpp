@@ -2786,6 +2786,12 @@ ast::FunctionDecl *SemanticAnalyzer::instantiateGenericFunction(
   return raw;
 }
 
+namespace {
+std::unique_ptr<ast::Statement>
+rewriteComptimeLoopJumps(std::unique_ptr<ast::Statement> stmt,
+                         const std::string &brokenFlag);
+}
+
 ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
     const std::string &lookupName, ast::FunctionDecl *generic,
     const std::vector<std::shared_ptr<types::Type>> &argTypes,
@@ -3240,6 +3246,141 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
   rewriteStmt = [&](ast::Statement *stmt) -> bool {
     if (!stmt) {
       return true;
+    }
+    if (auto *comptimeStmt = dynamic_cast<ast::ComptimeStmt *>(stmt)) {
+      if (auto *comptimeFor =
+              dynamic_cast<ast::ComptimeForStmt *>(comptimeStmt->stmt.get())) {
+        auto *forStmt = comptimeFor->forStmt.get();
+        if (forStmt && forStmt->isForeach) {
+          if (auto *packId =
+                  dynamic_cast<ast::Identifier *>(forStmt->condition.get());
+              packId && packId->name == packName) {
+            auto *iterVar =
+                dynamic_cast<ast::VariableDecl *>(forStmt->init.get());
+            ast::VariableDecl *indexVar = nullptr;
+            if (forStmt->indexVar) {
+              indexVar =
+                  dynamic_cast<ast::VariableDecl *>(forStmt->indexVar.get());
+              if (!indexVar) {
+                error("comptime foreach index variable must be a variable "
+                      "declaration",
+                      *forStmt->indexVar);
+                return false;
+              }
+            }
+            if (!iterVar || iterVar->name.empty()) {
+              error("comptime for over pack requires an iteration variable",
+                    *forStmt);
+              return false;
+            }
+            if (!forStmt->body) {
+              return false;
+            }
+            const std::string brokenFlag =
+                "__c_hat_pk_broken_" +
+                std::to_string(comptimeUnrollCounter_++);
+            auto makeBindingStmt = [](const std::string &varName,
+                                      const std::string &initName,
+                                      ast::VariableKind kind) {
+              return std::make_unique<ast::VariableStmt>(
+                  std::make_unique<ast::VariableDecl>(
+                      "", false, kind, nullptr, varName,
+                      std::make_unique<ast::Identifier>(initName), false,
+                      false));
+            };
+            auto makeConstIndexStmt = [](const std::string &varName,
+                                         size_t value) {
+              return std::make_unique<ast::VariableStmt>(
+                  std::make_unique<ast::VariableDecl>(
+                      "", false, ast::VariableKind::Let,
+                      std::make_unique<ast::NamedType>("int"), varName,
+                      std::make_unique<ast::Literal>(
+                          ast::Literal::Type::Integer, std::to_string(value)),
+                      true, false));
+            };
+            auto makeGuardedIteration =
+                [&](std::vector<std::unique_ptr<ast::Node>> blockStatements) {
+                  auto iterBlock = std::make_unique<ast::CompoundStmt>(
+                      std::move(blockStatements));
+                  auto cond = std::make_unique<ast::UnaryExpr>(
+                      ast::UnaryExpr::Op::Not,
+                      std::make_unique<ast::Identifier>(brokenFlag));
+                  return std::make_unique<ast::IfStmt>(std::move(cond),
+                                                       std::move(iterBlock));
+                };
+            auto wrapLoopBody =
+                [&](std::unique_ptr<ast::Statement> clonedBody) {
+                  clonedBody = rewriteComptimeLoopJumps(std::move(clonedBody),
+                                                        brokenFlag);
+                  std::vector<std::unique_ptr<ast::Node>> doBodyStatements;
+                  doBodyStatements.push_back(std::move(clonedBody));
+                  auto doBody = std::make_unique<ast::CompoundStmt>(
+                      std::move(doBodyStatements));
+                  return std::make_unique<ast::DoWhileStmt>(
+                      std::move(doBody),
+                      std::make_unique<ast::Literal>(
+                          ast::Literal::Type::Boolean, "false"));
+                };
+            std::vector<std::unique_ptr<ast::Node>> iterations;
+            for (size_t i = 0; i < packValueNames.size(); ++i) {
+              auto clonedBody =
+                  ast::cloneStmtWithSubst(forStmt->body.get(), {});
+              if (!clonedBody) {
+                return false;
+              }
+              auto *bodyStmt =
+                  dynamic_cast<ast::Statement *>(clonedBody.get());
+              if (bodyStmt && !rewriteStmt(bodyStmt)) {
+                return false;
+              }
+              std::vector<std::unique_ptr<ast::Node>> blockStatements;
+              if (indexVar) {
+                blockStatements.push_back(
+                    makeConstIndexStmt(indexVar->name, i));
+              }
+              blockStatements.push_back(makeBindingStmt(
+                  iterVar->name, packValueNames[i], iterVar->kind));
+              blockStatements.push_back(
+                  wrapLoopBody(std::move(clonedBody)));
+              iterations.push_back(
+                  makeGuardedIteration(std::move(blockStatements)));
+            }
+            std::vector<std::unique_ptr<ast::Node>> outerStatements;
+            outerStatements.push_back(std::make_unique<ast::VariableStmt>(
+                std::make_unique<ast::VariableDecl>(
+                    "", false, ast::VariableKind::Var,
+                    std::make_unique<ast::NamedType>("bool"), brokenFlag,
+                    std::make_unique<ast::Literal>(
+                        ast::Literal::Type::Boolean, "false"),
+                    false, false)));
+            for (auto &iteration : iterations) {
+              outerStatements.push_back(std::move(iteration));
+            }
+            comptimeStmt->stmt =
+                std::make_unique<ast::CompoundStmt>(std::move(outerStatements));
+            return true;
+          }
+        }
+        if (forStmt) {
+          if (auto *initDecl =
+                  dynamic_cast<ast::VariableDecl *>(forStmt->init.get())) {
+            if (!rewriteExpr(initDecl->initializer)) {
+              return false;
+            }
+          }
+          return rewriteExpr(forStmt->condition) &&
+                 rewriteExpr(forStmt->update) &&
+                 rewriteStmt(forStmt->body.get());
+        }
+        return true;
+      }
+      if (auto *comptimeIf =
+              dynamic_cast<ast::ComptimeIfStmt *>(comptimeStmt->stmt.get())) {
+        return rewriteExpr(comptimeIf->condition) &&
+               rewriteStmt(comptimeIf->thenBranch.get()) &&
+               rewriteStmt(comptimeIf->elseBranch.get());
+      }
+      return rewriteStmt(comptimeStmt->stmt.get());
     }
     if (auto *compound = dynamic_cast<ast::CompoundStmt *>(stmt)) {
       for (auto &child : compound->statements) {

@@ -5452,6 +5452,56 @@ TEST_CASE("Integration: variadic pack fold and expansion",
       "}\n") == -2);
 }
 
+TEST_CASE("Integration: comptime for over variadic pack",
+          "[integration][generics][pack][comptime]") {
+  REQUIRE(compileAndRun(
+      "func sum_pack(int... xs) -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime for (var x : xs) {\n"
+      "        sum += x;\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n"
+      "func weighted_pack(int... xs) -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime foreach (var idx, var x : xs) {\n"
+      "        sum += idx * 100 + x;\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n"
+      "func filtered_pack(int... xs) -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime for (var x : xs) {\n"
+      "        if (x == 2) { continue; }\n"
+      "        if (x == 4) { break; }\n"
+      "        sum += x;\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n"
+      "func nested_pack(int... xs) -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime for (var x : xs) {\n"
+      "        comptime for (var y : xs) {\n"
+      "            sum += x * 10 + y;\n"
+      "        }\n"
+      "    }\n"
+      "    return sum;\n"
+      "}\n"
+      "func empty_pack(int... xs) -> int {\n"
+      "    int sum = 0;\n"
+      "    comptime for (var x : xs) { sum += x; }\n"
+      "    return sum;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (sum_pack(1, 2, 3) != 6) { return 1; }\n"
+      "    if (weighted_pack(7, 8) != 115) { return 2; }\n"
+      "    if (filtered_pack(1, 2, 3, 4, 5) != 4) { return 3; }\n"
+      "    if (nested_pack(1, 2, 3) != 198) { return 4; }\n"
+      "    if (empty_pack() != 0) { return 5; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: as checked class downcast",
           "[integration][cast][class]") {
   REQUIRE(compileAndRun(
