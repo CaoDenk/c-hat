@@ -2966,6 +2966,8 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
   // 避免与普通构造函数 C_C 冲突。
   bool isCopyCtor = false;
   bool isMoveCtor = false;
+  bool isCopyAssign = false;
+  bool isMoveAssign = false;
   if (isConstructor && funcDecl->params.size() == 1) {
     if (auto *param =
             dynamic_cast<ast::Parameter *>(funcDecl->params[0].get())) {
@@ -2978,6 +2980,23 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
             isMoveCtor = true;
           } else {
             isCopyCtor = true;
+          }
+        }
+      }
+    }
+  }
+  if (funcDecl->name == "operator=" && funcDecl->params.size() == 1) {
+    if (auto *param =
+            dynamic_cast<ast::Parameter *>(funcDecl->params[0].get())) {
+      if (auto *ref =
+              dynamic_cast<ast::ReferenceType *>(param->type.get())) {
+        if (auto *named =
+                dynamic_cast<ast::NamedType *>(ref->baseType.get());
+            named && named->name == className) {
+          if (ref->isMove) {
+            isMoveAssign = true;
+          } else {
+            isCopyAssign = true;
           }
         }
       }
@@ -3023,7 +3042,11 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
   std::string mangledName =
       isCopyCtor ? className + "__copy_ctor"
                  : isMoveCtor ? className + "__move_ctor"
-                              : className + "_" + funcDecl->name;
+                              : isCopyAssign ? className + "__copy_assign"
+                                             : isMoveAssign
+                                                   ? className + "__move_assign"
+                                                   : className + "_" +
+                                                         funcDecl->name;
   llvm::Function *function = module()->getFunction(mangledName);
   if (function && !function->empty()) {
     functions_[mangledName] = function;
@@ -5036,6 +5059,23 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
     ast::Expression *leftExpr = binaryExpr->left.get();
     std::string leftName;
     std::shared_ptr<types::Type> leftDtorType;
+    std::string leftAssignClassName;
+    if (semanticModel_) {
+      auto leftType = getExpressionSemanticType(leftExpr);
+      while (leftType) {
+        if (auto ref = std::dynamic_pointer_cast<types::ReferenceType>(leftType)) {
+          leftType = ref->getBaseType();
+        } else if (auto ro =
+                       std::dynamic_pointer_cast<types::ReadonlyType>(leftType)) {
+          leftType = ro->getBaseType();
+        } else {
+          break;
+        }
+      }
+      if (auto cls = std::dynamic_pointer_cast<types::ClassType>(leftType)) {
+        leftAssignClassName = cls->getName();
+      }
+    }
     if (auto *leftIdent = dynamic_cast<ast::Identifier *>(leftExpr)) {
       leftName = leftIdent->name;
       if (semanticModel_) {
@@ -5068,6 +5108,61 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
       targetType = targetAlloca->getAllocatedType();
     } else if (leftSemanticTarget) {
       targetType = leftSemanticTarget;
+    }
+
+    // 用户定义的拷贝/移动赋值运算符：a = b / a = b~。
+    if (!leftAssignClassName.empty() && targetType &&
+        targetType->isStructTy()) {
+      ast::Expression *rhsExpr = binaryExpr->right.get();
+      bool isMoveAssignRhs = false;
+      ast::Expression *innerRhs = rhsExpr;
+      if (auto *unary = dynamic_cast<ast::UnaryExpr *>(rhsExpr);
+          unary && unary->op == ast::UnaryExpr::Op::Move) {
+        isMoveAssignRhs = true;
+        innerRhs = unary->expr.get();
+      }
+      std::string opKey = leftAssignClassName +
+                          (isMoveAssignRhs ? "__move_assign"
+                                           : "__copy_assign");
+      auto assignIt = functions_.find(opKey);
+      if (assignIt != functions_.end() &&
+          expressionMatchesClass(innerRhs, leftAssignClassName)) {
+        llvm::Value *srcPtr = nullptr;
+        if (isMoveAssignRhs) {
+          if (auto *ident = dynamic_cast<ast::Identifier *>(innerRhs)) {
+            auto it = namedValues_.find(ident->name);
+            if (it != namedValues_.end() && it->second) {
+              srcPtr = it->second;
+              if (srcPtr == lhsPtr) {
+                srcPtr = nullptr;
+              } else {
+                disableDestructorFlagsForStorage(srcPtr);
+              }
+            }
+          }
+        } else if (dynamic_cast<ast::Identifier *>(innerRhs) ||
+                   dynamic_cast<ast::MemberExpr *>(innerRhs) ||
+                   dynamic_cast<ast::SubscriptExpr *>(innerRhs)) {
+          srcPtr = getExpressionLValue(cloneExpression(innerRhs));
+        }
+        if (srcPtr) {
+          builder()->CreateCall(assignIt->second, {lhsPtr, srcPtr});
+          if (!leftName.empty() && targetAlloca && leftDtorType) {
+            bool reenabled = false;
+            for (auto &entry : destructorEntries_) {
+              if (entry.storage == targetAlloca && entry.flag) {
+                builder()->CreateStore(
+                    llvm::ConstantInt::getTrue(context()), entry.flag);
+                reenabled = true;
+              }
+            }
+            if (!reenabled) {
+              registerDestructorForType(targetAlloca, leftDtorType);
+            }
+          }
+          return lhsPtr;
+        }
+      }
     }
 
     // 固定数组整体赋值：数组字面量直接写入目标存储。

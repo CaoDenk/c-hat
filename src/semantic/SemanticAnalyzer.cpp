@@ -937,7 +937,8 @@ void SemanticAnalyzer::analyzeFunctionDecl(
   bool isSpecialMember =
       currentClassType != nullptr &&
       (funcDecl->name == currentClassType->getName() ||
-       funcDecl->name == "~" + currentClassType->getName());
+       funcDecl->name == "~" + currentClassType->getName() ||
+       funcDecl->name == "operator=");
   if (!isSpecialMember && (!analyzeBody || currentClassType != nullptr)) {
     bool duplicateSignature = false;
     auto functionSymbols = symbolTable.lookupFunctionSymbols(funcDecl->name);
@@ -1852,6 +1853,28 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
         }
         if (!funcDecl->params.empty()) {
           error("Destructor cannot have parameters", *funcDecl);
+        }
+      } else if (funcDecl->name == "operator=") {
+        // 拷贝赋值 operator=(C& other) / 移动赋值 operator=(C~ other)
+        // 与拷贝/移动构造一样使用独立方法键，避免互相覆盖。
+        if (funcDecl->params.size() != 1) {
+          error("Assignment operator must take exactly one parameter", *funcDecl);
+        } else if (auto *param = dynamic_cast<ast::Parameter *>(
+                       funcDecl->params[0].get())) {
+          if (auto *ref =
+                  dynamic_cast<ast::ReferenceType *>(param->type.get())) {
+            if (auto *named =
+                    dynamic_cast<ast::NamedType *>(ref->baseType.get());
+                named && named->name == classDecl->name) {
+              methodKey = classDecl->name +
+                          (ref->isMove ? "__move_assign" : "__copy_assign");
+              if (classType->getMethods().count(methodKey) > 0) {
+                error(ref->isMove ? "Move assignment already defined"
+                                  : "Copy assignment already defined",
+                      *funcDecl);
+              }
+            }
+          }
         }
       }
 

@@ -961,6 +961,9 @@ std::unique_ptr<ast::FunctionDecl> Parser::parseFunctionDecl() {
         } else if (check(lexer::TokenType::Shr)) {
           name = "operator>>";
           advance();
+        } else if (check(lexer::TokenType::Assign)) {
+          name = "operator=";
+          advance();
         } else {
           error("Expected operator symbol after 'operator'");
           return nullptr;
@@ -1072,6 +1075,9 @@ std::unique_ptr<ast::FunctionDecl> Parser::parseFunctionDecl() {
         advance();
       } else if (check(lexer::TokenType::Shr)) {
         name = "operator>>";
+        advance();
+      } else if (check(lexer::TokenType::Assign)) {
+        name = "operator=";
         advance();
       } else {
         error("Expected operator symbol after 'operator'");

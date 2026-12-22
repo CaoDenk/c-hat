@@ -1726,6 +1726,59 @@ TEST_CASE("Integration: copy and move constructors v1",
       "func main() -> int { return 0; }\n") == -2);
 }
 
+TEST_CASE("Integration: copy and move assignment operators v1",
+          "[integration][assign][copy][move]") {
+  REQUIRE(compileAndRun(
+      "var assigned = 0;\n"
+      "var closed = 0;\n"
+      "class Buf {\n"
+      "    public int val;\n"
+      "    public Buf(int v) { val = v; }\n"
+      "    public operator=(Buf& other) { assigned = assigned + 1; val = other.val + 20; }\n"
+      "    public operator=(Buf~ other) { assigned = assigned + 10; val = other.val + 30; other.val = 0; }\n"
+      "    public ~Buf() { closed = closed + 1; }\n"
+      "}\n"
+      "func copy_to(Buf& dst, Buf& src) { dst = src; }\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        Buf a = Buf(5);\n"
+      "        Buf b = Buf(7);\n"
+      "        b = a;\n"
+      "        if (b.val != 25 || assigned != 1) { return 1; }\n"
+      "        copy_to(&b, &a);\n"
+      "        if (b.val != 25 || assigned != 2) { return 2; }\n"
+      "        b = a~;\n"
+      "        if (b.val != 35 || assigned != 12) { return 3; }\n"
+      "    }\n"
+      "    if (closed != 1) { return 4; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 未定义赋值运算符时保持原有按位赋值语义。
+  REQUIRE(compileAndRun(
+      "class Plain {\n"
+      "    public int v;\n"
+      "    public Plain(int x) { v = x; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Plain a = Plain(40);\n"
+      "    Plain b = Plain(0);\n"
+      "    b = a;\n"
+      "    if (b.v != 40) { return 1; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 重复定义拷贝赋值运算符报语义错误。
+  REQUIRE(compileAndRun(
+      "class X {\n"
+      "    public int v;\n"
+      "    public X(int x) { v = x; }\n"
+      "    public operator=(X& a) { v = a.v; }\n"
+      "    public operator=(X& b) { v = b.v; }\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+}
+
 TEST_CASE("Integration: returning views of local stack storage is rejected",
           "[integration][lifetime]") {
   // 局部数组返回为切片 / 切片区间 / .ptr 指针。
