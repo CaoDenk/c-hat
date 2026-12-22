@@ -4746,7 +4746,8 @@ std::unique_ptr<ast::Expression> rewriteMetaExpr(
     if (auto *calleeMember =
             dynamic_cast<ast::MemberExpr *>(call->callee.get())) {
       if ((calleeMember->member == "attr_string" ||
-           calleeMember->member == "attr_int") &&
+           calleeMember->member == "attr_int" ||
+           calleeMember->member == "attr_bool") &&
           !call->args.empty()) {
         if (auto *objIdent =
                 dynamic_cast<ast::Identifier *>(calleeMember->object.get());
@@ -4756,7 +4757,9 @@ std::unique_ptr<ast::Expression> rewriteMetaExpr(
             std::string key =
                 std::string(calleeMember->member == "attr_string"
                                 ? "__attr_string:"
-                                : "__attr_int:") +
+                                : (calleeMember->member == "attr_int"
+                                       ? "__attr_int:"
+                                       : "__attr_bool:")) +
                 *attrName;
             if (call->args.size() >= 2) {
               if (auto *selectorLit = dynamic_cast<ast::Literal *>(
@@ -4781,6 +4784,10 @@ std::unique_ptr<ast::Expression> rewriteMetaExpr(
             if (calleeMember->member == "attr_string") {
               return std::make_unique<ast::Literal>(
                   ast::Literal::Type::String, "\"\"");
+            }
+            if (calleeMember->member == "attr_bool") {
+              return std::make_unique<ast::Literal>(
+                  ast::Literal::Type::Boolean, "false");
             }
             return std::make_unique<ast::Literal>(
                 ast::Literal::Type::Integer, "0");
@@ -5245,6 +5252,7 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
             for (const auto &detail : details) {
               bool firstString = false;
               bool firstInt = false;
+              bool firstBool = false;
               for (size_t ai = 0; ai < detail.arguments.size(); ++ai) {
                 const auto &arg = detail.arguments[ai];
                 const std::string idxKey = "@" + std::to_string(ai);
@@ -5278,6 +5286,20 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
                     props["__attr_int:" + detail.name] = {
                         ast::Literal::Type::Integer, value};
                     firstInt = true;
+                  }
+                }
+                if (arg.kind == AttributeArgumentKind::Boolean) {
+                  std::string value = (arg.value == "true") ? "true" : "false";
+                  props["__attr_bool:" + detail.name + idxKey] = {
+                      ast::Literal::Type::Boolean, value};
+                  if (!arg.name.empty()) {
+                    props["__attr_bool:" + detail.name + ":" + arg.name] = {
+                        ast::Literal::Type::Boolean, value};
+                  }
+                  if (!firstBool) {
+                    props["__attr_bool:" + detail.name] = {
+                        ast::Literal::Type::Boolean, value};
+                    firstBool = true;
                   }
                 }
               }

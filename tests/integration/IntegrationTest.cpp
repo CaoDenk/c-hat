@@ -1167,6 +1167,38 @@ TEST_CASE("Integration: array to slice assignment", "[integration][array]") {
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: byte slice string reassignment updates length", "[integration][array][slice]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    byte![] x = \"id\";\n"
+      "    if (x.len != 2) { return 1; }\n"
+      "    x = \"user_id\";\n"
+      "    if (x.len != 7) { return 2; }\n"
+      "    if (x[0] != 117 || x[2] != 101 || x[6] != 100) { return 3; }\n"
+      "    x = \"a\\nb\";\n"
+      "    if (x.len != 3) { return 4; }\n"
+      "    if (x[0] != 97 || x[1] != 10 || x[2] != 98) { return 5; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: float primitive conversions", "[integration][numeric][float]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    float f = 1.5;\n"
+      "    if (f < 1.49 || f > 1.51) { return 1; }\n"
+      "    double d = f;\n"
+      "    if (d < 1.49 || d > 1.51) { return 2; }\n"
+      "    float g = d;\n"
+      "    if (g < 1.49 || g > 1.51) { return 3; }\n"
+      "    double sum = d + f;\n"
+      "    if (sum < 2.99 || sum > 3.01) { return 4; }\n"
+      "    float[2] arr = [0.5, 2.5];\n"
+      "    if (arr[0] < 0.49 || arr[1] > 2.51) { return 5; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: fixed array value semantics", "[integration][array]") {
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
@@ -4116,6 +4148,106 @@ func main() -> int {
     if (!json_reader_failed(bad)) { return 10; }
     if (count_enum_fields<Widget>() != 2) { return 11; }
     if (is_enum_type<Color>() != 1 || is_enum_type<Widget>() != 0) { return 12; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
+
+  SECTION("attribute bool reflection") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(attribute Flag { enabled: bool }
+struct Item {
+    [Flag(enabled = true)] int a;
+    [Flag(false)] int b;
+    int c;
+}
+func inspect<T>() -> int {
+    int r = 0;
+    comptime for (var f : @T.fields) {
+        comptime if (f.attr_bool("Flag")) { r += 1; }
+        comptime if (f.attr_bool("Flag", 0)) { r += 10; }
+        comptime if (f.attr_bool("Flag", "enabled")) { r += 100; }
+        comptime if (!f.attr_bool("Flag", "missing")) { r += 1000; }
+    }
+    return r;
+}
+func main() -> int {
+    if (inspect<Item>() != 3111) { return 1; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
+
+  SECTION("float fields and arrays") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(import std.serde;
+struct Metrics {
+    float ratio;
+    double offset;
+    float[] samples;
+}
+func main() -> int {
+    var samples = new float[3];
+    samples[0] = 0.25;
+    samples[1] = 0.0 - 2.5;
+    samples[2] = 3.0;
+    Metrics m = Metrics(1.5, 2.25, samples);
+    var buf = new byte[512];
+    JsonWriter w = json_writer(buf, 512);
+    to_json(m, &w);
+    if (w.failed) { return 1; }
+    if (!json_writer_matches(&w, "{\"ratio\":1.5,\"offset\":2.25,\"samples\":[0.25,-2.5,3]}")) {
+        return 2;
+    }
+    var emptySamples = new float[0];
+    Metrics seed = Metrics(0.0, 0.0, emptySamples);
+    Metrics p = from_json(seed, "{\"samples\":[1.5e1,0.5,-1.25],\"offset\":-0.5,\"ratio\":4.75}");
+    if (p.ratio < 4.74 || p.ratio > 4.76) { return 3; }
+    if (p.offset > -0.499 || p.offset < -0.501) { return 4; }
+    if (p.samples.len != 3) { return 5; }
+    if (p.samples[0] < 14.99 || p.samples[0] > 15.01) { return 6; }
+    if (p.samples[1] < 0.499 || p.samples[1] > 0.501) { return 7; }
+    if (p.samples[2] > -1.249 || p.samples[2] < -1.251) { return 8; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
+
+  SECTION("strict JSON reader and missing fields") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(import std.serde;
+struct Config {
+    int id;
+    byte![] name;
+    bool enabled;
+}
+func main() -> int {
+    Config seed = Config(0, "", false);
+    JsonReader^ ok = new_strict_json_reader("{\"name\":\"a\",\"enabled\":true,\"id\":7}");
+    Config c = from_json_reader(seed, ok);
+    if (json_reader_failed(ok) || json_reader_missing_field(ok)) { return 1; }
+    if (c.id != 7 || c.name.len != 1 || c.name[0] != 97 || !c.enabled) { return 2; }
+    JsonReader^ missing = new_strict_json_reader("{\"id\":7}");
+    Config m = from_json_reader(seed, missing);
+    if (!json_reader_failed(missing)) { return 3; }
+    if (!json_reader_missing_field(missing)) { return 4; }
+    JsonReader^ empty = new_strict_json_reader("{}");
+    Config e = from_json_reader(seed, empty);
+    if (!json_reader_failed(empty) || !json_reader_missing_field(empty)) { return 5; }
+    JsonReader^ unknown = new_strict_json_reader("{\"id\":1,\"name\":\"b\",\"enabled\":false,\"extra\":9}");
+    Config u = from_json_reader(seed, unknown);
+    if (!json_reader_failed(unknown)) { return 6; }
+    if (json_reader_missing_field(unknown)) { return 7; }
+    JsonReader^ loose = new_json_reader("{\"id\":1,\"extra\":9}");
+    Config l = from_json_reader(seed, loose);
+    if (json_reader_failed(loose)) { return 8; }
+    if (l.id != 1) { return 9; }
+    JsonReader^ strictFrom = new_strict_json_reader("{\"id\":2,\"name\":\"c\",\"enabled\":true}");
+    Config s = from_json_reader(seed, strictFrom);
+    if (json_reader_failed(strictFrom) || s.id != 2) { return 10; }
     return 42;
 }
 )CH",

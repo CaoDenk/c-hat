@@ -31,6 +31,37 @@ wrapSubstatementScope(std::unique_ptr<ast::Statement> stmt) {
 }
 
 namespace {
+// 标量数值转换：整数/浮点互转、int 宽度调整，以及 float/double 之间的 fpext/fptrunc。
+llvm::Value *coerceScalarNumericType(llvm::Value *value, llvm::Type *targetType,
+                                     llvm::IRBuilder<> &builder,
+                                     const char *name) {
+  if (!value || !targetType || value->getType() == targetType) {
+    return value;
+  }
+  llvm::Type *sourceType = value->getType();
+  if (targetType->isFloatingPointTy() && sourceType->isIntegerTy()) {
+    return builder.CreateSIToFP(value, targetType, name);
+  }
+  if (targetType->isIntegerTy() && sourceType->isFloatingPointTy()) {
+    return builder.CreateFPToSI(value, targetType, name);
+  }
+  if (targetType->isFloatingPointTy() && sourceType->isFloatingPointTy()) {
+    if (targetType->getPrimitiveSizeInBits() >
+        sourceType->getPrimitiveSizeInBits()) {
+      return builder.CreateFPExt(value, targetType, name);
+    }
+    if (targetType->getPrimitiveSizeInBits() <
+        sourceType->getPrimitiveSizeInBits()) {
+      return builder.CreateFPTrunc(value, targetType, name);
+    }
+    return value;
+  }
+  if (targetType->isIntegerTy() && sourceType->isIntegerTy()) {
+    return builder.CreateIntCast(value, targetType, true, name);
+  }
+  return value;
+}
+
 void collectLabelScopeDepths(
     ast::Statement *stmt, std::vector<int> &scopeStack,
     std::unordered_map<std::string, std::vector<int>> &out,
@@ -1505,22 +1536,8 @@ normal_var_path:
       }
 
       // 如果初始化值的类型与变量类型不匹配，进行类型转换
-      if (initValue->getType() != varType) {
-        if (varType->isFloatingPointTy() &&
-            initValue->getType()->isIntegerTy()) {
-          // 整数转浮点数
-          initValue = builder()->CreateSIToFP(initValue, varType, "casttmp");
-        } else if (varType->isIntegerTy() &&
-                   initValue->getType()->isFloatingPointTy()) {
-          // 浮点数转整数
-          initValue = builder()->CreateFPToSI(initValue, varType, "casttmp");
-        } else if (varType->isIntegerTy() &&
-                   initValue->getType()->isIntegerTy()) {
-          // 整数类型之间的转换
-          initValue =
-              builder()->CreateIntCast(initValue, varType, true, "casttmp");
-        }
-      }
+      initValue = coerceScalarNumericType(initValue, varType, *builder(),
+                                          "casttmp");
 
       builder()->CreateStore(initValue, alloca);
     }
@@ -3170,19 +3187,8 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
           }
           if (auto value = generateExpression(cloneExpression(field.expression.get()))) {
             if (value->getType() != fieldType) {
-              if (fieldType->isIntegerTy() &&
-                  value->getType()->isIntegerTy()) {
-                value = builder()->CreateIntCast(value, fieldType, true,
-                                                 "field.init.cast");
-              } else if (fieldType->isFloatingPointTy() &&
-                         value->getType()->isIntegerTy()) {
-                value = builder()->CreateSIToFP(value, fieldType,
-                                                "field.init.cast");
-              } else if (fieldType->isIntegerTy() &&
-                         value->getType()->isFloatingPointTy()) {
-                value = builder()->CreateFPToSI(value, fieldType,
-                                                "field.init.cast");
-              }
+              value = coerceScalarNumericType(value, fieldType, *builder(),
+                                              "field.init.cast");
             }
             builder()->CreateStore(value, fieldPtr);
           }
@@ -5129,6 +5135,14 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
       }
     }
 
+    bool rhsIsStringLiteral = false;
+    std::string rhsStringLiteralValue;
+    if (auto *lit = dynamic_cast<ast::Literal *>(binaryExpr->right.get())) {
+      if (lit->type == ast::Literal::Type::String) {
+        rhsIsStringLiteral = true;
+        rhsStringLiteralValue = lit->value;
+      }
+    }
     llvm::Value *rhs = generateExpression(std::move(binaryExpr->right));
     if (!rhs) {
       return nullptr;
@@ -5202,6 +5216,28 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
                                    arrayType->getNumElements()),
             1);
         rhs = sliceValue;
+      } else if (rhsIsStringLiteral && rhs->getType()->isPointerTy()) {
+        // 字符串字面量表达式生成的是字节指针；赋给切片变量时需同时写入长度。
+        std::string strValue = rhsStringLiteralValue;
+        if (strValue.size() >= 2 && strValue.front() == '"' &&
+            strValue.back() == '"') {
+          strValue = strValue.substr(1, strValue.size() - 2);
+        }
+        long long byteLength = 0;
+        for (size_t i = 0; i < strValue.size(); ++i) {
+          if (strValue[i] == '\\' && i + 1 < strValue.size()) {
+            ++i;
+          }
+          ++byteLength;
+        }
+        llvm::Value *sliceValue = builder()->CreateInsertValue(
+            llvm::UndefValue::get(targetType), rhs, 0);
+        sliceValue = builder()->CreateInsertValue(
+            sliceValue,
+            llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()),
+                                   byteLength),
+            1);
+        rhs = sliceValue;
       }
     }
 
@@ -5234,14 +5270,8 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
     }
 
     if (rhs->getType() != targetType) {
-      if (targetType->isFloatingPointTy() && rhs->getType()->isIntegerTy()) {
-        rhs = builder()->CreateSIToFP(rhs, targetType, "assign.cast");
-      } else if (targetType->isIntegerTy() &&
-                 rhs->getType()->isFloatingPointTy()) {
-        rhs = builder()->CreateFPToSI(rhs, targetType, "assign.cast");
-      } else if (targetType->isIntegerTy() && rhs->getType()->isIntegerTy()) {
-        rhs = builder()->CreateIntCast(rhs, targetType, true, "assign.cast");
-      }
+      rhs = coerceScalarNumericType(rhs, targetType, *builder(),
+                                    "assign.cast");
     }
 
     builder()->CreateStore(rhs, lhsPtr);
@@ -5772,7 +5802,7 @@ llvm::Value *LLVMCodeGenerator::coerceCallArgument(llvm::Value *arg,
     return builder()->CreateIntCast(arg, paramType, true, "call.cast");
   }
   if (paramType->isFloatingPointTy() && valueType->isFloatingPointTy()) {
-    return builder()->CreateFPExt(arg, paramType, "call.cast");
+    return coerceScalarNumericType(arg, paramType, *builder(), "call.cast");
   }
   return arg;
 }
@@ -6447,6 +6477,11 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
         for (size_t i = 0; i < args.size(); ++i) {
           llvm::Value *fieldValue = args[i];
           llvm::Type *fieldType = structTy->getElementType(i);
+          if (fieldValue->getType() != fieldType) {
+            fieldValue = coerceScalarNumericType(fieldValue, fieldType,
+                                                 *builder(),
+                                                 "struct.field.cast");
+          }
           if (fieldValue->getType() != fieldType) {
             if (fieldType->isFloatingPointTy() &&
                 fieldValue->getType()->isIntegerTy()) {
@@ -7704,6 +7739,10 @@ void LLVMCodeGenerator::emitRepeatArrayInitialization(
                elementValue->getType()->isIntegerTy()) {
       elementValue = builder()->CreateIntCast(elementValue, elementType, true,
                                               "repeat.cast");
+    } else if (elementType->isFloatingPointTy() &&
+               elementValue->getType()->isFloatingPointTy()) {
+      elementValue = coerceScalarNumericType(elementValue, elementType,
+                                             *builder(), "repeat.cast");
     }
   }
 
@@ -7806,19 +7845,9 @@ void LLVMCodeGenerator::emitArrayLiteralInitialization(
       return;
     }
     if (elementValue->getType() != elementType) {
-      if (elementType->isFloatingPointTy() &&
-          elementValue->getType()->isIntegerTy()) {
-        elementValue = builder()->CreateSIToFP(elementValue, elementType,
-                                               "array.elem.cast");
-      } else if (elementType->isIntegerTy() &&
-                 elementValue->getType()->isFloatingPointTy()) {
-        elementValue = builder()->CreateFPToSI(elementValue, elementType,
-                                               "array.elem.cast");
-      } else if (elementType->isIntegerTy() &&
-                 elementValue->getType()->isIntegerTy()) {
-        elementValue = builder()->CreateIntCast(elementValue, elementType, true,
-                                                "array.elem.cast");
-      }
+      elementValue = coerceScalarNumericType(elementValue, elementType,
+                                             *builder(),
+                                             "array.elem.cast");
     }
     builder()->CreateStore(elementValue, elementPtr);
   }
@@ -8771,15 +8800,8 @@ llvm::Value *LLVMCodeGenerator::generateReturnStmt(
     }
 
     if (retVal->getType() != returnType) {
-      if (returnType->isFloatingPointTy() && retVal->getType()->isIntegerTy()) {
-        retVal = builder()->CreateSIToFP(retVal, returnType, "ret.cast");
-      } else if (returnType->isIntegerTy() &&
-                 retVal->getType()->isFloatingPointTy()) {
-        retVal = builder()->CreateFPToSI(retVal, returnType, "ret.cast");
-      } else if (returnType->isIntegerTy() &&
-                 retVal->getType()->isIntegerTy()) {
-        retVal = builder()->CreateIntCast(retVal, returnType, true, "ret.cast");
-      }
+      retVal = coerceScalarNumericType(retVal, returnType, *builder(),
+                                       "ret.cast");
     }
 
     restoreExceptionHandlers();

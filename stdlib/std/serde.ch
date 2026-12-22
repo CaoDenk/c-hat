@@ -1,11 +1,11 @@
 module std.serde;
 
 // 基于静态反射的 JSON 序列化/反序列化。
-// 支持字段类型：int / long / double / bool / byte![] / 枚举 / 任意 T[]（含结构体数组、枚举数组与递归嵌套数组）/ 嵌套 struct。
+// 支持字段类型：int / long / float / double / bool / byte![] / 枚举 / 任意 T[]（含结构体数组、枚举数组与递归嵌套数组）/ 嵌套 struct。
 // byte![] 编码为 JSON 字符串，枚举默认编码为成员名字符串（反序列化也接受底层整数值），其余切片编码为 JSON 数组，结构体元素递归为对象。
-// [Skip] 字段会被跳过（需先声明 attribute Skip {}）；未知字段会被跳过。
+// [Skip] 字段会被跳过（需先声明 attribute Skip {}）；默认跳过未知字段，严格模式拒绝未知字段并要求所有未跳过字段存在。
 // 字段可用 [JsonField("wire_name")] 自定义 JSON 键名（需先声明 attribute JsonField {}）。
-// double 写出最多 9 位小数并裁剪尾随零；NaN 或绝对值 >= 1e18 时置 writer.failed。
+// float/double 写出最多 9 位小数并裁剪尾随零；NaN 或绝对值 >= 1e18 时置 writer.failed。
 // 字符串写出会转义控制字符；读取支持标准转义与 \uXXXX（含代理对），
 // 无转义的字符串保持零拷贝输入视图，有转义时在堆上解码。
 
@@ -21,6 +21,8 @@ public struct JsonReader {
     public byte![] input;
     public long pos;
     public bool failed;
+    public bool strict;
+    public bool missing_field;
 }
 
 public func json_writer(byte[] data, long capacity) -> JsonWriter {
@@ -28,7 +30,7 @@ public func json_writer(byte[] data, long capacity) -> JsonWriter {
 }
 
 public func json_reader(byte![] input) -> JsonReader {
-    return JsonReader(input, 0, false);
+    return JsonReader(input, 0, false, false, false);
 }
 
 // -------------------- Writer --------------------
@@ -196,6 +198,11 @@ func writer_put_double(JsonWriter& w, double value) -> void {
     }
 }
 
+func writer_put_float(JsonWriter& w, float value) -> void {
+    double widened = value;
+    writer_put_double(&w, widened);
+}
+
 func writer_put_json_string(JsonWriter& w, byte![] text) -> void {
     byte![] punct = "\"\\";
     byte quote = punct[0];
@@ -276,16 +283,20 @@ func write_array<T>(T[] values, JsonWriter& w) -> void {
                     comptime if (@T.name == "double") {
                         writer_put_double(&w, element);
                     } else {
-                        comptime if (@T.name == "bool") {
-                            writer_put_bool(&w, element);
+                        comptime if (@T.name == "float") {
+                            writer_put_float(&w, element);
                         } else {
-                            comptime if (@T.is_enum) {
-                                write_enum(element, &w);
+                            comptime if (@T.name == "bool") {
+                                writer_put_bool(&w, element);
                             } else {
-                                comptime if (@T.is_slice) {
-                                    write_array(element, &w);
+                                comptime if (@T.is_enum) {
+                                    write_enum(element, &w);
                                 } else {
-                                    write_object_body(element, &w);
+                                    comptime if (@T.is_slice) {
+                                        write_array(element, &w);
+                                    } else {
+                                        write_object_body(element, &w);
+                                    }
                                 }
                             }
                         }
@@ -324,19 +335,23 @@ func write_object_body<T>(T value, JsonWriter& w) -> void {
                     comptime if (f.type == typeof(double)) {
                         writer_put_double(&w, value.[f]);
                     } else {
-                        comptime if (f.type == typeof(bool)) {
-                            writer_put_bool(&w, value.[f]);
+                        comptime if (f.type == typeof(float)) {
+                            writer_put_float(&w, value.[f]);
                         } else {
-                            comptime if (f.type == typeof(byte![])) {
-                                writer_put_json_string(&w, value.[f]);
+                            comptime if (f.type == typeof(bool)) {
+                                writer_put_bool(&w, value.[f]);
                             } else {
-                                comptime if (f.type.is_enum) {
-                                    write_enum(value.[f], &w);
+                                comptime if (f.type == typeof(byte![])) {
+                                    writer_put_json_string(&w, value.[f]);
                                 } else {
-                                    comptime if (f.type.is_slice) {
-                                        write_array(value.[f], &w);
+                                    comptime if (f.type.is_enum) {
+                                        write_enum(value.[f], &w);
                                     } else {
-                                        write_object_body(value.[f], &w);
+                                        comptime if (f.type.is_slice) {
+                                            write_array(value.[f], &w);
+                                        } else {
+                                            write_object_body(value.[f], &w);
+                                        }
                                     }
                                 }
                             }
@@ -611,6 +626,12 @@ func reader_read_double(JsonReader^ r) -> double {
         return 0.0 - value;
     }
     return value;
+}
+
+func reader_read_float(JsonReader^ r) -> float {
+    double parsed = reader_read_double(r);
+    float result = parsed;
+    return result;
 }
 
 func reader_read_bool(JsonReader^ r) -> bool {
@@ -971,19 +992,23 @@ func reader_read_array<T>(T[] seed, JsonReader^ r) -> T[] {
                     comptime if (@T.name == "double") {
                         values[i] = reader_read_double(r);
                     } else {
-                        comptime if (@T.name == "bool") {
-                            values[i] = reader_read_bool(r);
+                        comptime if (@T.name == "float") {
+                            values[i] = reader_read_float(r);
                         } else {
-                            comptime if (@T.is_enum) {
-                                T enum_item = values[i];
-                                values[i] = read_enum(enum_item, r);
+                            comptime if (@T.name == "bool") {
+                                values[i] = reader_read_bool(r);
                             } else {
-                                comptime if (@T.is_slice) {
-                                    T nested = values[i];
-                                    values[i] = reader_read_array(nested, r);
+                                comptime if (@T.is_enum) {
+                                    T enum_item = values[i];
+                                    values[i] = read_enum(enum_item, r);
                                 } else {
-                                    T item = values[i];
-                                    values[i] = read_object_body(item, r);
+                                    comptime if (@T.is_slice) {
+                                        T nested = values[i];
+                                        values[i] = reader_read_array(nested, r);
+                                    } else {
+                                        T item = values[i];
+                                        values[i] = read_object_body(item, r);
+                                    }
                                 }
                             }
                         }
@@ -1013,6 +1038,13 @@ func reader_read_array<T>(T[] seed, JsonReader^ r) -> T[] {
 
 func read_object_body<T>(T seed, JsonReader^ r) -> T {
     T result = seed;
+    int fieldCount = @T.field_count;
+    var seen = new bool[fieldCount];
+    int si = 0;
+    while (si < fieldCount) {
+        seen[si] = false;
+        si = si + 1;
+    }
     reader_skip_ws(r);
     if (reader_peek(r) != 123) { // '{'
         r->failed = true;
@@ -1020,11 +1052,12 @@ func read_object_body<T>(T seed, JsonReader^ r) -> T {
     }
     reader_advance(r);
     reader_skip_ws(r);
+    bool done = false;
     if (reader_peek(r) == 125) { // '}'
         reader_advance(r);
-        return result;
+        done = true;
     }
-    while (!r->failed) {
+    while (!r->failed && !done) {
         reader_skip_ws(r);
         byte![] key = reader_read_string(r);
         if (r->failed) {
@@ -1046,6 +1079,7 @@ func read_object_body<T>(T seed, JsonReader^ r) -> T {
                 }
                 if (key_match) {
                     matched = true;
+                    seen[f.index] = true;
                     comptime if (f.type == typeof(int)) {
                         result.[f] = reader_read_int(r);
                     } else {
@@ -1055,19 +1089,23 @@ func read_object_body<T>(T seed, JsonReader^ r) -> T {
                             comptime if (f.type == typeof(double)) {
                                 result.[f] = reader_read_double(r);
                             } else {
-                                comptime if (f.type == typeof(bool)) {
-                                    result.[f] = reader_read_bool(r);
+                                comptime if (f.type == typeof(float)) {
+                                    result.[f] = reader_read_float(r);
                                 } else {
-                                    comptime if (f.type == typeof(byte![])) {
-                                        result.[f] = reader_read_string(r);
+                                    comptime if (f.type == typeof(bool)) {
+                                        result.[f] = reader_read_bool(r);
                                     } else {
-                                        comptime if (f.type.is_enum) {
-                                            result.[f] = read_enum(result.[f], r);
+                                        comptime if (f.type == typeof(byte![])) {
+                                            result.[f] = reader_read_string(r);
                                         } else {
-                                            comptime if (f.type.is_slice) {
-                                                result.[f] = reader_read_array(result.[f], r);
+                                            comptime if (f.type.is_enum) {
+                                                result.[f] = read_enum(result.[f], r);
                                             } else {
-                                                result.[f] = read_object_body(result.[f], r);
+                                                comptime if (f.type.is_slice) {
+                                                    result.[f] = reader_read_array(result.[f], r);
+                                                } else {
+                                                    result.[f] = read_object_body(result.[f], r);
+                                                }
                                             }
                                         }
                                     }
@@ -1082,6 +1120,10 @@ func read_object_body<T>(T seed, JsonReader^ r) -> T {
             return result;
         }
         if (!matched) {
+            if (r->strict) {
+                r->failed = true;
+                return result;
+            }
             reader_skip_value(r);
         }
         if (r->failed) {
@@ -1095,10 +1137,21 @@ func read_object_body<T>(T seed, JsonReader^ r) -> T {
         }
         if (sep == 125) { // '}'
             reader_advance(r);
+            done = true;
             break;
         }
         r->failed = true;
         break;
+    }
+    if (r->strict && !r->failed) {
+        comptime for (var f : @T.fields) {
+            comptime if (!f.has_attr("Skip")) {
+                if (!seen[f.index]) {
+                    r->missing_field = true;
+                    r->failed = true;
+                }
+            }
+        }
     }
     return result;
 }
@@ -1108,6 +1161,14 @@ public func new_json_reader(byte![] input) -> JsonReader^ {
     r->input = input;
     r->pos = 0;
     r->failed = false;
+    r->strict = false;
+    r->missing_field = false;
+    return r;
+}
+
+public func new_strict_json_reader(byte![] input) -> JsonReader^ {
+    JsonReader^ r = new_json_reader(input);
+    r->strict = true;
     return r;
 }
 
@@ -1120,6 +1181,15 @@ public func from_json<T>(T seed, byte![] input) -> T {
     return from_json_reader(seed, r);
 }
 
+public func from_json_strict<T>(T seed, byte![] input) -> T {
+    JsonReader^ r = new_strict_json_reader(input);
+    return from_json_reader(seed, r);
+}
+
 public func json_reader_failed(JsonReader^ r) -> bool {
     return r->failed;
+}
+
+public func json_reader_missing_field(JsonReader^ r) -> bool {
+    return r->missing_field;
 }
