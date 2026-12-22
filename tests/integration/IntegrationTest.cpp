@@ -642,6 +642,9 @@ TEST_CASE("Integration: generic comptime reflection constants and field type met
       "func int_like<T>() -> int {\n"
       "    comptime if (@T.is_integer) { return 1; } else { return 0; }\n"
       "}\n"
+      "func slice_like<T>() -> int {\n"
+      "    comptime if (@T.is_slice) { return 1; } else { return 0; }\n"
+      "}\n"
       "func inspect_fields<T>() -> int {\n"
       "    int r = 0;\n"
       "    comptime for (var f : @T.fields) {\n"
@@ -653,8 +656,9 @@ TEST_CASE("Integration: generic comptime reflection constants and field type met
       "}\n"
       "func main() -> int {\n"
       "    return tag<int>() + tag<Point>() + tag<long>()\n"
-      "        + int_like<long>() + int_like<bool>() + inspect_fields<Box>();\n"
-      "}\n") == 10 + 20 + 30 + 1 + 0 + 3 + 100 + 10);
+      "        + int_like<long>() + int_like<bool>() + slice_like<int[]>()\n"
+      "        + slice_like<int>() + inspect_fields<Box>();\n"
+      "}\n") == 10 + 20 + 30 + 1 + 0 + 1 + 0 + 3 + 100 + 10);
 }
 
 TEST_CASE("Integration: foreach", "[integration][foreach]") {
@@ -3929,6 +3933,56 @@ func main() -> int {
     if (parsed.ids[0] != 1 || parsed.ids[3] != 4) { return 8; }
     Path empty = from_json(seed, "{\"label\":\"e\",\"points\":[],\"ids\":[ ]}");
     if (empty.points.len != 0 || empty.ids.len != 0) { return 9; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
+
+  SECTION("nested arrays") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(import std.serde;
+struct Point { int x; int y; }
+struct Grid {
+    int[][] grid;
+    Point[][] rows;
+}
+func main() -> int {
+    var grid = new int[][2];
+    var r0 = new int[3];
+    r0[0] = 1; r0[1] = 2; r0[2] = 3;
+    var r1 = new int[1];
+    r1[0] = 7;
+    grid[0] = r0;
+    grid[1] = r1;
+    var rows = new Point[][1];
+    var row = new Point[2];
+    row[0] = Point(1, 2);
+    row[1] = Point(3, 4);
+    rows[0] = row;
+    Grid g = Grid(grid, rows);
+    var buf = new byte[512];
+    JsonWriter w = json_writer(buf, 512);
+    to_json(g, &w);
+    if (w.failed) { return 1; }
+    if (!json_writer_matches(&w, "{\"grid\":[[1,2,3],[7]],\"rows\":[[{\"x\":1,\"y\":2},{\"x\":3,\"y\":4}]]}")) {
+        return 2;
+    }
+    var emptyGrid = new int[][0];
+    var emptyRows = new Point[][0];
+    Grid parsed = from_json(Grid(emptyGrid, emptyRows), "{\"rows\":[[{\"y\":8,\"x\":7}]],\"grid\":[[9,8],[],[4,5,6]]}");
+    if (parsed.grid.len != 3) { return 3; }
+    int[] a = parsed.grid[0];
+    int[] b = parsed.grid[1];
+    int[] c = parsed.grid[2];
+    if (a.len != 2 || a[0] != 9 || a[1] != 8) { return 4; }
+    if (b.len != 0) { return 5; }
+    if (c.len != 3 || c[0] != 4 || c[2] != 6) { return 6; }
+    if (parsed.rows.len != 1) { return 7; }
+    Point[] rowOut = parsed.rows[0];
+    if (rowOut.len != 1) { return 8; }
+    Point p = rowOut[0];
+    if (p.x != 7 || p.y != 8) { return 9; }
     return 42;
 }
 )CH",

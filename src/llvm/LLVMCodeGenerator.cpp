@@ -6751,6 +6751,7 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     bool isPointer = false;
     bool isReference = false;
     bool isNullable = false;
+    bool isSlice = false;
     bool isStruct = false;
     bool isClass = false;
     bool isEnum = false;
@@ -6795,6 +6796,9 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
       }
       if (refl->type) {
         reflectedType = generateType(refl->type.get());
+        if (dynamic_cast<ast::SliceType *>(refl->type.get())) {
+          isSlice = true;
+        }
       }
     } else if (refl->kind == ast::ReflectionExpr::TargetKind::Typeof &&
                refl->expression && semanticModel_) {
@@ -6849,6 +6853,8 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
         isPointer = true;
       } else if (semType && semType->isReference()) {
         isReference = true;
+      } else if (semType && semType->isSlice()) {
+        isSlice = true;
       }
       if (semType) {
         reflectedType = lowerSemanticType(semType);
@@ -6867,7 +6873,8 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
         member == "is_class" || member == "is_enum" ||
         member == "is_primitive" || member == "is_integer" ||
         member == "is_float" || member == "is_pointer" ||
-        member == "is_reference" || member == "is_nullable") {
+        member == "is_reference" || member == "is_nullable" ||
+        member == "is_slice") {
       size_t byteSize = 0;
       size_t byteAlign = 1;
       if (reflectedType) {
@@ -6903,6 +6910,7 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
       else if (member == "is_pointer") flag = isPointer;
       else if (member == "is_reference") flag = isReference;
       else if (member == "is_nullable") flag = isNullable;
+      else if (member == "is_slice") flag = isSlice;
       return llvm::ConstantInt::get(llvm::Type::getInt1Ty(context()), flag);
     }
   }

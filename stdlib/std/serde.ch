@@ -1,10 +1,9 @@
 module std.serde;
 
 // 基于静态反射的 JSON 序列化/反序列化。
-// 支持字段类型：int / long / bool / byte![] / 任意 T[]（含结构体数组）/ 嵌套 struct。
+// 支持字段类型：int / long / bool / byte![] / 任意 T[]（含结构体数组与递归嵌套数组）/ 嵌套 struct。
 // byte![] 编码为 JSON 字符串，其余切片编码为 JSON 数组，结构体元素递归为对象。
-// 数组本身不支持嵌套数组（如 int[][]）；[Skip] 字段会被跳过（需先声明 attribute Skip {}）；
-// 未知字段会被跳过。
+// [Skip] 字段会被跳过（需先声明 attribute Skip {}）；未知字段会被跳过。
 // 字符串写出会转义控制字符；读取支持标准转义与 \uXXXX（含代理对），
 // 无转义的字符串保持零拷贝输入视图，有转义时在堆上解码。
 
@@ -192,7 +191,11 @@ func write_array<T>(T[] values, JsonWriter& w) -> void {
                     comptime if (@T.name == "bool") {
                         writer_put_bool(&w, element);
                     } else {
-                        write_object_body(element, &w);
+                        comptime if (@T.is_slice) {
+                            write_array(element, &w);
+                        } else {
+                            write_object_body(element, &w);
+                        }
                     }
                 }
             }
@@ -740,8 +743,13 @@ func reader_read_array<T>(T[] seed, JsonReader^ r) -> T[] {
                     comptime if (@T.name == "bool") {
                         values[i] = reader_read_bool(r);
                     } else {
-                        T item = values[i];
-                        values[i] = read_object_body(item, r);
+                        comptime if (@T.is_slice) {
+                            T nested = values[i];
+                            values[i] = reader_read_array(nested, r);
+                        } else {
+                            T item = values[i];
+                            values[i] = read_object_body(item, r);
+                        }
                     }
                 }
             }

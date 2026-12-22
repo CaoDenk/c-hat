@@ -1282,6 +1282,7 @@ struct AstReflectionInfo {
   bool isPointer = false;
   bool isReference = false;
   bool isNullable = false;
+  bool isSlice = false;
   bool isStruct = false;
   bool isClass = false;
   bool isEnum = false;
@@ -1335,6 +1336,9 @@ static AstReflectionInfo describeAstReflectionType(const ast::Type *type) {
   }
   if (dynamic_cast<const ast::NullableType *>(type)) {
     info.isNullable = true;
+  }
+  if (dynamic_cast<const ast::SliceType *>(type)) {
+    info.isSlice = true;
   }
   return info;
 }
@@ -3441,6 +3445,7 @@ SemanticAnalyzer::evaluateConstIntExpr(const ast::Expression *expr) {
         if (member == "is_pointer") return info.isPointer ? 1LL : 0LL;
         if (member == "is_reference") return info.isReference ? 1LL : 0LL;
         if (member == "is_nullable") return info.isNullable ? 1LL : 0LL;
+        if (member == "is_slice") return info.isSlice ? 1LL : 0LL;
         if (member == "field_count") {
           return info.metadata
                      ? static_cast<long long>(info.metadata->fields.size())
