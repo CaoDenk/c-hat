@@ -4357,8 +4357,48 @@ LLVMCodeGenerator::generateNewExpr(std::unique_ptr<ast::NewExpr> newExpr) {
     }
   }
 
-  // 如果是类类型，调用构造函数
+  // 如果是类类型，调用构造函数。
+  // new C(a) 在存在拷贝构造时调用 C__copy_ctor，new C(a~) 在存在移动构造时
+  // 调用 C__move_ctor 并关闭源对象自动析构标志。
+  bool emittedCopyMoveCtor = false;
   if (type->isStructTy()) {
+    std::string structName = type->getStructName().str();
+    if (!structName.empty() && newExpr->args.size() == 1) {
+      ast::Expression *argExpr = newExpr->args[0].get();
+      bool isMoveArg = false;
+      ast::Expression *innerArg = argExpr;
+      if (auto *unary = dynamic_cast<ast::UnaryExpr *>(argExpr);
+          unary && unary->op == ast::UnaryExpr::Op::Move) {
+        isMoveArg = true;
+        innerArg = unary->expr.get();
+      }
+      std::string copyMoveName =
+          structName + (isMoveArg ? "__move_ctor" : "__copy_ctor");
+      auto copyMoveIt = functions_.find(copyMoveName);
+      if (copyMoveIt != functions_.end() &&
+          expressionMatchesClass(innerArg, structName)) {
+        llvm::Value *srcPtr = nullptr;
+        if (isMoveArg) {
+          if (auto *ident = dynamic_cast<ast::Identifier *>(innerArg)) {
+            auto valueIt = namedValues_.find(ident->name);
+            if (valueIt != namedValues_.end() && valueIt->second) {
+              srcPtr = valueIt->second;
+              disableDestructorFlagsForStorage(srcPtr);
+            }
+          }
+        } else if (dynamic_cast<ast::Identifier *>(innerArg) ||
+                   dynamic_cast<ast::MemberExpr *>(innerArg) ||
+                   dynamic_cast<ast::SubscriptExpr *>(innerArg)) {
+          srcPtr = getExpressionLValue(cloneExpression(innerArg));
+        }
+        if (srcPtr) {
+          builder()->CreateCall(copyMoveIt->second, {ptr, srcPtr});
+          emittedCopyMoveCtor = true;
+        }
+      }
+    }
+  }
+  if (type->isStructTy() && !emittedCopyMoveCtor) {
     std::string structName = type->getStructName().str();
     if (!structName.empty()) {
       // 查找构造函数

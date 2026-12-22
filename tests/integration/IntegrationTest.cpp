@@ -1779,6 +1779,37 @@ TEST_CASE("Integration: copy and move assignment operators v1",
       "func main() -> int { return 0; }\n") == -2);
 }
 
+TEST_CASE("Integration: new expression copy and move construction",
+          "[integration][new][copy][move]") {
+  REQUIRE(compileAndRun(
+      "var copies = 0;\n"
+      "var moves = 0;\n"
+      "var closed = 0;\n"
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "    public C(C& other) { copies = copies + 1; v = other.v + 100; }\n"
+      "    public C(C~ other) { moves = moves + 1; v = other.v + 200; other.v = 0; }\n"
+      "    public ~C() { closed = closed + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        C a = C(5);\n"
+      "        C^ p = new C(a);\n"
+      "        if (p->v != 105 || copies != 1) { return 1; }\n"
+      "        C^ q = new C(a~);\n"
+      "        if (q->v != 205 || moves != 1) { return 2; }\n"
+      "        C^ r = new C(7);\n"
+      "        if (r->v != 7) { return 3; }\n"
+      "        delete p;\n"
+      "        delete q;\n"
+      "        delete r;\n"
+      "    }\n"
+      "    if (closed != 3) { return 4; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: returning views of local stack storage is rejected",
           "[integration][lifetime]") {
   // 局部数组返回为切片 / 切片区间 / .ptr 指针。

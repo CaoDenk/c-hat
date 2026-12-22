@@ -372,8 +372,9 @@ extern "C" {
   - 语法：`C(C& other)` 拷贝构造、`C(C~ other)` 移动构造（`~` 作为类型后缀解析为移动引用；构造函数符号独立为 `C__copy_ctor` / `C__move_ctor`，不覆盖普通构造 `C_C`）；`operator=(C& other)` 拷贝赋值、`operator=(C~ other)` 移动赋值（独立方法键 `C__copy_assign` / `C__move_assign`）。
   - 构造触发点：`C b = a;`、`C b = C(a);` 调用拷贝构造；`C b = a~;`、`C b = C(a~);` 调用移动构造并关闭源对象自动析构 flag；`return a;` / `return a~;` 直接构造到 sret 返回槽；派生类拷贝/移动构造自动调用基类对应构造（基类未定义时回退默认基类构造）。
   - 赋值触发点：`dst = src;` 调用拷贝赋值；`dst = src~;` 调用移动赋值并关闭源对象自动析构 flag；左值目标支持变量与引用参数，拷贝赋值右侧支持变量/成员/下标等可寻址对象，移动赋值右侧当前限局部变量标识符。
+  - 堆对象构造触发点：`new C(a)` 在存在拷贝构造时调用 `C__copy_ctor`；`new C(a~)` 在存在移动构造时调用 `C__move_ctor` 并关闭源对象自动析构 flag；`new C(x)` 仍调用普通构造 `C_C`。
   - 未定义拷贝/移动构造或赋值时保持原有按位复制/移动语义；重复定义拷贝或移动构造/赋值报语义错误；赋值运算符暂不自动链式调用基类赋值。
-  - 尚未实现：参数按值传递时的隐式拷贝/移动构造、右值临时对象自动匹配移动构造/赋值、`new C(a)` 拷贝构造。
+  - 尚未实现：参数按值传递时的隐式拷贝/移动构造、右值临时对象自动匹配移动构造/赋值、`new C[n]` 数组元素带参拷贝构造。
 - `[value; N]` 与固定数组长度 `T[N]` 的 N 支持整数常量表达式（字面量、`const int` 标识符、基本算术/位运算）；非常量表达式会在语义阶段报错。
 - 引用参数/局部引用/`out T&` 已端到端可用（标量、固定数组）。
 - `out T&` 已覆盖 POD struct/class、带析构对象、out 数组元素析构和 extern C 基础调用（gettimeofday 测试）。
@@ -441,7 +442,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 106 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片（含运行时长度 `new T[n]`）、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数与赋值运算符、泛型按形参模式推导与隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`、泛型单态化后的 `@T.name`/`@T.is_*` 折叠与 `field.type.name`/`field.type.is_slice`/`field.type.is_enum`/枚举成员 `f.value`）、具名变参 pack 的 Fold/Expansion（左/右折叠、调用实参展开、泛型同质类型 pack 推导与错误诊断）、`std.serde` 静态反射 JSON 序列化/反序列化（嵌套结构体、`[Skip]`、未知字段、数组字段含结构体数组与嵌套数组、特性参数反射与 `[JsonField(...)]` 自定义键名、double/float 字段与数组、枚举字段与枚举数组、严格模式与缺失字段诊断、转义与 Unicode 解码、错误状态），共 372 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 107 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片（含运行时长度 `new T[n]`）、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数与赋值运算符及 `new C(a)` 堆拷贝/移动构造、泛型按形参模式推导与隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`、泛型单态化后的 `@T.name`/`@T.is_*` 折叠与 `field.type.name`/`field.type.is_slice`/`field.type.is_enum`/枚举成员 `f.value`）、具名变参 pack 的 Fold/Expansion（左/右折叠、调用实参展开、泛型同质类型 pack 推导与错误诊断）、`std.serde` 静态反射 JSON 序列化/反序列化（嵌套结构体、`[Skip]`、未知字段、数组字段含结构体数组与嵌套数组、特性参数反射与 `[JsonField(...)]` 自定义键名、double/float 字段与数组、枚举字段与枚举数组、严格模式与缺失字段诊断、转义与 Unicode 解码、错误状态），共 373 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 
