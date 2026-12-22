@@ -365,7 +365,7 @@ extern "C" {
 - 固定数组的常量下标有编译期越界检查；固定数组/切片下标和切片区间有运行时边界检查。
 - `a[start..end]` 半开，`a[start..=end]` 闭区间。
 - 元组整体赋值与 `==` / `!=` 已支持（逐字段递归比较，支持嵌套元组与浮点字段）；命名元组字段访问、元组有序比较仍未完整实现。
-- `new T[n]`：POD 元素仅分配原始内存；class 元素逐元素构造并初始化虚表，支持 `new C[n]`（默认构造）、`new C[n](x, ...)`（普通构造）、`new C[n](a)`（逐元素拷贝构造）、`new C[1](a~)`（移动构造一次并关闭源对象析构 flag，元素数不是编译期常量 1 时语义报错）；构造实参只求值一次并复用到各元素；`delete[]` 逐元素析构后释放内存。
+- `new T[n]` / `new T[]{...}`：POD 元素在 `new T[n]{}` / `new T[]{(), ...}` 时零初始化；class 元素逐元素构造并初始化虚表。语法统一使用花括号，禁止 `new T[n](...)` / `new T[n]()`（解析阶段直接拒绝，避免与数组结果再调用混淆）：`new T[n]`（默认构造）、`new T[n]{}`（默认构造，无显式构造的 POD/class 零初始化）、`new T[]{ (args0), (args1), ... }`（由列表项数推导长度，逐元素调用对应构造；空 `()` 表示默认构造，POD 元素零初始化）、`new T[n]{ (args0), ... }`（`n` 必须为与列表项数一致的编译期常量）；每个元素组支持 `(x, ...)` 普通构造、`(a)` 拷贝构造、`(a~)` 移动构造并关闭源对象析构 flag；非 class 元素只允许空元素组 `()`；`delete[]` 逐元素析构后释放内存。
 - `late int[N] a;` 必须通过整体赋值或 `out T&` 初始化；逐元素写入不视为整体初始化。
 - class 返回 sret ABI 覆盖顶层函数、class 方法和接口/virtual 派发；virtual/interface 返回值可直接落到变量/late 目标存储。
 - 拷贝/移动构造与赋值 v1 已实现（experimental）：
@@ -374,7 +374,7 @@ extern "C" {
   - RVO / 拷贝消除：NRVO 在函数或类方法的所有 `return` 都返回同一个局部 class 变量（`!late`、非 `static`/`const`、类型与返回类型一致、无同名遮蔽）时启用：该变量直接构造在 sret 返回槽中，`return` 时关闭并跳过它的析构标志，由调用方接收返回值并析构一次；`Buf b = make()` / `Buf b = C(x)`、`return C(x)`、`return make()` 也直接构造到 sret 返回目标，不产生中间临时对象的拷贝/移动；`return a~;` 仍按显式移动构造语义处理，不启用 NRVO。
   - 赋值触发点：`dst = src;` 调用拷贝赋值；`dst = src~;` 调用移动赋值并关闭源对象自动析构 flag；左值目标支持变量与引用参数，拷贝赋值右侧支持变量/成员/下标等可寻址对象，移动赋值右侧当前限局部变量标识符。
   - 右值临时赋值：`dst = C(...)` / `dst = make()`（返回同类型 class 的调用）先构造到临时存储，存在 `operator=(C~)` 时优先调用移动赋值，否则若存在 `operator=(C&)` 调用拷贝赋值，随后立即析构临时对象；`late` 变量首次赋值仍直接构造到目标存储。
-  - 堆对象构造触发点：`new C(a)` 在存在拷贝构造时调用 `C__copy_ctor`；`new C(a~)` 在存在移动构造时调用 `C__move_ctor` 并关闭源对象自动析构 flag；`new C(x)` 仍调用普通构造 `C_C`；`new C[n](...)` 对每个元素重复对应的普通/拷贝/移动构造。
+  - 堆对象构造触发点：`new C(a)` 在存在拷贝构造时调用 `C__copy_ctor`；`new C(a~)` 在存在移动构造时调用 `C__move_ctor` 并关闭源对象自动析构 flag；`new C(x)` 仍调用普通构造 `C_C`；`new C[]{ (args0), (args1), ... }` 按元素分别选择普通/拷贝/移动构造。
   - 按值 class 形参：调用点对可寻址实参（变量/成员/下标）在类定义拷贝构造时构造参数副本，`arg~` 在类定义移动构造时调用移动构造并关闭源对象自动析构标志；覆盖普通函数、直接方法、虚方法派发、接口指针派发和接口 fat value 派发；函数/方法形参在本函数退出、提前 `return` 与异常展开路径按 LIFO 注册并执行析构；临时构造实参直接按值传入，由被调函数析构参数一次。
   - 未定义拷贝/移动构造或赋值时保持原有按位复制/移动语义；重复定义拷贝或移动构造/赋值报语义错误；赋值运算符暂不自动链式调用基类赋值。
 - `[value; N]` 与固定数组长度 `T[N]` 的 N 支持整数常量表达式（字面量、`const int` 标识符、基本算术/位运算）；非常量表达式会在语义阶段报错。
@@ -444,7 +444,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 113 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片（含运行时长度 `new T[n]`、`new C[n](args)` 构造/拷贝/移动与 `delete[]` 析构）、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换（含数值标量转换）、拷贝/移动构造函数与赋值运算符、右值临时移动/拷贝赋值及临时析构、`new C(a)` 堆拷贝/移动构造、按值 class 形参拷贝/移动构造与参数析构（含虚方法/接口派发）、NRVO/URVO 拷贝消除与异常清理路径、泛型按形参模式推导与隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`、泛型单态化后的 `@T.name`/`@T.is_*` 折叠与 `field.type.name`/`field.type.is_slice`/`field.type.is_enum`/枚举成员 `f.value`）、具名变参 pack 的 Fold/Expansion（左/右折叠、调用实参展开、泛型同质类型 pack 推导与错误诊断）、`std.serde` 静态反射 JSON 序列化/反序列化（嵌套结构体、`[Skip]`、未知字段、数组字段含结构体数组与嵌套数组、特性参数反射与 `[JsonField(...)]` 自定义键名、double/float 字段与数组、枚举字段与枚举数组、严格模式与缺失字段诊断、转义与 Unicode 解码、错误状态），共 385 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 113 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片（含运行时长度 `new T[n]`、`new T[]{ (args), ... }` 逐元素构造/拷贝/移动、`new C[n]{}` 与 `delete[]` 析构）、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换（含数值标量转换）、拷贝/移动构造函数与赋值运算符、右值临时移动/拷贝赋值及临时析构、`new C(a)` 堆拷贝/移动构造、按值 class 形参拷贝/移动构造与参数析构（含虚方法/接口派发）、NRVO/URVO 拷贝消除与异常清理路径、泛型按形参模式推导与隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`、泛型单态化后的 `@T.name`/`@T.is_*` 折叠与 `field.type.name`/`field.type.is_slice`/`field.type.is_enum`/枚举成员 `f.value`）、具名变参 pack 的 Fold/Expansion（左/右折叠、调用实参展开、泛型同质类型 pack 推导与错误诊断）、`std.serde` 静态反射 JSON 序列化/反序列化（嵌套结构体、`[Skip]`、未知字段、数组字段含结构体数组与嵌套数组、特性参数反射与 `[JsonField(...)]` 自定义键名、double/float 字段与数组、枚举字段与枚举数组、严格模式与缺失字段诊断、转义与 Unicode 解码、错误状态），共 392 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 

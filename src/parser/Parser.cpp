@@ -4591,6 +4591,78 @@ std::unique_ptr<ast::Expression> Parser::parseNewExpr() {
   auto type = parseType();
   std::vector<std::unique_ptr<ast::Expression>> args;
 
+  // 数组 new 只允许以下形式，禁止圆括号构造语法：
+  //   new T[n]                          默认构造全部元素
+  //   new T[n]{}                        默认构造全部元素（POD 零初始化）
+  //   new T[]{ (args0), (args1), ... }  长度由列表推导，逐元素调用构造实参
+  //   new T[n]{ (args0), ... }          n 必须为与列表长度一致的编译期常量
+  auto *arrayType = dynamic_cast<ast::ArrayType *>(type.get());
+  auto *sliceType = dynamic_cast<ast::SliceType *>(type.get());
+  if (arrayType || sliceType) {
+    bool inferredSize = sliceType != nullptr ||
+                        (arrayType && !arrayType->size);
+    if (check(lexer::TokenType::LParen)) {
+      error("new T[n](...) is not supported; use new T[n]{...} for array "
+            "element construction");
+      advance();
+      if (!check(lexer::TokenType::RParen)) {
+        do {
+          if (check(lexer::TokenType::RParen) ||
+              check(lexer::TokenType::EndOfFile)) {
+            break;
+          }
+          args.push_back(parseExpression());
+        } while (match(lexer::TokenType::Comma));
+      }
+      if (check(lexer::TokenType::RParen)) {
+        advance();
+      }
+      auto node = std::make_unique<ast::NewExpr>(std::move(type),
+                                                 std::move(args));
+      node->inferredArraySize = inferredSize;
+      return node;
+    }
+    bool braceInit = false;
+    std::vector<std::vector<std::unique_ptr<ast::Expression>>> elementArgs;
+    if (match(lexer::TokenType::LBrace)) {
+      braceInit = true;
+      if (!check(lexer::TokenType::RBrace)) {
+        while (!check(lexer::TokenType::RBrace) &&
+               !check(lexer::TokenType::EndOfFile)) {
+          if (!match(lexer::TokenType::LParen)) {
+            error("Expected '(' for element constructor arguments in new "
+                  "array initializer");
+            break;
+          }
+          std::vector<std::unique_ptr<ast::Expression>> group;
+          if (!check(lexer::TokenType::RParen)) {
+            do {
+              if (check(lexer::TokenType::RParen) ||
+                  check(lexer::TokenType::EndOfFile)) {
+                break;
+              }
+              group.push_back(parseExpression());
+            } while (match(lexer::TokenType::Comma));
+          }
+          expect(lexer::TokenType::RParen,
+                 "Expected ')' after element constructor arguments");
+          elementArgs.push_back(std::move(group));
+          if (!match(lexer::TokenType::Comma)) {
+            break;
+          }
+        }
+      }
+      expect(lexer::TokenType::RBrace,
+             "Expected '}' after new array initializer");
+    }
+    auto node = std::make_unique<ast::NewExpr>(std::move(type),
+                                               std::vector<std::unique_ptr<ast::Expression>>{});
+    node->braceInit = braceInit;
+    node->inferredArraySize = inferredSize;
+    node->elementArgs = std::move(elementArgs);
+    return node;
+  }
+
   if (match(lexer::TokenType::LParen)) {
     if (!check(lexer::TokenType::RParen)) {
       do {

@@ -4295,117 +4295,211 @@ LLVMCodeGenerator::generateNewExpr(std::unique_ptr<ast::NewExpr> newExpr) {
     return nullptr;
   }
 
-  // new T[n]：分配连续数组并返回 { ptr, len } 切片。
+  // new T[n] / new T[]{...}：分配连续数组并返回 { ptr, len } 切片。
+  ast::Type *arrayElementNode = nullptr;
+  ast::Expression *arraySizeExpr = nullptr;
+  bool inferredArraySize = false;
   if (auto *arrayType = dynamic_cast<ast::ArrayType *>(typeNode)) {
-    llvm::Type *elementType = generateType(arrayType->baseType.get());
+    arrayElementNode =
+        dynamic_cast<ast::Type *>(arrayType->baseType.get());
+    arraySizeExpr = arrayType->size.get();
+    inferredArraySize = (arraySizeExpr == nullptr);
+  } else if (auto *sliceType = dynamic_cast<ast::SliceType *>(typeNode)) {
+    arrayElementNode =
+        dynamic_cast<ast::Type *>(sliceType->baseType.get());
+    inferredArraySize = true;
+  }
+  if (arrayElementNode) {
+    llvm::Type *elementType = generateType(arrayElementNode);
     if (!elementType) {
       elementType = llvm::Type::getInt32Ty(context());
     }
-    if (!arrayType->size) {
-      error("Array new expression requires a size");
-      return nullptr;
-    }
-    llvm::Value *count =
-        generateExpression(cloneExpression(arrayType->size.get()));
-    if (!count) {
-      return nullptr;
-    }
-    llvm::Value *count64 = count;
-    if (!count64->getType()->isIntegerTy(64)) {
-      count64 = builder()->CreateIntCast(
-          count64, llvm::Type::getInt64Ty(context()), false, "new.count64");
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context());
+    llvm::Value *count64 = nullptr;
+    if (inferredArraySize) {
+      count64 = llvm::ConstantInt::get(
+          i64, static_cast<uint64_t>(newExpr->elementArgs.size()));
+    } else {
+      if (!arraySizeExpr) {
+        error("Array new expression requires a size");
+        return nullptr;
+      }
+      llvm::Value *count =
+          generateExpression(cloneExpression(arraySizeExpr));
+      if (!count) {
+        return nullptr;
+      }
+      count64 = count;
+      if (!count64->getType()->isIntegerTy(64)) {
+        count64 = builder()->CreateIntCast(
+            count64, i64, false, "new.count64");
+      }
     }
     uint64_t elementSize =
         module()->getDataLayout().getTypeAllocSize(elementType).getFixedValue();
     llvm::Value *bytes = builder()->CreateMul(
-        count64,
-        llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), elementSize),
-        "new.bytes");
+        count64, llvm::ConstantInt::get(i64, elementSize), "new.bytes");
     llvm::FunctionCallee mallocFn = module()->getOrInsertFunction(
         "malloc", llvm::FunctionType::get(
                       llvm::PointerType::getUnqual(context()),
-                      {llvm::Type::getInt64Ty(context())}, false));
+                      {i64}, false));
     llvm::Value *raw =
         builder()->CreateCall(mallocFn, {bytes}, "malloc.result");
     llvm::Value *ptr = builder()->CreatePointerCast(
         raw, llvm::PointerType::getUnqual(context()), "array.ptr");
 
-    // 非平凡元素：逐元素调用构造函数。
-    // 支持 new C[n]（默认构造）、new C[n](x, y)（普通构造）、
-    // new C[n](a)（拷贝构造）、new C[1](a~)（移动构造）。
     std::string elementClassName;
-    if (auto *named = dynamic_cast<ast::NamedType *>(arrayType->baseType.get())) {
+    if (auto *named =
+            dynamic_cast<ast::NamedType *>(arrayElementNode)) {
       elementClassName = named->name;
     } else if (elementType->isStructTy()) {
       elementClassName = elementType->getStructName().str();
     }
-    if (!elementClassName.empty()) {
-      llvm::Function *ctorFn = nullptr;
-      std::vector<llvm::Value *> extraArgs;
-      if (newExpr->args.size() == 1) {
-        ast::Expression *argExpr = newExpr->args[0].get();
-        ast::Expression *innerArg = argExpr;
-        bool isMoveArg = false;
-        if (auto *unary = dynamic_cast<ast::UnaryExpr *>(argExpr);
-            unary && unary->op == ast::UnaryExpr::Op::Move) {
-          isMoveArg = true;
-          innerArg = unary->expr.get();
-        }
-        if (expressionMatchesClass(innerArg, elementClassName)) {
-          std::string copyMoveName = elementClassName +
-                                     (isMoveArg ? "__move_ctor"
-                                                : "__copy_ctor");
-          auto copyMoveIt = functions_.find(copyMoveName);
-          if (copyMoveIt != functions_.end()) {
-            llvm::Value *srcPtr = nullptr;
-            if (isMoveArg) {
-              if (auto *ident = dynamic_cast<ast::Identifier *>(innerArg)) {
-                auto valueIt = namedValues_.find(ident->name);
-                if (valueIt != namedValues_.end() && valueIt->second) {
-                  srcPtr = valueIt->second;
-                  disableDestructorFlagsForStorage(srcPtr);
-                }
-              }
-            } else if (dynamic_cast<ast::Identifier *>(innerArg) ||
-                       dynamic_cast<ast::MemberExpr *>(innerArg) ||
-                       dynamic_cast<ast::SubscriptExpr *>(innerArg)) {
-              srcPtr = getExpressionLValue(cloneExpression(innerArg));
-            }
-            if (srcPtr) {
-              ctorFn = copyMoveIt->second;
-              extraArgs.push_back(srcPtr);
-            }
-          }
-        }
+    bool hasVTable = !elementClassName.empty() &&
+                     vtables_.find(elementClassName) != vtables_.end();
+    auto emitZeroMem = [&](llvm::Value *dest, llvm::Value *lenBytes) {
+      auto *i32 = llvm::Type::getInt32Ty(context());
+      llvm::Type *ptrType = llvm::PointerType::getUnqual(context());
+      llvm::FunctionCallee memsetFn = module()->getOrInsertFunction(
+          "memset", llvm::FunctionType::get(
+                        ptrType, {ptrType, i32, i64}, false));
+      builder()->CreateCall(
+          memsetFn, {dest, llvm::ConstantInt::get(i32, 0), lenBytes});
+    };
+    auto setElementVTable = [&](llvm::Value *elemPtr) {
+      if (!hasVTable || !elementType->isStructTy()) {
+        return;
       }
-      if (!ctorFn) {
-        std::string ctorName = elementClassName + "_" + elementClassName;
-        auto ctorIt = functions_.find(ctorName);
-        if (ctorIt != functions_.end() &&
-            ctorIt->second->arg_size() == 1 + newExpr->args.size()) {
-          ctorFn = ctorIt->second;
-          for (auto &arg : newExpr->args) {
-            llvm::Value *argValue = generateExpression(std::move(arg));
-            if (!argValue) {
-              error("Failed to generate constructor argument");
-              return nullptr;
+      llvm::Type *ptrType = llvm::PointerType::get(context(), 0);
+      llvm::Value *vptrField = builder()->CreateStructGEP(
+          elementType, elemPtr, 0, "new.ctor.vptr.field");
+      llvm::Value *vtablePtr = builder()->CreateBitCast(
+          vtables_[elementClassName], ptrType, "new.ctor.vtable");
+      builder()->CreateStore(vtablePtr, vptrField);
+    };
+
+    if (!newExpr->elementArgs.empty()) {
+      // new T[]{ (args0), (args1), ... }：逐元素展开构造。
+      for (size_t i = 0; i < newExpr->elementArgs.size(); ++i) {
+        auto &group = newExpr->elementArgs[i];
+        llvm::Value *elemPtr = builder()->CreateGEP(
+            elementType, ptr, llvm::ConstantInt::get(i64, i),
+            "new.init.elem");
+        if (group.empty()) {
+          if (!elementClassName.empty()) {
+            auto ctorIt = functions_.find(elementClassName + "_" +
+                                          elementClassName);
+            if (ctorIt != functions_.end() &&
+                ctorIt->second->arg_size() == 1) {
+              setElementVTable(elemPtr);
+              builder()->CreateCall(ctorIt->second, {elemPtr});
+              continue;
             }
-            extraArgs.push_back(argValue);
           }
-        } else if (!newExpr->args.empty()) {
+          // 无默认构造（POD / 无显式构造的 class）：元素零初始化。
+          emitZeroMem(elemPtr, llvm::ConstantInt::get(i64, elementSize));
+          setElementVTable(elemPtr);
+          continue;
+        }
+        if (elementClassName.empty()) {
+          error("new array constructor arguments require a class element type");
+          return nullptr;
+        }
+        bool constructed = false;
+        if (group.size() == 1) {
+          ast::Expression *argExpr = group[0].get();
+          ast::Expression *innerArg = argExpr;
+          bool isMoveArg = false;
+          if (auto *unary = dynamic_cast<ast::UnaryExpr *>(argExpr);
+              unary && unary->op == ast::UnaryExpr::Op::Move) {
+            isMoveArg = true;
+            innerArg = unary->expr.get();
+          }
+          if (expressionMatchesClass(innerArg, elementClassName)) {
+            std::string copyMoveName =
+                elementClassName +
+                (isMoveArg ? "__move_ctor" : "__copy_ctor");
+            auto copyMoveIt = functions_.find(copyMoveName);
+            if (copyMoveIt != functions_.end()) {
+              llvm::Value *srcPtr = nullptr;
+              if (isMoveArg) {
+                if (auto *ident =
+                        dynamic_cast<ast::Identifier *>(innerArg)) {
+                  auto valueIt = namedValues_.find(ident->name);
+                  if (valueIt != namedValues_.end() && valueIt->second) {
+                    srcPtr = valueIt->second;
+                    disableDestructorFlagsForStorage(srcPtr);
+                  }
+                }
+              } else if (dynamic_cast<ast::Identifier *>(innerArg) ||
+                         dynamic_cast<ast::MemberExpr *>(innerArg) ||
+                         dynamic_cast<ast::SubscriptExpr *>(innerArg)) {
+                srcPtr = getExpressionLValue(cloneExpression(innerArg));
+              }
+              if (srcPtr) {
+                setElementVTable(elemPtr);
+                builder()->CreateCall(copyMoveIt->second,
+                                      {elemPtr, srcPtr});
+                constructed = true;
+              }
+            }
+          }
+        }
+        if (!constructed) {
+          auto ctorIt = functions_.find(elementClassName + "_" +
+                                        elementClassName);
+          if (ctorIt != functions_.end() &&
+              ctorIt->second->arg_size() == 1 + group.size()) {
+            setElementVTable(elemPtr);
+            std::vector<llvm::Value *> callArgs;
+            callArgs.push_back(elemPtr);
+            for (auto &arg : group) {
+              llvm::Value *argValue = generateExpression(std::move(arg));
+              if (!argValue) {
+                error("Failed to generate constructor argument");
+                return nullptr;
+              }
+              callArgs.push_back(argValue);
+            }
+            builder()->CreateCall(ctorIt->second, callArgs);
+            constructed = true;
+          }
+        }
+        if (!constructed) {
           error("No matching constructor for new array element class " +
                 elementClassName);
           return nullptr;
         }
       }
-      bool hasVTable = vtables_.find(elementClassName) != vtables_.end();
+    } else {
+      // new T[n] / new T[n]{}：默认构造全部元素（空花括号对 POD 零初始化）。
+      if (newExpr->braceInit) {
+        if (elementClassName.empty()) {
+          emitZeroMem(ptr, bytes);
+        } else {
+          auto ctorIt = functions_.find(elementClassName + "_" +
+                                        elementClassName);
+          bool hasDefaultCtor =
+              ctorIt != functions_.end() &&
+              ctorIt->second->arg_size() == 1;
+          if (!hasDefaultCtor) {
+            emitZeroMem(ptr, bytes);
+          }
+        }
+      }
+      llvm::Function *ctorFn = nullptr;
+      if (!elementClassName.empty()) {
+        auto ctorIt = functions_.find(elementClassName + "_" +
+                                      elementClassName);
+        if (ctorIt != functions_.end() && ctorIt->second->arg_size() == 1) {
+          ctorFn = ctorIt->second;
+        }
+      }
       if (ctorFn || hasVTable) {
         llvm::Function *func = builder()->GetInsertBlock()->getParent();
-        llvm::AllocaInst *index = createEntryAlloca(
-            llvm::Type::getInt64Ty(context()), "new.ctor.index");
-        builder()->CreateStore(
-            llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), 0),
-            index);
+        llvm::AllocaInst *index =
+            createEntryAlloca(i64, "new.ctor.index");
+        builder()->CreateStore(llvm::ConstantInt::get(i64, 0), index);
         llvm::BasicBlock *condBB =
             llvm::BasicBlock::Create(context(), "new.ctor.cond", func);
         llvm::BasicBlock *bodyBB =
@@ -4414,31 +4508,20 @@ LLVMCodeGenerator::generateNewExpr(std::unique_ptr<ast::NewExpr> newExpr) {
             llvm::BasicBlock::Create(context(), "new.ctor.after", func);
         builder()->CreateBr(condBB);
         builder()->SetInsertPoint(condBB);
-        llvm::Value *idx = builder()->CreateLoad(
-            llvm::Type::getInt64Ty(context()), index, "new.ctor.idx");
+        llvm::Value *idx =
+            builder()->CreateLoad(i64, index, "new.ctor.idx");
         llvm::Value *inBounds = builder()->CreateICmpULT(
             idx, count64, "new.ctor.inbounds");
         builder()->CreateCondBr(inBounds, bodyBB, afterBB);
         builder()->SetInsertPoint(bodyBB);
         llvm::Value *elementPtr = builder()->CreateGEP(
             elementType, ptr, idx, "new.ctor.elem");
-        if (hasVTable && elementType->isStructTy()) {
-          llvm::Type *ptrType = llvm::PointerType::get(context(), 0);
-          llvm::Value *vptrField = builder()->CreateStructGEP(
-              elementType, elementPtr, 0, "new.ctor.vptr.field");
-          llvm::Value *vtablePtr = builder()->CreateBitCast(
-              vtables_[elementClassName], ptrType, "new.ctor.vtable");
-          builder()->CreateStore(vtablePtr, vptrField);
-        }
+        setElementVTable(elementPtr);
         if (ctorFn) {
-          std::vector<llvm::Value *> callArgs;
-          callArgs.push_back(elementPtr);
-          callArgs.insert(callArgs.end(), extraArgs.begin(), extraArgs.end());
-          builder()->CreateCall(ctorFn, callArgs);
+          builder()->CreateCall(ctorFn, {elementPtr});
         }
         llvm::Value *next = builder()->CreateAdd(
-            idx, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), 1),
-            "new.ctor.next");
+            idx, llvm::ConstantInt::get(i64, 1), "new.ctor.next");
         builder()->CreateStore(next, index);
         builder()->CreateBr(condBB);
         builder()->SetInsertPoint(afterBB);

@@ -11,8 +11,10 @@ namespace ast {
 class NewExpr : public Expression {
 public:
   NewExpr(std::unique_ptr<Node> type,
-          std::vector<std::unique_ptr<Expression>> args)
-      : type(std::move(type)), args(std::move(args)) {}
+          std::vector<std::unique_ptr<Expression>> args,
+          bool braceInit = false)
+      : type(std::move(type)), args(std::move(args)),
+        braceInit(braceInit) {}
 
   NodeType getType() const override { return NodeType::NewExpr; }
   std::string toString() const override;
@@ -28,6 +30,12 @@ public:
 
   std::unique_ptr<Node> type;
   std::vector<std::unique_ptr<Expression>> args;
+  // true 表示 new T[n]{...} 使用了花括号构造语法。
+  // elementArgs 非空时，每项是一组元素构造实参：new T[]{ (args0), (args1) }。
+  // 空花括号（braceInit=true 且 elementArgs 为空）表示默认构造/零初始化全部元素。
+  bool braceInit = false;
+  bool inferredArraySize = false;
+  std::vector<std::vector<std::unique_ptr<Expression>>> elementArgs;
 };
 
 } // namespace ast

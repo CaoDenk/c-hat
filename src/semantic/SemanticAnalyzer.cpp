@@ -8431,70 +8431,88 @@ SemanticAnalyzer::analyzeNewExpr(ast::NewExpr *newExpr) {
     return nullptr;
   }
   if (auto *typeNode = dynamic_cast<ast::Type *>(newExpr->type.get())) {
-    // new T[count]：元素数量允许是运行时整数表达式，结果总是 T[]。
+    // new T[count] / new T[]{...}：结果总是 T[]。
     // 这里不能走 analyzeArrayType 的“固定数组大小必须编译期常量”路径。
+    ast::Type *baseTypeNode = nullptr;
+    ast::Expression *sizeExpr = nullptr;
+    bool inferredArraySize = false;
     if (auto *arrayType = dynamic_cast<ast::ArrayType *>(typeNode)) {
-      if (!arrayType->baseType) {
-        error("new array expression requires an element type", *newExpr);
-        return nullptr;
-      }
-      auto *baseTypeNode =
-          dynamic_cast<ast::Type *>(arrayType->baseType.get());
-      if (!baseTypeNode) {
-        error("Invalid array element type in new expression", *newExpr);
-        return nullptr;
-      }
+      baseTypeNode = dynamic_cast<ast::Type *>(arrayType->baseType.get());
+      sizeExpr = arrayType->size.get();
+      inferredArraySize = (sizeExpr == nullptr);
+    } else if (auto *sliceType = dynamic_cast<ast::SliceType *>(typeNode)) {
+      baseTypeNode = dynamic_cast<ast::Type *>(sliceType->baseType.get());
+      inferredArraySize = true;
+    }
+    if (baseTypeNode) {
       auto elementType = analyzeType(baseTypeNode);
       if (!elementType) {
         error("Invalid array element type in new expression", *newExpr);
         return nullptr;
       }
-      if (!arrayType->size) {
-        error("new array expression requires a size", *newExpr);
-        return nullptr;
-      }
-      auto sizeType = analyzeExpression(arrayType->size.get());
-      if (!sizeType) {
-        error("Invalid array size expression in new expression", *newExpr);
-        return nullptr;
-      }
-      bool isIntegerSize = false;
-      if (auto primitive =
-              std::dynamic_pointer_cast<types::PrimitiveType>(sizeType)) {
-        isIntegerSize = primitive->isInteger();
-      }
-      if (!isIntegerSize) {
-        error("new array size must be an integer expression", *newExpr);
-        return nullptr;
-      }
-      auto constSize = evaluateConstIntExpr(arrayType->size.get());
-      if (constSize) {
-        if (*constSize < 0) {
+      std::optional<long long> constSize;
+      if (sizeExpr) {
+        auto sizeType = analyzeExpression(sizeExpr);
+        if (!sizeType) {
+          error("Invalid array size expression in new expression", *newExpr);
+          return nullptr;
+        }
+        bool isIntegerSize = false;
+        if (auto primitive =
+                std::dynamic_pointer_cast<types::PrimitiveType>(sizeType)) {
+          isIntegerSize = primitive->isInteger();
+        }
+        if (!isIntegerSize) {
+          error("new array size must be an integer expression", *newExpr);
+          return nullptr;
+        }
+        constSize = evaluateConstIntExpr(sizeExpr);
+        if (constSize && *constSize < 0) {
           error("new array size must be a non-negative integer", *newExpr);
           return nullptr;
         }
+      } else if (!newExpr->inferredArraySize) {
+        error("new array expression requires a size", *newExpr);
+        return nullptr;
       }
+
       if (!newExpr->args.empty()) {
-        if (!elementType->isClass()) {
+        error("new array expression cannot take parentheses arguments; use "
+              "new T[]{ (args), ... } for per-element construction",
+              *newExpr);
+        return nullptr;
+      }
+
+      if (inferredArraySize) {
+        if (!newExpr->braceInit || newExpr->elementArgs.empty()) {
+          error("new T[] requires at least one element initializer",
+                *newExpr);
+          return nullptr;
+        }
+      } else if (!newExpr->elementArgs.empty()) {
+        if (!constSize) {
+          error("new T[n]{...} requires a compile-time constant array size",
+                *newExpr);
+          return nullptr;
+        }
+        if (*constSize !=
+            static_cast<long long>(newExpr->elementArgs.size())) {
+          error("new array initializer count does not match array size",
+                *newExpr);
+          return nullptr;
+        }
+      }
+
+      for (auto &group : newExpr->elementArgs) {
+        if (!elementType->isClass() && !group.empty()) {
           error("new array constructor arguments require a class element type",
                 *newExpr);
           return nullptr;
         }
-        for (auto &arg : newExpr->args) {
+        for (auto &arg : group) {
           if (!analyzeExpression(arg.get())) {
             error("Invalid constructor argument", *newExpr);
             return nullptr;
-          }
-        }
-        if (newExpr->args.size() == 1) {
-          if (auto *unary = dynamic_cast<ast::UnaryExpr *>(
-                  newExpr->args[0].get());
-              unary && unary->op == ast::UnaryExpr::Op::Move) {
-            if (!constSize || *constSize != 1) {
-              error("new array can only move-construct when element count is 1",
-                    *newExpr);
-              return nullptr;
-            }
           }
         }
       }

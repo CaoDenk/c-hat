@@ -221,7 +221,18 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
     for (const auto &arg : newExpr->args) {
       args.push_back(cloneExprImpl(arg.get(), subst));
     }
-    return std::make_unique<NewExpr>(std::move(type), std::move(args));
+    auto clonedNew =
+        std::make_unique<NewExpr>(std::move(type), std::move(args));
+    clonedNew->braceInit = newExpr->braceInit;
+    clonedNew->inferredArraySize = newExpr->inferredArraySize;
+    for (const auto &group : newExpr->elementArgs) {
+      std::vector<std::unique_ptr<Expression>> clonedGroup;
+      for (const auto &arg : group) {
+        clonedGroup.push_back(cloneExprImpl(arg.get(), subst));
+      }
+      clonedNew->elementArgs.push_back(std::move(clonedGroup));
+    }
+    return clonedNew;
   }
   if (auto *del = dynamic_cast<const DeleteExpr *>(expr)) {
     auto cloned =

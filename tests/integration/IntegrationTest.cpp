@@ -21,6 +21,16 @@
 
 using namespace c_hat;
 
+static bool parseRejects(const std::string &source) {
+  try {
+    parser::Parser parser(source);
+    auto program = parser.parseProgram();
+    return !program;
+  } catch (...) {
+    return true;
+  }
+}
+
 static int compileAndRun(const std::string &source) {
   parser::Parser parser(source);
   auto program = parser.parseProgram();
@@ -1259,6 +1269,7 @@ TEST_CASE("Integration: new array element lifecycle", "[integration][array][raii
 
 TEST_CASE("Integration: new array constructor arguments",
           "[integration][array][ctor][copy][move][raii]") {
+  // 逐元素构造实参组：new T[]{ (args0), (args1), ... }。
   REQUIRE(compileAndRun(
       "var copies = 0;\n"
       "var moves = 0;\n"
@@ -1273,48 +1284,127 @@ TEST_CASE("Integration: new array constructor arguments",
       "}\n"
       "func main() -> int {\n"
       "    {\n"
-      "        C[] a = new C[3](7);\n"
+      "        C[] a = new C[]{(7), (7), (7)};\n"
       "        if (a.len != 3 || total != 21) { return 1; }\n"
       "        delete[] a;\n"
       "        if (closed != 3) { return 2; }\n"
       "        total = 0;\n"
       "        C src = C(5);\n"
-      "        C[] b = new C[2](src);\n"
-      "        if (copies != 2 || src.v != 5 || total != 35) { return 3; }\n"
+      "        C[] b = new C[2]{(src), (src)};\n"
+      "        if (b.len != 2 || copies != 2 || src.v != 5 || total != 35) { return 3; }\n"
       "        delete[] b;\n"
       "        if (closed != 5) { return 4; }\n"
       "        C tmp = C(1);\n"
-      "        C[] one = new C[1](tmp~);\n"
-      "        if (moves != 1 || total != 57) { return 5; }\n"
+      "        C[] one = new C[]{(tmp~)};\n"
+      "        if (one.len != 1 || moves != 1 || total != 57) { return 5; }\n"
       "        delete[] one;\n"
       "        if (closed != 6) { return 6; }\n"
-      "        int n = 2;\n"
-      "        C[] c = new C[n](9);\n"
-      "        if (c.len != 2 || total != 75) { return 7; }\n"
-      "        delete[] c;\n"
-      "        if (closed != 8) { return 8; }\n"
       "    }\n"
-      "    if (closed != 9) { return 9; }\n"
+      "    if (closed != 7) { return 7; }\n"
       "    return 42;\n"
       "}\n") == 42);
 
-  // 移动构造同一源对象到多个元素是不允许的，元素数量非编译期常量 1 时报错。
+  // 空元素组 () 调用默认构造。
+  REQUIRE(compileAndRun(
+      "var dclosed = 0;\n"
+      "var dsum = 0;\n"
+      "class D {\n"
+      "    public int v;\n"
+      "    public D() { v = 5; dsum = dsum + v; }\n"
+      "    public ~D() { dclosed = dclosed + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    D[] d = new D[]{(), (), ()};\n"
+      "    if (d.len != 3 || dsum != 15) { return 1; }\n"
+      "    delete[] d;\n"
+      "    if (dclosed != 3) { return 2; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 非 class 元素的空元素组 () 做零初始化。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var a = new int[]{(), (), ()};\n"
+      "    if (a.len != 3) { return 1; }\n"
+      "    if (a[0] != 0 || a[1] != 0 || a[2] != 0) { return 2; }\n"
+      "    a[1] = 7;\n"
+      "    delete[] a;\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 空花括号对 POD 元素做零初始化。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var a = new int[3]{};\n"
+      "    if (a[0] != 0 || a[1] != 0 || a[2] != 0) { return 1; }\n"
+      "    a[1] = 7;\n"
+      "    delete[] a;\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 列表长度与显式数组长度不一致时报错。
   REQUIRE(compileAndRun(
       "class C {\n"
       "    public int v;\n"
       "    public C(int x) { v = x; }\n"
       "}\n"
       "func main() -> int {\n"
-      "    C a = C(1);\n"
-      "    C[] s = new C[2](a~);\n"
+      "    C[] s = new C[3]{(1), (2)};\n"
       "    delete[] s;\n"
       "    return 0;\n"
       "}\n") == -2);
 
-  // 非 class 元素不支持带构造参数。
+  // 显式长度不是编译期常量时不能带逐元素列表。
+  REQUIRE(compileAndRun(
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    int n = 2;\n"
+      "    C[] s = new C[n]{(1), (2)};\n"
+      "    delete[] s;\n"
+      "    return 0;\n"
+      "}\n") == -2);
+
+  // 数组 new 后禁止圆括号，避免与数组结果再调用混淆。
+  REQUIRE(parseRejects(
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    C[] s = new C[2](7);\n"
+      "    delete[] s;\n"
+      "    return 0;\n"
+      "}\n"));
+  REQUIRE(parseRejects(
+      "class C {\n"
+      "    public int v;\n"
+      "    public C() { v = 0; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    C[] s = new C[2]();\n"
+      "    delete[] s;\n"
+      "    return 0;\n"
+      "}\n"));
+
+  // new T[] 由列表推导长度，至少需要一个元素组。
+  REQUIRE(compileAndRun(
+      "class C {\n"
+      "    public int v;\n"
+      "    public C() { v = 0; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    C[] s = new C[]{};\n"
+      "    delete[] s;\n"
+      "    return 0;\n"
+      "}\n") == -2);
+
+  // 非 class 元素不支持非空构造参数。
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
-      "    var s = new int[2](3);\n"
+      "    var s = new int[]{(3), (3)};\n"
       "    delete[] s;\n"
       "    return 0;\n"
       "}\n") == -2);
