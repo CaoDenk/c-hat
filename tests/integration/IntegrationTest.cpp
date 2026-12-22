@@ -3663,6 +3663,113 @@ TEST_CASE("Integration: stdlib modules", "[integration][stdlib]") {
       stdlibDir) == 42);
 }
 
+TEST_CASE("Integration: std.serde static reflection JSON",
+          "[integration][stdlib][serde]") {
+  const std::string stdlibDir =
+      std::string(C_HAT_SOURCE_DIR) + "/stdlib";
+
+  SECTION("basic serialization and deserialization") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(import std.serde;
+struct Person {
+    int id;
+    bool active;
+    byte![] name;
+}
+func main() -> int {
+    Person p = Person(42, true, "Alice");
+    var buf = new byte[256];
+    JsonWriter w = json_writer(buf, 256);
+    to_json(p, &w);
+    if (!json_writer_matches(&w, "{\"id\":42,\"active\":true,\"name\":\"Alice\"}")) {
+        return 1;
+    }
+    Person q = from_json(p, "{\"name\":\"Bob\",\"id\":7,\"active\":false}");
+    if (q.id != 7) { return 2; }
+    if (q.active) { return 3; }
+    if (q.name.len != 3 || q.name[0] != 66) { return 4; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
+
+  SECTION("nested structs, Skip and unknown fields") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(import std.serde;
+attribute Skip {}
+struct Address {
+    byte![] city;
+    int zip;
+}
+struct User {
+    int id;
+    long score;
+    bool active;
+    byte![] name;
+    Address addr;
+    [Skip] int secret;
+}
+func main() -> int {
+    var buf = new byte[512];
+    JsonWriter w = json_writer(buf, 512);
+    Address a = Address("Changsha", 410000);
+    long big = 987654321;
+    big = big * 1000;
+    big = 0 - big;
+    User u = User(-7, big, false, "Alice", a, 99);
+    to_json(u, &w);
+    if (!json_writer_matches(&w, "{\"id\":-7,\"score\":-987654321000,\"active\":false,\"name\":\"Alice\",\"addr\":{\"city\":\"Changsha\",\"zip\":410000}}")) {
+        return 1;
+    }
+    User parsed = from_json(u, " { \"active\" : false, \"extra\" : {\"k\":[1,2,{\"z\":true}]}, \"secret\": 123, \"score\": -123456789012, \"id\": -9, \"name\":\"Bob\", \"addr\": { \"zip\": 10001, \"city\": \"NY\" } } ");
+    if (parsed.id != -9) { return 2; }
+    long want = 123456789;
+    want = want * 1000 + 12;
+    want = 0 - want;
+    if (parsed.score != want) { return 3; }
+    if (parsed.active) { return 4; }
+    if (parsed.name.len != 3 || parsed.name[0] != 66) { return 5; }
+    if (parsed.addr.zip != 10001) { return 6; }
+    if (parsed.addr.city.len != 2 || parsed.addr.city[0] != 78) { return 7; }
+    if (parsed.secret != 99) { return 8; }
+    User emptyu = from_json(u, "{}");
+    if (emptyu.id != -7 || emptyu.secret != 99) { return 9; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
+
+  SECTION("string escaping, buffer failure and reader error state") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(import std.serde;
+struct Msg { byte![] text; }
+struct P { int id; byte![] name; }
+func main() -> int {
+    var buf = new byte[256];
+    JsonWriter w = json_writer(buf, 256);
+    byte![] s = "a\"b\\c\nd";
+    Msg m = Msg(s);
+    to_json(m, &w);
+    if (!json_writer_matches(&w, "{\"text\":\"a\\\"b\\\\c\\nd\"}")) { return 1; }
+    Msg raw = from_json(m, "{\"text\":\"a\\\"b\"}");
+    if (raw.text.len != 4) { return 2; }
+    var small = new byte[4];
+    JsonWriter w2 = json_writer(small, 4);
+    to_json(m, &w2);
+    if (!w2.failed) { return 3; }
+    P p = P(1, "a");
+    JsonReader^ bad = new_json_reader("{\"id\": tru}");
+    P q = from_json_reader(p, bad);
+    if (!json_reader_failed(bad)) { return 4; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
+}
+
 TEST_CASE("Integration: module imports", "[integration][module]") {
   namespace fs = std::filesystem;
   fs::path dir = fs::temp_directory_path() / "c_hat_module_test";

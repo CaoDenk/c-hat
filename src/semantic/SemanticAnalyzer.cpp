@@ -1255,6 +1255,24 @@ collectDeclAttributeNames(const ast::Declaration *decl) {
   return names;
 }
 
+// 将 AST 类型格式化为与语义类型 toString 一致的反射类型名，
+// 例如 AST SliceType(ReadonlyType(byte)) -> "byte![]"。
+static std::string reflectionTypeName(const ast::Type *type) {
+  if (!type) {
+    return "unknown";
+  }
+  if (auto *slice = dynamic_cast<const ast::SliceType *>(type)) {
+    return reflectionTypeName(slice->baseType.get()) + "[]";
+  }
+  if (auto *readonly = dynamic_cast<const ast::ReadonlyType *>(type)) {
+    return reflectionTypeName(readonly->baseType.get()) + "!";
+  }
+  if (auto *pointer = dynamic_cast<const ast::PointerType *>(type)) {
+    return reflectionTypeName(pointer->baseType.get()) + "^";
+  }
+  return type->toString();
+}
+
 void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
   ModulePrefixGuard moduleGuard(currentModulePrefix_, classDecl->modulePrefix);
   // 保存当前的类名
@@ -2310,10 +2328,24 @@ bool SemanticAnalyzer::checkConceptConstraint(
 ast::FunctionDecl *SemanticAnalyzer::instantiateGenericFunction(
     const std::string &name, const std::vector<ast::Type *> &typeArgs) {
   auto it = genericFunctions_.find(name);
+  if (it == genericFunctions_.end() && !currentModulePrefix_.empty()) {
+    it = genericFunctions_.find(currentModulePrefix_ + name);
+  }
+  if (it == genericFunctions_.end()) {
+    for (const auto &alias : moduleFunctionAliases_) {
+      if (alias.name == name) {
+        it = genericFunctions_.find(alias.linkName);
+        if (it != genericFunctions_.end()) {
+          break;
+        }
+      }
+    }
+  }
   if (it == genericFunctions_.end()) {
     return nullptr;
   }
   ast::FunctionDecl *generic = it->second;
+  const std::string resolvedName = generic->name;
 
   std::vector<ast::TemplateParameter *> templateParams;
   for (const auto &param : generic->templateParams) {
@@ -2384,7 +2416,8 @@ ast::FunctionDecl *SemanticAnalyzer::instantiateGenericFunction(
     }
   }
 
-  std::string specializedName = name + "__" + specializeTypeName(typeArgs);
+  std::string specializedName =
+      resolvedName + "__" + specializeTypeName(typeArgs);
   auto existing = specializedFunctionDecls_.find(specializedName);
   if (existing != specializedFunctionDecls_.end()) {
     return existing->second;
@@ -4325,7 +4358,7 @@ std::unique_ptr<ast::Expression> rewriteMetaExpr(
             fieldTypeName.back() == '"') {
           fieldTypeName = fieldTypeName.substr(1, fieldTypeName.size() - 2);
         }
-        bool equal = fieldTypeName == targetType->toString();
+        bool equal = fieldTypeName == reflectionTypeName(targetType);
         if (binary->op == ast::BinaryExpr::Op::Ne) {
           equal = !equal;
         }
@@ -6497,6 +6530,23 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
     // 隐式泛型调用：从实参类型推导模板参数（只做简单的一一对应推导）。
     if (identifier->templateArgs.empty()) {
       auto genericIt = genericFunctions_.find(identifier->name);
+      std::string genericLookupName = identifier->name;
+      if (genericIt == genericFunctions_.end() &&
+          !currentModulePrefix_.empty()) {
+        genericLookupName = currentModulePrefix_ + identifier->name;
+        genericIt = genericFunctions_.find(genericLookupName);
+      }
+      if (genericIt == genericFunctions_.end()) {
+        for (const auto &alias : moduleFunctionAliases_) {
+          if (alias.name == identifier->name) {
+            genericIt = genericFunctions_.find(alias.linkName);
+            if (genericIt != genericFunctions_.end()) {
+              genericLookupName = alias.linkName;
+              break;
+            }
+          }
+        }
+      }
       if (genericIt != genericFunctions_.end() && !argTypes.empty()) {
         std::vector<ast::TemplateParameter *> templateParams;
         for (const auto &param : genericIt->second->templateParams) {
@@ -6544,8 +6594,8 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
             inferredStorage.push_back(std::move(astType));
           }
           if (!inferred.empty()) {
-            if (auto *specialized =
-                    instantiateGenericFunction(identifier->name, inferred)) {
+            if (auto *specialized = instantiateGenericFunction(
+                    genericLookupName, inferred)) {
               identifier->name = specialized->name;
             }
           }

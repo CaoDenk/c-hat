@@ -267,6 +267,22 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
     return std::make_unique<TypeIsExpr>(
         cloneTypeImpl(typeIs->type.get(), subst), typeIs->kind);
   }
+  if (auto *reflection = dynamic_cast<const ReflectionExpr *>(expr)) {
+    if (reflection->kind == ReflectionExpr::TargetKind::Type) {
+      return std::make_unique<ReflectionExpr>(
+          cloneTypeImpl(reflection->type.get(), subst));
+    }
+    return std::make_unique<ReflectionExpr>(
+        cloneExprImpl(reflection->expression.get(), subst));
+  }
+  if (auto *typeofExpr = dynamic_cast<const TypeofExpr *>(expr)) {
+    if (typeofExpr->targetType) {
+      return std::make_unique<TypeofExpr>(
+          cloneTypeImpl(typeofExpr->targetType.get(), subst));
+    }
+    return std::make_unique<TypeofExpr>(
+        cloneExprImpl(typeofExpr->expr.get(), subst));
+  }
   if (dynamic_cast<const SelfExpr *>(expr)) {
     return std::make_unique<SelfExpr>();
   }
@@ -597,6 +613,7 @@ cloneFunctionWithSubst(const FunctionDecl *func, const TypeSubst &subst,
       std::move(arrowExpr), func->isImmutable, std::move(baseCall),
       func->isVariadic, func->isStatic);
   cloned->attributes = cloneAttributes(func->attributes, subst);
+  cloned->modulePrefix = func->modulePrefix;
   return cloned;
 }
 

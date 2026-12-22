@@ -317,7 +317,7 @@ extern "C" {
 - `+=` / `-=` / `*=` / `++` / `--`（本次修复）
 - `extern "C"` 调用 libc（如 `puts`）
 - `import` 模块递归加载并合并到主程序；支持限定函数/变量访问 `A.foo()` / `A.g` 和别名 `X.foo()`（基础 whole-program 模式，无独立模块 ABI）
-- 标准库模块已可导入并测试：`std.core`（min/max/abs/clamp）、`std.core.Types`、`std.math.basic`、`std.mem`（zero/copy/fill/equal）、`std.string`（length/equal/find/starts_with/ends_with）、`std.io.Console`（println/print_int/println_int/print_bool/print_long/println_long/print_double/println_double）
+- 标准库模块已可导入并测试：`std.core`（min/max/abs/clamp）、`std.core.Types`、`std.math.basic`、`std.mem`（zero/copy/fill/equal）、`std.string`（length/equal/find/starts_with/ends_with）、`std.io.Console`（println/print_int/println_int/print_bool/print_long/println_long/print_double/println_double）、`std.serde`（静态反射 JSON 序列化/反序列化 v1：`JsonWriter` / `json_writer` / `to_json` / `json_writer_matches`、`JsonReader` / `new_json_reader` / `from_json` / `from_json_reader` / `json_reader_failed`；支持 `int` / `long` / `bool` / `byte![]` / 嵌套 struct、`[Skip]` 与未知字段跳过，字符串反序列化为零拷贝视图且暂不反转义）
 - `new T(args)` 会把构造参数传给构造函数（本次修复）
 - 类方法调用 `p.m()` / `p->m()`、裸字段名与 `self.x` 访问（本次修复）
 - 属性 getter/setter：`public get x -> T` / `public set x(value: T)`（本次修复）
@@ -440,7 +440,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 100 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数、泛型隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`），共 348 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 101 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数、泛型隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`）、`std.serde` 静态反射 JSON 序列化/反序列化（嵌套结构体、`[Skip]`、未知字段、转义与错误状态），共 351 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 

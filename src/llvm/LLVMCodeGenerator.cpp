@@ -1406,6 +1406,19 @@ normal_var_path:
                                    arrayType->getNumElements()),
             1);
         builder()->CreateStore(sliceValue, alloca);
+      } else if (initValue->getType()->isPointerTy() &&
+                 sliceElementType->isIntegerTy(8)) {
+        // 字符串字面量 / byte 指针 -> byte![] 切片视图。
+        llvm::FunctionCallee strlenFn = module()->getOrInsertFunction(
+            "strlen", llvm::FunctionType::get(llvm::Type::getInt64Ty(context()),
+                                             {llvm::PointerType::getUnqual(context())},
+                                             false));
+        llvm::Value *len =
+            builder()->CreateCall(strlenFn, {initValue}, "slice.strlen");
+        llvm::Value *sliceValue = builder()->CreateInsertValue(
+            llvm::UndefValue::get(sliceType), initValue, 0);
+        sliceValue = builder()->CreateInsertValue(sliceValue, len, 1);
+        builder()->CreateStore(sliceValue, alloca);
       } else {
         builder()->CreateStore(initValue, alloca);
       }
@@ -6447,6 +6460,22 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
                        fieldValue->getType()->isIntegerTy()) {
               fieldValue = builder()->CreateIntCast(fieldValue, fieldType,
                                                     true, "struct.field.cast");
+            } else if (fieldValue->getType()->isPointerTy() &&
+                       isSliceStructType(fieldType)) {
+              llvm::Type *elementTy = getSliceElementType(
+                  llvm::cast<llvm::StructType>(fieldType));
+              if (elementTy && elementTy->isIntegerTy(8)) {
+                llvm::FunctionCallee strlenFn = module()->getOrInsertFunction(
+                    "strlen",
+                    llvm::FunctionType::get(
+                        llvm::Type::getInt64Ty(context()),
+                        {llvm::PointerType::getUnqual(context())}, false));
+                llvm::Value *len = builder()->CreateCall(
+                    strlenFn, {fieldValue}, "struct.field.strlen");
+                llvm::Value *sliceValue = builder()->CreateInsertValue(
+                    llvm::UndefValue::get(fieldType), fieldValue, 0);
+                fieldValue = builder()->CreateInsertValue(sliceValue, len, 1);
+              }
             }
           }
           value = builder()->CreateInsertValue(value, fieldValue, i,
@@ -7938,6 +7967,23 @@ llvm::Value *LLVMCodeGenerator::generateStructInitExpr(
     llvm::Value *val = generateExpression(std::move(field.second));
     if (!val) {
       return nullptr;
+    }
+    llvm::Type *fieldTy = structTy->getElementType(i);
+    if (fieldTy && val->getType() != fieldTy &&
+        val->getType()->isPointerTy() &&
+        isSliceStructType(fieldTy)) {
+      llvm::Type *elementTy = getSliceElementType(llvm::cast<llvm::StructType>(fieldTy));
+      if (elementTy && elementTy->isIntegerTy(8)) {
+        llvm::FunctionCallee strlenFn = module()->getOrInsertFunction(
+            "strlen", llvm::FunctionType::get(llvm::Type::getInt64Ty(context()),
+                                             {llvm::PointerType::getUnqual(context())},
+                                             false));
+        llvm::Value *len =
+            builder()->CreateCall(strlenFn, {val}, "struct.field.strlen");
+        llvm::Value *sliceValue = builder()->CreateInsertValue(
+            llvm::UndefValue::get(fieldTy), val, 0);
+        val = builder()->CreateInsertValue(sliceValue, len, 1);
+      }
     }
     llvm::Value *ptr = builder()->CreateStructGEP(structTy, alloca, i,
                                                    structName + ".field" + std::to_string(i));
