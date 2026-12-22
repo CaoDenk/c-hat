@@ -6823,6 +6823,7 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
       } else if (auto prim =
                      std::dynamic_pointer_cast<types::PrimitiveType>(semType)) {
         isPrimitive = true;
+        typeName = prim->toString();
         switch (prim->getKind()) {
         case types::PrimitiveType::Kind::Byte:
         case types::PrimitiveType::Kind::SByte:
@@ -6855,9 +6856,11 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     }
 
     const std::string &member = memberExpr->member;
-    if (metadata && member == "name") {
+    if ((metadata || !typeName.empty()) && member == "name") {
+      const std::string reflectedName =
+          metadata ? metadata->name : typeName;
       return generateLiteral(std::make_unique<ast::Literal>(
-          ast::Literal::Type::String, "\"" + metadata->name + "\""));
+          ast::Literal::Type::String, "\"" + reflectedName + "\""));
     }
     if (member == "size" || member == "align" || member == "field_count" ||
         member == "method_count" || member == "is_struct" ||

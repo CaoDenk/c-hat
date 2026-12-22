@@ -1273,6 +1273,123 @@ static std::string reflectionTypeName(const ast::Type *type) {
   return type->toString();
 }
 
+struct AstReflectionInfo {
+  std::string name;
+  const TypeMetadata *metadata = nullptr;
+  bool isPrimitive = false;
+  bool isInteger = false;
+  bool isFloat = false;
+  bool isPointer = false;
+  bool isReference = false;
+  bool isNullable = false;
+  bool isStruct = false;
+  bool isClass = false;
+  bool isEnum = false;
+};
+
+// 在语义期（先于 codegen）解析 @T 的静态元数据，供 comptime if 常量折叠。
+static AstReflectionInfo describeAstReflectionType(const ast::Type *type) {
+  AstReflectionInfo info;
+  if (!type) {
+    return info;
+  }
+  info.name = reflectionTypeName(type);
+  if (auto *named = dynamic_cast<const ast::NamedType *>(type)) {
+    info.metadata = MetadataRegistry::instance().getType(named->name);
+    if (info.metadata) {
+      info.isStruct = info.metadata->isStruct;
+      info.isClass = info.metadata->isClass;
+      info.isEnum = info.metadata->isEnum;
+      info.isPrimitive = info.metadata->isPrimitive;
+    }
+  }
+  if (auto *prim = dynamic_cast<const ast::PrimitiveType *>(type)) {
+    info.isPrimitive = true;
+    switch (prim->kind) {
+    case ast::PrimitiveType::Kind::Byte:
+    case ast::PrimitiveType::Kind::SByte:
+    case ast::PrimitiveType::Kind::Short:
+    case ast::PrimitiveType::Kind::UShort:
+    case ast::PrimitiveType::Kind::Int:
+    case ast::PrimitiveType::Kind::UInt:
+    case ast::PrimitiveType::Kind::Long:
+    case ast::PrimitiveType::Kind::ULong:
+    case ast::PrimitiveType::Kind::Char:
+      info.isInteger = true;
+      break;
+    case ast::PrimitiveType::Kind::Float:
+    case ast::PrimitiveType::Kind::Double:
+    case ast::PrimitiveType::Kind::Fp16:
+    case ast::PrimitiveType::Kind::Bf16:
+      info.isFloat = true;
+      break;
+    default:
+      break;
+    }
+  }
+  if (dynamic_cast<const ast::PointerType *>(type)) {
+    info.isPointer = true;
+  }
+  if (dynamic_cast<const ast::ReferenceType *>(type)) {
+    info.isReference = true;
+  }
+  if (dynamic_cast<const ast::NullableType *>(type)) {
+    info.isNullable = true;
+  }
+  return info;
+}
+
+static std::optional<std::string>
+decodeConstStringLiteral(const ast::Literal *literal) {
+  if (!literal || literal->type != ast::Literal::Type::String) {
+    return std::nullopt;
+  }
+  std::string value = literal->value;
+  if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+    value = value.substr(1, value.size() - 2);
+  }
+  std::string decoded;
+  for (size_t i = 0; i < value.size(); ++i) {
+    if (value[i] == '\\' && i + 1 < value.size()) {
+      char next = value[i + 1];
+      if (next == 'n')
+        decoded += '\n';
+      else if (next == 't')
+        decoded += '\t';
+      else if (next == 'r')
+        decoded += '\r';
+      else
+        decoded += next;
+      ++i;
+    } else {
+      decoded += value[i];
+    }
+  }
+  return decoded;
+}
+
+static std::optional<std::string>
+evaluateConstStringExpr(const ast::Expression *expr) {
+  if (!expr) {
+    return std::nullopt;
+  }
+  if (auto *literal = dynamic_cast<const ast::Literal *>(expr)) {
+    return decodeConstStringLiteral(literal);
+  }
+  if (auto *member = dynamic_cast<const ast::MemberExpr *>(expr)) {
+    if (member->member == "name") {
+      if (auto *refl = dynamic_cast<const ast::ReflectionExpr *>(
+              member->object.get())) {
+        if (refl->kind == ast::ReflectionExpr::TargetKind::Type &&
+            refl->type) {
+          return describeAstReflectionType(refl->type.get()).name;
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 // 从形参类型模式中推导模板参数对应的语义类型。
 // 例如模式 T[] / T![] 接收切片或数组实参时，抽出元素类型作为 T。
 static bool inferTemplateArgumentFromPattern(
@@ -3309,38 +3426,40 @@ SemanticAnalyzer::evaluateConstIntExpr(const ast::Expression *expr) {
       return std::nullopt;
     }
   }
+  if (auto *memberExpr = dynamic_cast<const ast::MemberExpr *>(expr)) {
+    if (auto *refl =
+            dynamic_cast<const ast::ReflectionExpr *>(memberExpr->object.get())) {
+      if (refl->kind == ast::ReflectionExpr::TargetKind::Type && refl->type) {
+        auto info = describeAstReflectionType(refl->type.get());
+        const std::string &member = memberExpr->member;
+        if (member == "is_struct") return info.isStruct ? 1LL : 0LL;
+        if (member == "is_class") return info.isClass ? 1LL : 0LL;
+        if (member == "is_enum") return info.isEnum ? 1LL : 0LL;
+        if (member == "is_primitive") return info.isPrimitive ? 1LL : 0LL;
+        if (member == "is_integer") return info.isInteger ? 1LL : 0LL;
+        if (member == "is_float") return info.isFloat ? 1LL : 0LL;
+        if (member == "is_pointer") return info.isPointer ? 1LL : 0LL;
+        if (member == "is_reference") return info.isReference ? 1LL : 0LL;
+        if (member == "is_nullable") return info.isNullable ? 1LL : 0LL;
+        if (member == "field_count") {
+          return info.metadata
+                     ? static_cast<long long>(info.metadata->fields.size())
+                     : 0LL;
+        }
+        if (member == "method_count") {
+          return info.metadata
+                     ? static_cast<long long>(info.metadata->methods.size())
+                     : 0LL;
+        }
+      }
+    }
+  }
   if (auto *binary = dynamic_cast<const ast::BinaryExpr *>(expr)) {
-    // 编译期字符串字面量比较：用于 `comptime if (field.name == "x")`。
+    // 编译期字符串比较：字面量与 @T.name 元数据。
     if (binary->op == ast::BinaryExpr::Op::Eq ||
         binary->op == ast::BinaryExpr::Op::Ne) {
-      auto decodeString = [](const ast::Expression *node)
-          -> std::optional<std::string> {
-        auto *literal = dynamic_cast<const ast::Literal *>(node);
-        if (!literal || literal->type != ast::Literal::Type::String) {
-          return std::nullopt;
-        }
-        std::string value = literal->value;
-        if (value.size() >= 2 && value.front() == '"' &&
-            value.back() == '"') {
-          value = value.substr(1, value.size() - 2);
-        }
-        std::string decoded;
-        for (size_t i = 0; i < value.size(); ++i) {
-          if (value[i] == '\\' && i + 1 < value.size()) {
-            char next = value[i + 1];
-            if (next == 'n') decoded += '\n';
-            else if (next == 't') decoded += '\t';
-            else if (next == 'r') decoded += '\r';
-            else decoded += next;
-            ++i;
-          } else {
-            decoded += value[i];
-          }
-        }
-        return decoded;
-      };
-      auto leftString = decodeString(binary->left.get());
-      auto rightString = decodeString(binary->right.get());
+      auto leftString = evaluateConstStringExpr(binary->left.get());
+      auto rightString = evaluateConstStringExpr(binary->right.get());
       if (leftString && rightString) {
         bool equal = *leftString == *rightString;
         if (binary->op == ast::BinaryExpr::Op::Ne) {
@@ -4379,6 +4498,37 @@ std::unique_ptr<ast::Expression> rewriteMetaExpr(
     return expr;
   }
   if (auto *member = dynamic_cast<ast::MemberExpr *>(expr.get())) {
+    // field.type.name / field.type.is_slice：字段元对象的类型元信息。
+    if (auto *inner =
+            dynamic_cast<ast::MemberExpr *>(member->object.get())) {
+      auto *objIdent =
+          dynamic_cast<ast::Identifier *>(inner->object.get());
+      if (isFieldLoop && objIdent && objIdent->name == loopVar &&
+          inner->member == "type") {
+        auto typeProp = props.find("type");
+        if (typeProp != props.end()) {
+          std::string fieldTypeName = typeProp->second.value;
+          bool quoted = fieldTypeName.size() >= 2 &&
+                        fieldTypeName.front() == '"' &&
+                        fieldTypeName.back() == '"';
+          if (quoted) {
+            fieldTypeName =
+                fieldTypeName.substr(1, fieldTypeName.size() - 2);
+          }
+          if (member->member == "name") {
+            return std::make_unique<ast::Literal>(
+                ast::Literal::Type::String, "\"" + fieldTypeName + "\"");
+          }
+          if (member->member == "is_slice") {
+            bool isSlice = fieldTypeName.size() >= 2 &&
+                           fieldTypeName.compare(
+                               fieldTypeName.size() - 2, 2, "[]") == 0;
+            return std::make_unique<ast::Literal>(
+                ast::Literal::Type::Boolean, isSlice ? "true" : "false");
+          }
+        }
+      }
+    }
     if (auto *objIdent =
             dynamic_cast<ast::Identifier *>(member->object.get())) {
       if (objIdent->name == loopVar) {

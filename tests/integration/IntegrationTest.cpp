@@ -630,6 +630,33 @@ TEST_CASE("Integration: comptime unrolls @T.fields and @T.methods",
       "}\n") == 1124);
 }
 
+TEST_CASE("Integration: generic comptime reflection constants and field type metadata",
+          "[integration][reflection][comptime][generic]") {
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "struct Box { int[] xs; byte![] name; Point[] pts; int n; }\n"
+      "func tag<T>() -> int {\n"
+      "    comptime if (@T.name == \"int\") { return 10; }\n"
+      "    else { comptime if (@T.name == \"Point\") { return 20; } else { return 30; } }\n"
+      "}\n"
+      "func int_like<T>() -> int {\n"
+      "    comptime if (@T.is_integer) { return 1; } else { return 0; }\n"
+      "}\n"
+      "func inspect_fields<T>() -> int {\n"
+      "    int r = 0;\n"
+      "    comptime for (var f : @T.fields) {\n"
+      "        comptime if (f.type.is_slice) { r += 1; }\n"
+      "        comptime if (f.type.name == \"byte![]\") { r += 100; }\n"
+      "        comptime if (f.type.name == \"int[]\") { r += 10; }\n"
+      "    }\n"
+      "    return r;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    return tag<int>() + tag<Point>() + tag<long>()\n"
+      "        + int_like<long>() + int_like<bool>() + inspect_fields<Box>();\n"
+      "}\n") == 10 + 20 + 30 + 1 + 0 + 3 + 100 + 10);
+}
+
 TEST_CASE("Integration: foreach", "[integration][foreach]") {
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
@@ -3859,6 +3886,49 @@ func main() -> int {
     if (s[6] != 32) { return 10; }
     if (s[7] != 0 - 16 || s[8] != 0 - 97 || s[9] != 0 - 104 || s[10] != 0 - 128) { return 11; }
     if (s[11] != 32 || s[12] != 34 || s[13] != 120 || s[14] != 34 || s[15] != 10) { return 12; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
+
+  SECTION("struct arrays and generic array dispatch") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(import std.serde;
+struct Point { int x; int y; }
+struct Path {
+    byte![] label;
+    Point[] points;
+    int[] ids;
+}
+func main() -> int {
+    var pts = new Point[2];
+    pts[0] = Point(3, 4);
+    pts[1] = Point(-5, 6);
+    var ids = new int[3];
+    ids[0] = 7; ids[1] = 8; ids[2] = 9;
+    Path p = Path("route", pts, ids);
+    var buf = new byte[512];
+    JsonWriter w = json_writer(buf, 512);
+    to_json(p, &w);
+    if (w.failed) { return 1; }
+    if (!json_writer_matches(&w, "{\"label\":\"route\",\"points\":[{\"x\":3,\"y\":4},{\"x\":-5,\"y\":6}],\"ids\":[7,8,9]}")) {
+        return 2;
+    }
+    var emptyPts = new Point[0];
+    var emptyIds = new int[0];
+    Path seed = Path("", emptyPts, emptyIds);
+    Path parsed = from_json(seed, "{\"ids\":[1,2,3,4],\"points\":[{\"y\":8,\"x\":7},{\"x\":-2,\"y\":5}],\"label\":\"back\"}");
+    if (parsed.label.len != 4) { return 3; }
+    if (parsed.points.len != 2) { return 4; }
+    Point a = parsed.points[0];
+    Point b = parsed.points[1];
+    if (a.x != 7 || a.y != 8) { return 5; }
+    if (b.x != 0 - 2 || b.y != 5) { return 6; }
+    if (parsed.ids.len != 4) { return 7; }
+    if (parsed.ids[0] != 1 || parsed.ids[3] != 4) { return 8; }
+    Path empty = from_json(seed, "{\"label\":\"e\",\"points\":[],\"ids\":[ ]}");
+    if (empty.points.len != 0 || empty.ids.len != 0) { return 9; }
     return 42;
 }
 )CH",

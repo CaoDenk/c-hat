@@ -1,9 +1,10 @@
 module std.serde;
 
 // 基于静态反射的 JSON 序列化/反序列化。
-// 支持字段类型：int / long / bool / byte![] / byte[] / int[] / long[] / bool[] / 嵌套 struct。
-// byte![] 编码为 JSON 字符串，其余切片编码为 JSON 数组。
-// [Skip] 字段会被跳过（需先声明 attribute Skip {}）；未知字段会被跳过。
+// 支持字段类型：int / long / bool / byte![] / 任意 T[]（含结构体数组）/ 嵌套 struct。
+// byte![] 编码为 JSON 字符串，其余切片编码为 JSON 数组，结构体元素递归为对象。
+// 数组本身不支持嵌套数组（如 int[][]）；[Skip] 字段会被跳过（需先声明 attribute Skip {}）；
+// 未知字段会被跳过。
 // 字符串写出会转义控制字符；读取支持标准转义与 \uXXXX（含代理对），
 // 无转义的字符串保持零拷贝输入视图，有转义时在堆上解码。
 
@@ -172,48 +173,33 @@ func writer_put_byte_value(JsonWriter& w, byte value) -> void {
     }
 }
 
-func write_byte_array(JsonWriter& w, byte[] values) -> void {
+// 通用 JSON 数组写出：元素类型由 T 静态决定，结构体元素递归写出为对象。
+func write_array<T>(T[] values, JsonWriter& w) -> void {
     writer_put_byte(&w, 91); // '['
     long i = 0;
     while (i < values.len) {
         write_array_prefix(&w, i == 0);
-        writer_put_byte_value(&w, values[i]);
+        T element = values[i];
+        comptime if (@T.name == "byte") {
+            writer_put_byte_value(&w, element);
+        } else {
+            comptime if (@T.name == "int") {
+                writer_put_int(&w, element);
+            } else {
+                comptime if (@T.name == "long") {
+                    writer_put_long(&w, element);
+                } else {
+                    comptime if (@T.name == "bool") {
+                        writer_put_bool(&w, element);
+                    } else {
+                        write_object_body(element, &w);
+                    }
+                }
+            }
+        }
         i = i + 1;
     }
     writer_put_byte(&w, 93); // ']'
-}
-
-func write_int_array(JsonWriter& w, int[] values) -> void {
-    writer_put_byte(&w, 91);
-    long i = 0;
-    while (i < values.len) {
-        write_array_prefix(&w, i == 0);
-        writer_put_int(&w, values[i]);
-        i = i + 1;
-    }
-    writer_put_byte(&w, 93);
-}
-
-func write_long_array(JsonWriter& w, long[] values) -> void {
-    writer_put_byte(&w, 91);
-    long i = 0;
-    while (i < values.len) {
-        write_array_prefix(&w, i == 0);
-        writer_put_long(&w, values[i]);
-        i = i + 1;
-    }
-    writer_put_byte(&w, 93);
-}
-
-func write_bool_array(JsonWriter& w, bool[] values) -> void {
-    writer_put_byte(&w, 91);
-    long i = 0;
-    while (i < values.len) {
-        write_array_prefix(&w, i == 0);
-        writer_put_bool(&w, values[i]);
-        i = i + 1;
-    }
-    writer_put_byte(&w, 93);
 }
 
 func write_object_body<T>(T value, JsonWriter& w) -> void {
@@ -241,22 +227,10 @@ func write_object_body<T>(T value, JsonWriter& w) -> void {
                         comptime if (f.type == typeof(byte![])) {
                             writer_put_json_string(&w, value.[f]);
                         } else {
-                            comptime if (f.type == typeof(byte[])) {
-                                write_byte_array(&w, value.[f]);
+                            comptime if (f.type.is_slice) {
+                                write_array(value.[f], &w);
                             } else {
-                                comptime if (f.type == typeof(int[])) {
-                                    write_int_array(&w, value.[f]);
-                                } else {
-                                    comptime if (f.type == typeof(long[])) {
-                                        write_long_array(&w, value.[f]);
-                                    } else {
-                                        comptime if (f.type == typeof(bool[])) {
-                                            write_bool_array(&w, value.[f]);
-                                        } else {
-                                            write_object_body(value.[f], &w);
-                                        }
-                                    }
-                                }
+                                write_object_body(value.[f], &w);
                             }
                         }
                     }
@@ -733,19 +707,20 @@ func reader_reset_to_array_start(JsonReader^ r, long start) -> bool {
     return true;
 }
 
-func reader_read_byte_array(JsonReader^ r) -> byte[] {
+// 通用 JSON 数组读取：seed 仅用于从字段/实参推导元素类型 T。
+func reader_read_array<T>(T[] seed, JsonReader^ r) -> T[] {
     reader_skip_ws(r);
     long start = r->pos;
     long count = reader_count_array(r);
     if (count < 0) {
-        var empty = new byte[0];
+        var empty = new T[0];
         return empty;
     }
     if (!reader_reset_to_array_start(r, start)) {
-        var empty = new byte[0];
+        var empty = new T[0];
         return empty;
     }
-    var values = new byte[count];
+    var values = new T[count];
     if (count == 0) {
         reader_skip_ws(r);
         reader_advance(r);
@@ -753,137 +728,27 @@ func reader_read_byte_array(JsonReader^ r) -> byte[] {
     }
     long i = 0;
     while (true) {
-        int value = reader_read_int(r);
+        comptime if (@T.name == "byte") {
+            values[i] = reader_read_int(r);
+        } else {
+            comptime if (@T.name == "int") {
+                values[i] = reader_read_int(r);
+            } else {
+                comptime if (@T.name == "long") {
+                    values[i] = reader_read_long(r);
+                } else {
+                    comptime if (@T.name == "bool") {
+                        values[i] = reader_read_bool(r);
+                    } else {
+                        T item = values[i];
+                        values[i] = read_object_body(item, r);
+                    }
+                }
+            }
+        }
         if (r->failed) {
             return values;
         }
-        values[i] = value;
-        i = i + 1;
-        reader_skip_ws(r);
-        byte sep = reader_peek(r);
-        if (sep == 44) {
-            reader_advance(r);
-            continue;
-        }
-        if (sep == 93) {
-            reader_advance(r);
-            break;
-        }
-        r->failed = true;
-        break;
-    }
-    return values;
-}
-
-func reader_read_int_array(JsonReader^ r) -> int[] {
-    reader_skip_ws(r);
-    long start = r->pos;
-    long count = reader_count_array(r);
-    if (count < 0) {
-        var empty = new int[0];
-        return empty;
-    }
-    if (!reader_reset_to_array_start(r, start)) {
-        var empty = new int[0];
-        return empty;
-    }
-    var values = new int[count];
-    if (count == 0) {
-        reader_skip_ws(r);
-        reader_advance(r);
-        return values;
-    }
-    long i = 0;
-    while (true) {
-        int value = reader_read_int(r);
-        if (r->failed) {
-            return values;
-        }
-        values[i] = value;
-        i = i + 1;
-        reader_skip_ws(r);
-        byte sep = reader_peek(r);
-        if (sep == 44) {
-            reader_advance(r);
-            continue;
-        }
-        if (sep == 93) {
-            reader_advance(r);
-            break;
-        }
-        r->failed = true;
-        break;
-    }
-    return values;
-}
-
-func reader_read_long_array(JsonReader^ r) -> long[] {
-    reader_skip_ws(r);
-    long start = r->pos;
-    long count = reader_count_array(r);
-    if (count < 0) {
-        var empty = new long[0];
-        return empty;
-    }
-    if (!reader_reset_to_array_start(r, start)) {
-        var empty = new long[0];
-        return empty;
-    }
-    var values = new long[count];
-    if (count == 0) {
-        reader_skip_ws(r);
-        reader_advance(r);
-        return values;
-    }
-    long i = 0;
-    while (true) {
-        long value = reader_read_long(r);
-        if (r->failed) {
-            return values;
-        }
-        values[i] = value;
-        i = i + 1;
-        reader_skip_ws(r);
-        byte sep = reader_peek(r);
-        if (sep == 44) {
-            reader_advance(r);
-            continue;
-        }
-        if (sep == 93) {
-            reader_advance(r);
-            break;
-        }
-        r->failed = true;
-        break;
-    }
-    return values;
-}
-
-func reader_read_bool_array(JsonReader^ r) -> bool[] {
-    reader_skip_ws(r);
-    long start = r->pos;
-    long count = reader_count_array(r);
-    if (count < 0) {
-        var empty = new bool[0];
-        return empty;
-    }
-    if (!reader_reset_to_array_start(r, start)) {
-        var empty = new bool[0];
-        return empty;
-    }
-    var values = new bool[count];
-    if (count == 0) {
-        reader_skip_ws(r);
-        reader_advance(r);
-        return values;
-    }
-    long i = 0;
-    while (true) {
-        bool value = reader_read_bool(r);
-        if (r->failed) {
-            return values;
-        }
-        values[i] = value;
         i = i + 1;
         reader_skip_ws(r);
         byte sep = reader_peek(r);
@@ -944,22 +809,10 @@ func read_object_body<T>(T seed, JsonReader^ r) -> T {
                                 comptime if (f.type == typeof(byte![])) {
                                     result.[f] = reader_read_string(r);
                                 } else {
-                                    comptime if (f.type == typeof(byte[])) {
-                                        result.[f] = reader_read_byte_array(r);
+                                    comptime if (f.type.is_slice) {
+                                        result.[f] = reader_read_array(result.[f], r);
                                     } else {
-                                        comptime if (f.type == typeof(int[])) {
-                                            result.[f] = reader_read_int_array(r);
-                                        } else {
-                                            comptime if (f.type == typeof(long[])) {
-                                                result.[f] = reader_read_long_array(r);
-                                            } else {
-                                                comptime if (f.type == typeof(bool[])) {
-                                                    result.[f] = reader_read_bool_array(r);
-                                                } else {
-                                                    result.[f] = read_object_body(result.[f], r);
-                                                }
-                                            }
-                                        }
+                                        result.[f] = read_object_body(result.[f], r);
                                     }
                                 }
                             }
