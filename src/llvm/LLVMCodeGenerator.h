@@ -242,6 +242,9 @@ private:
   generateContinueStmt(std::unique_ptr<ast::ContinueStmt> continueStmt);
   llvm::Value *
   generateMatchStmt(std::unique_ptr<ast::MatchStmt> matchStmt); // 异常处理
+  llvm::Value *generateMatchExpr(std::unique_ptr<ast::MatchExpr> matchExpr);
+  llvm::Value *generateMatchCommon(std::unique_ptr<ast::MatchStmt> matchStmt,
+                                   llvm::Type *exprResultType);
   llvm::Value *generateTryStmt(std::unique_ptr<ast::TryStmt> tryStmt);
   // 统一生成 setjmp 调用（Windows x64 需显式传入隐藏的 Frame 参数）。
   llvm::CallInst *emitSetjmpCall(llvm::Value *jmpBuf,

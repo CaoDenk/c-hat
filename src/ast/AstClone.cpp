@@ -189,6 +189,14 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
         cloneExprImpl(conditional->thenExpr.get(), subst),
         cloneExprImpl(conditional->elseExpr.get(), subst));
   }
+  if (auto *matchExpr = dynamic_cast<const MatchExpr *>(expr)) {
+    if (!matchExpr->stmt) {
+      return std::make_unique<MatchExpr>(nullptr);
+    }
+    auto clonedStmt = cloneStmtImpl(matchExpr->stmt.get(), subst);
+    return std::make_unique<MatchExpr>(std::unique_ptr<MatchStmt>(
+        static_cast<MatchStmt *>(clonedStmt.release())));
+  }
   if (auto *tuple = dynamic_cast<const TupleExpr *>(expr)) {
     std::vector<std::unique_ptr<Expression>> elements;
     for (const auto &element : tuple->elements) {

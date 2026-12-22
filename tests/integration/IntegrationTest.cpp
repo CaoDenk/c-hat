@@ -398,6 +398,70 @@ TEST_CASE("Integration: match statement", "[integration][match]") {
       "}\n") == -2);
 }
 
+TEST_CASE("Integration: match expression", "[integration][match]") {
+  // 基础返回值、多模式、绑定守卫、通配分支。
+  REQUIRE(compileAndRun(
+      "func classify(int x) -> int {\n"
+      "    return match (x) {\n"
+      "        0 => 10,\n"
+      "        1 | 2 => 20,\n"
+      "        y if y > 10 => y * 2,\n"
+      "        _ => -1\n"
+      "    };\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (classify(0) != 10) { return 1; }\n"
+      "    if (classify(2) != 20) { return 2; }\n"
+      "    if (classify(12) != 24) { return 3; }\n"
+      "    if (classify(5) != -1) { return 4; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 裸标识符模式作为兜底分支并可在 arm 中读取绑定值。
+  REQUIRE(compileAndRun(
+      "func f(int x) -> int {\n"
+      "    return match (x) {\n"
+      "        1 => 10,\n"
+      "        n => n + 100\n"
+      "    };\n"
+      "}\n"
+      "func main() -> int { return f(5); }\n") == 105);
+
+  // 数值臂统一提升到更宽类型，match 表达式作为子表达式参与运算。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    double d = 1.5 + match (3) {\n"
+      "        1 => 1,\n"
+      "        3 => 2.5,\n"
+      "        _ => 0.0\n"
+      "    };\n"
+      "    if (d != 4.0) { return 1; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 没有兜底分支的 match 表达式不是穷尽的。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int x = 1;\n"
+      "    return match (x) { 1 => 1 };\n"
+      "}\n") == -2);
+
+  // 不同类型（数值/非数值）的臂不能合并。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int x = 1;\n"
+      "    return match (x) { 1 => 1, _ => true };\n"
+      "}\n") == -2);
+
+  // arm 不能返回 void。
+  REQUIRE(compileAndRun(
+      "func noop() -> void {}\n"
+      "func main() -> int {\n"
+      "    int x = 1;\n"
+      "    return match (x) { 1 => noop(), _ => 1 };\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: comptime if selects branch at compile time",
           "[integration][comptime]") {
   REQUIRE(compileAndRun(

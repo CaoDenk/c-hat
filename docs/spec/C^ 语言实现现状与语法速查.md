@@ -218,7 +218,7 @@ foreach (var i : 0..=10) {  // 0..10，闭区间
 
 ### 5.3 match
 
-match 当前是**语句**，不是表达式：
+match 同时支持**语句**和**表达式**：
 
 ```c^
 match (code) {
@@ -226,15 +226,22 @@ match (code) {
     404 => { puts("Not Found"); }
     _   => { puts("Unknown"); }
 }
+
+var doubled = match (n) {
+    0            => 10,
+    1 | 2        => 20,
+    k if k > 10  => k * 2,
+    _            => -1
+};
 ```
 
 - 模式直接写，不加 `case`。
 - 默认分支是 `_`，不是 `default`。
 - 支持整数字面量、字符串字面量、布尔/字符/null、标识符绑定、`_`、守卫 `if`。
-- 分支体是 `{ ... }` 或一条以 `;` 结尾的语句。
+- 语句分支体是 `{ ... }` 或一条以 `;` 结尾的语句；表达式分支体必须是单个表达式（写成 `pattern => expr`，不能带 `{}` 或 `;`）。
 - 支持 `p1 | p2 | ...` 多模式（任一备选命中即可，可与 `if` 守卫组合；绑定模式不能与 `|` 混用）。
 - 支持结构解构 `Point(x, 0)` / `Point(_, y)`（按字段声明顺序，字段模式可为绑定、通配符、字面量/枚举、嵌套结构模式，如 `Segment(Point(0, 0), Point(x, y))`，字段内字面量/枚举多模式 `Point(0 | 1, y)`，以及整个结构模式之间的多模式 `Point(0, 0) | Point(1, 1)`；含绑定的结构模式不能与 `|` 混用）。
-- match 作为表达式返回值尚未实现。
+- match 表达式要求所有 arm 类型兼容（数值 arm 可按 `int < float < double` 自动提升到更宽类型），且至少有一个无守卫的兜底 arm（`_` 或裸标识符绑定）；arm 不能返回 `void`。结果以值形式返回，可用于 `return`、赋值、运算或函数实参。
 
 ## 6. 泛型
 
@@ -334,7 +341,7 @@ extern "C" {
 - defer 与析构共用注册序列，严格按注册顺序 LIFO 执行
 - 结构体字段赋值/读取 `p.x = 7; return p.x;`
 - POD struct 值构造 `P(40, 2)` / 泛型结构体值构造 `Point<int>(40, 2)`
-- `match`：整数/字符/布尔/字符串、`_` 默认、`if` 守卫、标识符绑定；语义分析会检查守卫类型、绑定作用域和基础模式类型
+- `match`：整数/字符/布尔/字符串、`_` 默认、`if` 守卫、标识符绑定、结构解构与多模式；支持 match 语句和 match 表达式（要求兼容返回类型和兜底 arm，数值结果按更宽类型提升）；语义分析会检查守卫类型、绑定作用域和基础模式类型
 - `foreach`：数组、切片、`a..b` / `a..=b` 范围、可选的 index 变量
 - `try/catch/throw`：基础抛出/捕获、跨函数抛出、嵌套 try、`catch (...)`、按类型顺序匹配 catch、未匹配继续向外抛；catch 外 defer/析构不会被提前执行（本版为 setjmp/longjmp 实现）
 - `defer`：块级作用域；支持表达式和多语句块；正常块退出、return、throw 时按 LIFO 执行；含 defer 的中间函数也会在异常穿过时执行清理
@@ -444,7 +451,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 114 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片（含运行时长度 `new T[n]`、`new T[]{ (args), ... }` 逐元素构造/拷贝/移动、`new C[n]{}` 与 `delete[]` 析构）、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换（含数值标量转换）、拷贝/移动构造函数与赋值运算符、右值临时移动/拷贝赋值及临时析构、`new C(a)` 堆拷贝/移动构造、按值 class 形参拷贝/移动构造与参数析构（含虚方法/接口派发）、NRVO/URVO 拷贝消除与异常清理路径、泛型按形参模式推导与隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`、泛型单态化后的 `@T.name`/`@T.is_*` 折叠与 `field.type.name`/`field.type.is_slice`/`field.type.is_enum`/枚举成员 `f.value`）、具名变参 pack 的 Fold/Expansion（左/右折叠、初始化折叠、空 pack 恒等元与初始化折叠、调用实参展开、显式模板实参调用、泛型同质类型 pack 推导与错误诊断）、`std.serde` 静态反射 JSON 序列化/反序列化（嵌套结构体、`[Skip]`、未知字段、数组字段含结构体数组与嵌套数组、特性参数反射与 `[JsonField(...)]` 自定义键名、double/float 字段与数组、枚举字段与枚举数组、严格模式与缺失字段诊断、转义与 Unicode 解码、错误状态），共 396 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 115 个端到端用例（函数、循环、类、结构体、match 语句与 match 表达式、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片（含运行时长度 `new T[n]`、`new T[]{ (args), ... }` 逐元素构造/拷贝/移动、`new C[n]{}` 与 `delete[]` 析构）、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换（含数值标量转换）、拷贝/移动构造函数与赋值运算符、右值临时移动/拷贝赋值及临时析构、`new C(a)` 堆拷贝/移动构造、按值 class 形参拷贝/移动构造与参数析构（含虚方法/接口派发）、NRVO/URVO 拷贝消除与异常清理路径、泛型按形参模式推导与隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`、泛型单态化后的 `@T.name`/`@T.is_*` 折叠与 `field.type.name`/`field.type.is_slice`/`field.type.is_enum`/枚举成员 `f.value`）、具名变参 pack 的 Fold/Expansion（左/右折叠、初始化折叠、空 pack 恒等元与初始化折叠、调用实参展开、显式模板实参调用、泛型同质类型 pack 推导与错误诊断）、`std.serde` 静态反射 JSON 序列化/反序列化（嵌套结构体、`[Skip]`、未知字段、数组字段含结构体数组与嵌套数组、特性参数反射与 `[JsonField(...)]` 自定义键名、double/float 字段与数组、枚举字段与枚举数组、严格模式与缺失字段诊断、转义与 Unicode 解码、错误状态），共 402 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 

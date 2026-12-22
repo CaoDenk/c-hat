@@ -4038,6 +4038,9 @@ LLVMCodeGenerator::generateExpression(std::unique_ptr<ast::Expression> expr) {
   case ast::NodeType::ConditionalExpr:
     return generateConditionalExpr(std::unique_ptr<ast::ConditionalExpr>(
         static_cast<ast::ConditionalExpr *>(expr.release())));
+  case ast::NodeType::MatchExpr:
+    return generateMatchExpr(std::unique_ptr<ast::MatchExpr>(
+        static_cast<ast::MatchExpr *>(expr.release())));
   case ast::NodeType::TypeIsExpr:
     return generateTypeIsExpr(std::unique_ptr<ast::TypeIsExpr>(
         static_cast<ast::TypeIsExpr *>(expr.release())));
@@ -10151,10 +10154,42 @@ llvm::Value *LLVMCodeGenerator::generateContinueStmt(
   return nullptr;
 }
 
+// 生成 match 表达式
+llvm::Value *
+LLVMCodeGenerator::generateMatchExpr(std::unique_ptr<ast::MatchExpr> matchExpr) {
+  if (!matchExpr || !matchExpr->stmt) {
+    error("Invalid match expression");
+    return nullptr;
+  }
+  auto semanticType = getExpressionSemanticType(matchExpr.get());
+  if (!semanticType) {
+    error("Missing semantic type for match expression");
+    return nullptr;
+  }
+  llvm::Type *resultType = lowerSemanticType(semanticType);
+  if (!resultType || resultType->isVoidTy()) {
+    error("Unsupported match expression result type");
+    return nullptr;
+  }
+  return generateMatchCommon(std::move(matchExpr->stmt), resultType);
+}
+
 // 生成 match 语句
 llvm::Value *LLVMCodeGenerator::generateMatchStmt(
     std::unique_ptr<ast::MatchStmt> matchStmt) {
+  return generateMatchCommon(std::move(matchStmt), nullptr);
+}
+
+// match 语句/表达式共用核心；exprResultType 非空时作为表达式求值并返回结果。
+llvm::Value *LLVMCodeGenerator::generateMatchCommon(
+    std::unique_ptr<ast::MatchStmt> matchStmt, llvm::Type *exprResultType) {
   llvm::Function *func = builder()->GetInsertBlock()->getParent();
+  llvm::AllocaInst *exprResultSlot = nullptr;
+  if (exprResultType) {
+    exprResultSlot = createEntryAlloca(exprResultType, "match.expr.result");
+    builder()->CreateStore(llvm::Constant::getNullValue(exprResultType),
+                           exprResultSlot);
+  }
   llvm::Value *matchVal = generateExpression(std::move(matchStmt->expr));
   if (!matchVal) {
     return nullptr;
@@ -10421,9 +10456,35 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
 
     func->insert(func->end(), bodyBBs[i]);
     builder()->SetInsertPoint(bodyBBs[i]);
-    generateStatement(wrapSubstatementScope(std::move(arm->body)));
-    if (!builder()->GetInsertBlock()->getTerminator()) {
-      builder()->CreateBr(mergeBB);
+    if (exprResultType) {
+      auto *exprStmt = dynamic_cast<ast::ExprStmt *>(arm->body.get());
+      if (!exprStmt || !exprStmt->expr) {
+        error("Match expression arm must have an expression body");
+      } else {
+        llvm::Value *armVal = generateExpression(std::move(exprStmt->expr));
+        if (armVal) {
+          if (armVal->getType() != exprResultType) {
+            auto *coerced = coerceScalarNumericType(armVal, exprResultType,
+                                                    *builder(), "match.cast");
+            if (!coerced) {
+              error("Cannot convert match expression arm to result type");
+            } else {
+              armVal = coerced;
+            }
+          }
+          if (armVal->getType() == exprResultType) {
+            builder()->CreateStore(armVal, exprResultSlot);
+          }
+        }
+      }
+      if (!builder()->GetInsertBlock()->getTerminator()) {
+        builder()->CreateBr(mergeBB);
+      }
+    } else {
+      generateStatement(wrapSubstatementScope(std::move(arm->body)));
+      if (!builder()->GetInsertBlock()->getTerminator()) {
+        builder()->CreateBr(mergeBB);
+      }
     }
 
     for (const auto &name : boundNames) {
@@ -10437,6 +10498,10 @@ llvm::Value *LLVMCodeGenerator::generateMatchStmt(
 
   func->insert(func->end(), mergeBB);
   builder()->SetInsertPoint(mergeBB);
+  if (exprResultType) {
+    return builder()->CreateLoad(exprResultType, exprResultSlot,
+                                 "match.expr.value");
+  }
   return nullptr;
 }
 

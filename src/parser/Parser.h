@@ -145,6 +145,10 @@ private:
   // 解析匹配语句
   std::unique_ptr<ast::MatchStmt> parseMatchStmt();
 
+  // 解析匹配表达式与分支
+  std::unique_ptr<ast::Expression> parseMatchExpr();
+  std::unique_ptr<ast::MatchArm> parseMatchExprArm();
+
   // 解析匹配分支
   std::unique_ptr<ast::MatchArm> parseMatchArm();
 

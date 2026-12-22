@@ -2956,6 +2956,11 @@ std::unique_ptr<ast::Expression> Parser::parsePrimaryExpr() {
     }
   } else if (check(lexer::TokenType::LBrace)) {
     expr = parseStructInit();
+  } else if (match(lexer::TokenType::Match)) {
+    expr = parseMatchExpr();
+    if (!expr) {
+      return nullptr;
+    }
   } else if (match(lexer::TokenType::New)) {
     expr = parseNewExpr();
   } else if (match(lexer::TokenType::Delete)) {
@@ -4318,6 +4323,75 @@ std::unique_ptr<ast::MatchStmt> Parser::parseMatchStmt() {
   expect(lexer::TokenType::RBrace, "Expected '}' after match arms");
 
   return std::make_unique<ast::MatchStmt>(std::move(expr), std::move(arms));
+}
+
+std::unique_ptr<ast::Expression> Parser::parseMatchExpr() {
+  expect(lexer::TokenType::LParen, "Expected '(' after match");
+  auto expr = parseExpression();
+  expect(lexer::TokenType::RParen, "Expected ')' after match expression");
+  expect(lexer::TokenType::LBrace, "Expected '{' after match expression");
+
+  std::vector<std::unique_ptr<ast::MatchArm>> arms;
+  while (!check(lexer::TokenType::RBrace) &&
+         !check(lexer::TokenType::EndOfFile)) {
+    arms.push_back(parseMatchExprArm());
+    match(lexer::TokenType::Comma);
+  }
+
+  expect(lexer::TokenType::RBrace, "Expected '}' after match arms");
+  return std::make_unique<ast::MatchExpr>(
+      std::make_unique<ast::MatchStmt>(std::move(expr), std::move(arms)));
+}
+
+std::unique_ptr<ast::MatchArm> Parser::parseMatchExprArm() {
+  auto pattern = parsePattern();
+  if (!pattern) {
+    error("Failed to parse pattern in match expression arm");
+    return nullptr;
+  }
+  const bool firstIsStructPattern = !pattern->structName.empty();
+  while (match(lexer::TokenType::Bar)) {
+    if (pattern->isDefault) {
+      error("Default pattern '_' cannot be combined with '|'");
+      return nullptr;
+    }
+    auto next = parsePattern();
+    if (!next || next->isDefault) {
+      error("Expected pattern after '|' in match expression arm");
+      return nullptr;
+    }
+    if (!next->structName.empty() != firstIsStructPattern) {
+      error("Cannot mix struct and value patterns with '|'");
+      return nullptr;
+    }
+    if (firstIsStructPattern) {
+      pattern->alternativePatterns.push_back(
+          std::shared_ptr<ast::Pattern>(next.release()));
+    } else {
+      if (!next->value) {
+        error("Expected pattern after '|' in match expression arm");
+        return nullptr;
+      }
+      pattern->alternatives.push_back(std::move(next->value));
+    }
+  }
+
+  std::unique_ptr<ast::Expression> guard;
+  if (match(lexer::TokenType::If)) {
+    guard = parseExpression();
+  }
+
+  expect(lexer::TokenType::FatArrow,
+         "Expected '=>' after match expression pattern");
+
+  auto valueExpr = parseExpression();
+  if (!valueExpr) {
+    error("Expected expression in match expression arm");
+    return nullptr;
+  }
+  auto body = std::make_unique<ast::ExprStmt>(std::move(valueExpr));
+  return std::make_unique<ast::MatchArm>(std::move(pattern), std::move(guard),
+                                         std::move(body));
 }
 
 std::unique_ptr<ast::MatchArm> Parser::parseMatchArm() {

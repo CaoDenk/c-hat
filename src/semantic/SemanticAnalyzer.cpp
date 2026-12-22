@@ -4807,6 +4807,132 @@ SemanticAnalyzer::analyzeMatchStmt(ast::MatchStmt *matchStmt) {
 
   return nullptr;
 }
+
+std::shared_ptr<types::Type>
+SemanticAnalyzer::analyzeMatchExpr(ast::MatchExpr *matchExpr) {
+  if (!matchExpr || !matchExpr->stmt) {
+    if (matchExpr) {
+      error("Invalid match expression", *matchExpr);
+    }
+    return nullptr;
+  }
+  ast::MatchStmt *matchStmt = matchExpr->stmt.get();
+  if (!matchStmt->expr) {
+    error("Match expression requires a scrutinee expression", *matchStmt);
+    return nullptr;
+  }
+
+  // 复用 match 语句的模式/守卫/绑定分析。
+  analyzeMatchStmt(matchStmt);
+
+  auto isAlwaysMatchPattern = [](auto &&self, ast::Pattern *pattern) -> bool {
+    if (!pattern) {
+      return false;
+    }
+    if (pattern->isDefault) {
+      return true;
+    }
+    if (!pattern->structName.empty()) {
+      bool baseAlways = true;
+      for (const auto &field : pattern->fieldPatterns) {
+        if (field.nestedPattern) {
+          if (!self(self, field.nestedPattern.get())) {
+            baseAlways = false;
+            break;
+          }
+        } else if (!field.isWildcard && field.bindingName.empty()) {
+          baseAlways = false;
+          break;
+        }
+      }
+      if (baseAlways) {
+        return true;
+      }
+      for (const auto &alt : pattern->alternativePatterns) {
+        if (self(self, alt.get())) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return pattern->alternatives.empty() && pattern->value &&
+           dynamic_cast<ast::Identifier *>(pattern->value.get()) != nullptr;
+  };
+
+  std::shared_ptr<types::Type> resultType;
+  bool hasFallbackArm = false;
+  for (const auto &arm : matchStmt->arms) {
+    if (!arm) {
+      continue;
+    }
+    if (!arm->guard && isAlwaysMatchPattern(isAlwaysMatchPattern,
+                                            arm->pattern.get())) {
+      hasFallbackArm = true;
+    }
+    auto *exprStmt = dynamic_cast<ast::ExprStmt *>(arm->body.get());
+    if (!exprStmt || !exprStmt->expr) {
+      error("Match expression arm must have an expression body", *matchExpr);
+      return nullptr;
+    }
+    auto armType = model_.getExpressionType(exprStmt->expr.get());
+    if (!armType) {
+      error("Invalid match expression arm", *exprStmt->expr);
+      return nullptr;
+    }
+    if (armType->isVoid()) {
+      error("Match expression arm cannot produce void", *exprStmt->expr);
+      return nullptr;
+    }
+    if (!resultType) {
+      resultType = armType;
+      continue;
+    }
+    if (resultType->isCompatibleWith(*armType) &&
+        armType->isCompatibleWith(*resultType)) {
+      continue;
+    }
+    // 允许数值臂之间的隐式转换（由 codegen 强制转换到结果类型）。
+    auto numericRank = [](const std::shared_ptr<types::Type> &t) {
+      if (!t || !t->isPrimitive()) {
+        return 0;
+      }
+      auto *primitive = static_cast<const types::PrimitiveType *>(t.get());
+      switch (primitive->getKind()) {
+      case types::PrimitiveType::Kind::Int:
+        return 1;
+      case types::PrimitiveType::Kind::Float:
+        return 2;
+      case types::PrimitiveType::Kind::Double:
+        return 3;
+      default:
+        return 0;
+      }
+    };
+    const int resultRank = numericRank(resultType);
+    const int armRank = numericRank(armType);
+    if (resultRank > 0 && armRank > 0) {
+      // 选择更宽的类型作为结果类型：double > float > int。
+      if (armRank > resultRank) {
+        resultType = armType;
+      }
+      continue;
+    }
+    error("Match expression arms must have compatible types", *exprStmt->expr);
+    return nullptr;
+  }
+
+  if (!resultType) {
+    error("Match expression requires at least one arm", *matchExpr);
+    return nullptr;
+  }
+  if (!hasFallbackArm) {
+    error("Match expression requires an exhaustive default arm (e.g. '_')",
+          *matchExpr);
+    return nullptr;
+  }
+  return resultType;
+}
+
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeTryStmt(ast::TryStmt *tryStmt) {
   if (!tryStmt->tryBlock) {
@@ -6395,6 +6521,8 @@ SemanticAnalyzer::analyzeExpressionImpl(ast::Expression *expression) {
         static_cast<ast::StructInitExpr *>(expression));
   case ast::NodeType::TupleExpr:
     return analyzeTupleExpr(static_cast<ast::TupleExpr *>(expression));
+  case ast::NodeType::MatchExpr:
+    return analyzeMatchExpr(static_cast<ast::MatchExpr *>(expression));
   case ast::NodeType::ReflectionExpr:
     return analyzeReflectionExpr(
         static_cast<ast::ReflectionExpr *>(expression));

@@ -30,6 +30,7 @@
 #include "expressions/SubscriptExpr.h"
 #include "expressions/BaseExpr.h"
 #include "expressions/TupleExpr.h"
+#include "expressions/MatchExpr.h"
 #include "expressions/UnaryExpr.h"
 
 // 声明

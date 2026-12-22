@@ -228,6 +228,7 @@ private:
 
   // 分析match语句
   std::shared_ptr<types::Type> analyzeMatchStmt(ast::MatchStmt *matchStmt);
+  std::shared_ptr<types::Type> analyzeMatchExpr(ast::MatchExpr *matchExpr);
 
   // 分析try语句
   std::shared_ptr<types::Type> analyzeTryStmt(ast::TryStmt *tryStmt);

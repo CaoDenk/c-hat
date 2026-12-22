@@ -60,6 +60,7 @@ enum class NodeType {
   CompoundStmt,
   IfStmt,
   MatchStmt,
+  MatchExpr,
   ForStmt,
   WhileStmt,
   DoWhileStmt,
