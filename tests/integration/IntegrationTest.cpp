@@ -530,6 +530,45 @@ TEST_CASE("Integration: compile-time reflection metadata constants",
       "}\n") == 2 + 4 + 8 + 16 + 32 + 64 + 128 + 256);
 }
 
+TEST_CASE("Integration: comptime unrolls @T.fields and @T.methods",
+          "[integration][reflection][comptime]") {
+  // @T.fields 展开为字段元组；obj.[field] 改写为具名字段访问（读写均可）。
+  REQUIRE(compileAndRun(
+      "struct Point {\n"
+      "    int x;\n"
+      "    int y;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Point p = Point(10, 20);\n"
+      "    int sum = 0;\n"
+      "    comptime for (var f : @Point.fields) {\n"
+      "        sum += p.[f];\n"
+      "        if (f.is_public && f.is_mutable) {\n"
+      "            p.[f] = p.[f] + f.index;\n"
+      "        }\n"
+      "    }\n"
+      "    return sum * 100 + p.x * 10 + p.y;\n"
+      "}\n") == 3121);
+
+  // @T.methods 展开为方法元组；constructor 也计入 methods。
+  REQUIRE(compileAndRun(
+      "class Box {\n"
+      "    int v;\n"
+      "    Box(int x) { v = x; }\n"
+      "    func value() -> int { return v; }\n"
+      "    func add(int d) -> int { return v + d; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    int r = 0;\n"
+      "    comptime for (var m : @Box.methods) {\n"
+      "        comptime if (m.is_public && !m.is_static) {\n"
+      "            r += m.index * 10 + m.param_count + 1;\n"
+      "        }\n"
+      "    }\n"
+      "    return r;\n"
+      "}\n") == 35);
+}
+
 TEST_CASE("Integration: foreach", "[integration][foreach]") {
   REQUIRE(compileAndRun(
       "func main() -> int {\n"

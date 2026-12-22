@@ -3165,6 +3165,8 @@ SemanticAnalyzer::evaluateConstIntExpr(const ast::Expression *expr) {
       return -*operand;
     case ast::UnaryExpr::Op::BitNot:
       return ~*operand;
+    case ast::UnaryExpr::Op::Not:
+      return *operand == 0 ? 1LL : 0LL;
     default:
       return std::nullopt;
     }
@@ -4145,6 +4147,364 @@ rewriteComptimeLoopJumps(std::unique_ptr<ast::Statement> stmt,
   return stmt;
 }
 
+struct MetaPropertyValue {
+  ast::Literal::Type type;
+  std::string value;
+};
+
+using MetaPropertyMap = std::map<std::string, MetaPropertyValue>;
+
+std::unique_ptr<ast::Expression> rewriteMetaExpr(
+    std::unique_ptr<ast::Expression> expr, const std::string &loopVar,
+    const MetaPropertyMap &props, bool isFieldLoop,
+    const std::string &fieldName, const std::string &indexVarName);
+
+std::unique_ptr<ast::Statement> rewriteMetaStmt(
+    std::unique_ptr<ast::Statement> stmt, const std::string &loopVar,
+    const MetaPropertyMap &props, bool isFieldLoop,
+    const std::string &fieldName, const std::string &indexVarName);
+
+void rewriteMetaForStmt(ast::ForStmt *forStmt, const std::string &loopVar,
+                        const MetaPropertyMap &props, bool isFieldLoop,
+                        const std::string &fieldName,
+                        const std::string &indexVarName) {
+  if (!forStmt) {
+    return;
+  }
+  if (auto *varDecl = dynamic_cast<ast::VariableDecl *>(forStmt->init.get())) {
+    if (varDecl->initializer) {
+      varDecl->initializer =
+          rewriteMetaExpr(std::move(varDecl->initializer), loopVar, props,
+                          isFieldLoop, fieldName, indexVarName);
+    }
+  }
+  if (forStmt->condition) {
+    forStmt->condition = rewriteMetaExpr(std::move(forStmt->condition), loopVar,
+                                         props, isFieldLoop, fieldName,
+                                         indexVarName);
+  }
+  if (forStmt->update) {
+    forStmt->update = rewriteMetaExpr(std::move(forStmt->update), loopVar,
+                                      props, isFieldLoop, fieldName,
+                                      indexVarName);
+  }
+  if (forStmt->body) {
+    forStmt->body = rewriteMetaStmt(std::move(forStmt->body), loopVar, props,
+                                    isFieldLoop, fieldName, indexVarName);
+  }
+}
+
+std::unique_ptr<ast::Expression> rewriteMetaExpr(
+    std::unique_ptr<ast::Expression> expr, const std::string &loopVar,
+    const MetaPropertyMap &props, bool isFieldLoop,
+    const std::string &fieldName, const std::string &indexVarName) {
+  if (!expr) {
+    return expr;
+  }
+  if (auto *member = dynamic_cast<ast::MemberExpr *>(expr.get())) {
+    if (auto *objIdent =
+            dynamic_cast<ast::Identifier *>(member->object.get())) {
+      if (objIdent->name == loopVar) {
+        auto it = props.find(member->member);
+        if (it != props.end()) {
+          return std::make_unique<ast::Literal>(it->second.type,
+                                                it->second.value);
+        }
+      }
+    }
+    member->object = rewriteMetaExpr(std::move(member->object), loopVar, props,
+                                     isFieldLoop, fieldName, indexVarName);
+    return expr;
+  }
+  if (auto *metaField = dynamic_cast<ast::MetaFieldAccessExpr *>(expr.get())) {
+    if (isFieldLoop) {
+      if (auto *fieldIdent =
+              dynamic_cast<ast::Identifier *>(metaField->field.get());
+          fieldIdent && fieldIdent->name == loopVar) {
+        auto object = rewriteMetaExpr(std::move(metaField->object), loopVar,
+                                      props, isFieldLoop, fieldName,
+                                      indexVarName);
+        return std::make_unique<ast::MemberExpr>(std::move(object), fieldName);
+      }
+    }
+    metaField->object = rewriteMetaExpr(std::move(metaField->object), loopVar,
+                                        props, isFieldLoop, fieldName,
+                                        indexVarName);
+    metaField->field = rewriteMetaExpr(std::move(metaField->field), loopVar,
+                                       props, isFieldLoop, fieldName,
+                                       indexVarName);
+    return expr;
+  }
+  if (auto *binary = dynamic_cast<ast::BinaryExpr *>(expr.get())) {
+    binary->left = rewriteMetaExpr(std::move(binary->left), loopVar, props,
+                                   isFieldLoop, fieldName, indexVarName);
+    binary->right = rewriteMetaExpr(std::move(binary->right), loopVar, props,
+                                    isFieldLoop, fieldName, indexVarName);
+    return expr;
+  }
+  if (auto *unary = dynamic_cast<ast::UnaryExpr *>(expr.get())) {
+    unary->expr = rewriteMetaExpr(std::move(unary->expr), loopVar, props,
+                                  isFieldLoop, fieldName, indexVarName);
+    return expr;
+  }
+  if (auto *call = dynamic_cast<ast::CallExpr *>(expr.get())) {
+    call->callee = rewriteMetaExpr(std::move(call->callee), loopVar, props,
+                                   isFieldLoop, fieldName, indexVarName);
+    for (auto &arg : call->args) {
+      arg = rewriteMetaExpr(std::move(arg), loopVar, props, isFieldLoop,
+                            fieldName, indexVarName);
+    }
+    return expr;
+  }
+  if (auto *cast = dynamic_cast<ast::CastExpr *>(expr.get())) {
+    cast->expr = rewriteMetaExpr(std::move(cast->expr), loopVar, props,
+                                 isFieldLoop, fieldName, indexVarName);
+    return expr;
+  }
+  if (auto *cond = dynamic_cast<ast::ConditionalExpr *>(expr.get())) {
+    cond->condition = rewriteMetaExpr(std::move(cond->condition), loopVar,
+                                      props, isFieldLoop, fieldName,
+                                      indexVarName);
+    cond->thenExpr = rewriteMetaExpr(std::move(cond->thenExpr), loopVar, props,
+                                     isFieldLoop, fieldName, indexVarName);
+    cond->elseExpr = rewriteMetaExpr(std::move(cond->elseExpr), loopVar, props,
+                                     isFieldLoop, fieldName, indexVarName);
+    return expr;
+  }
+  if (auto *deleteExpr = dynamic_cast<ast::DeleteExpr *>(expr.get())) {
+    deleteExpr->expr = rewriteMetaExpr(std::move(deleteExpr->expr), loopVar,
+                                       props, isFieldLoop, fieldName,
+                                       indexVarName);
+    return expr;
+  }
+  if (auto *expansion = dynamic_cast<ast::ExpansionExpr *>(expr.get())) {
+    expansion->expr = rewriteMetaExpr(std::move(expansion->expr), loopVar,
+                                      props, isFieldLoop, fieldName,
+                                      indexVarName);
+    return expr;
+  }
+  if (auto *fold = dynamic_cast<ast::FoldExpr *>(expr.get())) {
+    fold->expr = rewriteMetaExpr(std::move(fold->expr), loopVar, props,
+                                 isFieldLoop, fieldName, indexVarName);
+    fold->right = rewriteMetaExpr(std::move(fold->right), loopVar, props,
+                                  isFieldLoop, fieldName, indexVarName);
+    return expr;
+  }
+  if (auto *lambda = dynamic_cast<ast::LambdaExpr *>(expr.get())) {
+    lambda->body = rewriteMetaStmt(std::move(lambda->body), loopVar, props,
+                                   isFieldLoop, fieldName, indexVarName);
+    return expr;
+  }
+  if (auto *newExpr = dynamic_cast<ast::NewExpr *>(expr.get())) {
+    for (auto &arg : newExpr->args) {
+      arg = rewriteMetaExpr(std::move(arg), loopVar, props, isFieldLoop,
+                            fieldName, indexVarName);
+    }
+    return expr;
+  }
+  if (auto *arrayInit = dynamic_cast<ast::ArrayInitExpr *>(expr.get())) {
+    for (auto &elem : arrayInit->elements) {
+      elem = rewriteMetaExpr(std::move(elem), loopVar, props, isFieldLoop,
+                             fieldName, indexVarName);
+    }
+    arrayInit->repeatValue =
+        rewriteMetaExpr(std::move(arrayInit->repeatValue), loopVar, props,
+                        isFieldLoop, fieldName, indexVarName);
+    arrayInit->repeatCount =
+        rewriteMetaExpr(std::move(arrayInit->repeatCount), loopVar, props,
+                        isFieldLoop, fieldName, indexVarName);
+    return expr;
+  }
+  if (auto *structInit = dynamic_cast<ast::StructInitExpr *>(expr.get())) {
+    for (auto &field : structInit->fields) {
+      field.second = rewriteMetaExpr(std::move(field.second), loopVar, props,
+                                     isFieldLoop, fieldName, indexVarName);
+    }
+    return expr;
+  }
+  if (auto *subscript = dynamic_cast<ast::SubscriptExpr *>(expr.get())) {
+    subscript->object = rewriteMetaExpr(std::move(subscript->object), loopVar,
+                                        props, isFieldLoop, fieldName,
+                                        indexVarName);
+    subscript->index = rewriteMetaExpr(std::move(subscript->index), loopVar,
+                                       props, isFieldLoop, fieldName,
+                                       indexVarName);
+    return expr;
+  }
+  if (auto *tuple = dynamic_cast<ast::TupleExpr *>(expr.get())) {
+    for (auto &elem : tuple->elements) {
+      elem = rewriteMetaExpr(std::move(elem), loopVar, props, isFieldLoop,
+                             fieldName, indexVarName);
+    }
+    return expr;
+  }
+  if (auto *typeofExpr = dynamic_cast<ast::TypeofExpr *>(expr.get())) {
+    typeofExpr->expr = rewriteMetaExpr(std::move(typeofExpr->expr), loopVar,
+                                       props, isFieldLoop, fieldName,
+                                       indexVarName);
+    return expr;
+  }
+  if (auto *reflection = dynamic_cast<ast::ReflectionExpr *>(expr.get())) {
+    if (reflection->expression) {
+      reflection->expression =
+          rewriteMetaExpr(std::move(reflection->expression), loopVar, props,
+                          isFieldLoop, fieldName, indexVarName);
+    }
+    return expr;
+  }
+  return expr;
+}
+
+std::unique_ptr<ast::Statement> rewriteMetaStmt(
+    std::unique_ptr<ast::Statement> stmt, const std::string &loopVar,
+    const MetaPropertyMap &props, bool isFieldLoop,
+    const std::string &fieldName, const std::string &indexVarName) {
+  if (!stmt) {
+    return stmt;
+  }
+  if (auto *exprStmt = dynamic_cast<ast::ExprStmt *>(stmt.get())) {
+    exprStmt->expr = rewriteMetaExpr(std::move(exprStmt->expr), loopVar, props,
+                                     isFieldLoop, fieldName, indexVarName);
+    return stmt;
+  }
+  if (auto *ret = dynamic_cast<ast::ReturnStmt *>(stmt.get())) {
+    ret->expr = rewriteMetaExpr(std::move(ret->expr), loopVar, props,
+                                isFieldLoop, fieldName, indexVarName);
+    return stmt;
+  }
+  if (auto *yield = dynamic_cast<ast::YieldStmt *>(stmt.get())) {
+    yield->expr = rewriteMetaExpr(std::move(yield->expr), loopVar, props,
+                                  isFieldLoop, fieldName, indexVarName);
+    return stmt;
+  }
+  if (auto *throwStmt = dynamic_cast<ast::ThrowStmt *>(stmt.get())) {
+    throwStmt->expr = rewriteMetaExpr(std::move(throwStmt->expr), loopVar,
+                                      props, isFieldLoop, fieldName,
+                                      indexVarName);
+    return stmt;
+  }
+  if (auto *deferStmt = dynamic_cast<ast::DeferStmt *>(stmt.get())) {
+    deferStmt->expr = rewriteMetaExpr(std::move(deferStmt->expr), loopVar,
+                                      props, isFieldLoop, fieldName,
+                                      indexVarName);
+    deferStmt->body = rewriteMetaStmt(std::move(deferStmt->body), loopVar,
+                                      props, isFieldLoop, fieldName,
+                                      indexVarName);
+    return stmt;
+  }
+  if (auto *varStmt = dynamic_cast<ast::VariableStmt *>(stmt.get())) {
+    if (varStmt->declaration) {
+      varStmt->declaration->initializer = rewriteMetaExpr(
+          std::move(varStmt->declaration->initializer), loopVar, props,
+          isFieldLoop, fieldName, indexVarName);
+    }
+    return stmt;
+  }
+  if (auto *compound = dynamic_cast<ast::CompoundStmt *>(stmt.get())) {
+    for (auto &child : compound->statements) {
+      if (auto *childStmt = dynamic_cast<ast::Statement *>(child.get())) {
+        std::unique_ptr<ast::Statement> owned(childStmt);
+        child.release();
+        auto rewritten = rewriteMetaStmt(std::move(owned), loopVar, props,
+                                         isFieldLoop, fieldName, indexVarName);
+        child.reset(rewritten.release());
+      } else if (auto *childDecl =
+                     dynamic_cast<ast::VariableDecl *>(child.get())) {
+        childDecl->initializer =
+            rewriteMetaExpr(std::move(childDecl->initializer), loopVar, props,
+                            isFieldLoop, fieldName, indexVarName);
+      }
+    }
+    return stmt;
+  }
+  if (auto *ifStmt = dynamic_cast<ast::IfStmt *>(stmt.get())) {
+    ifStmt->condition = rewriteMetaExpr(std::move(ifStmt->condition), loopVar,
+                                        props, isFieldLoop, fieldName,
+                                        indexVarName);
+    ifStmt->thenBranch = rewriteMetaStmt(std::move(ifStmt->thenBranch), loopVar,
+                                         props, isFieldLoop, fieldName,
+                                         indexVarName);
+    ifStmt->elseBranch = rewriteMetaStmt(std::move(ifStmt->elseBranch), loopVar,
+                                         props, isFieldLoop, fieldName,
+                                         indexVarName);
+    return stmt;
+  }
+  if (auto *whileStmt = dynamic_cast<ast::WhileStmt *>(stmt.get())) {
+    whileStmt->condition = rewriteMetaExpr(std::move(whileStmt->condition),
+                                           loopVar, props, isFieldLoop,
+                                           fieldName, indexVarName);
+    whileStmt->body = rewriteMetaStmt(std::move(whileStmt->body), loopVar,
+                                      props, isFieldLoop, fieldName,
+                                      indexVarName);
+    return stmt;
+  }
+  if (auto *doWhile = dynamic_cast<ast::DoWhileStmt *>(stmt.get())) {
+    doWhile->body = rewriteMetaStmt(std::move(doWhile->body), loopVar, props,
+                                    isFieldLoop, fieldName, indexVarName);
+    doWhile->condition = rewriteMetaExpr(std::move(doWhile->condition),
+                                         loopVar, props, isFieldLoop,
+                                         fieldName, indexVarName);
+    return stmt;
+  }
+  if (auto *forStmt = dynamic_cast<ast::ForStmt *>(stmt.get())) {
+    rewriteMetaForStmt(forStmt, loopVar, props, isFieldLoop, fieldName,
+                       indexVarName);
+    return stmt;
+  }
+  if (auto *matchStmt = dynamic_cast<ast::MatchStmt *>(stmt.get())) {
+    matchStmt->expr = rewriteMetaExpr(std::move(matchStmt->expr), loopVar,
+                                      props, isFieldLoop, fieldName,
+                                      indexVarName);
+    for (auto &arm : matchStmt->arms) {
+      if (!arm) {
+        continue;
+      }
+      arm->guard = rewriteMetaExpr(std::move(arm->guard), loopVar, props,
+                                   isFieldLoop, fieldName, indexVarName);
+      arm->body = rewriteMetaStmt(std::move(arm->body), loopVar, props,
+                                  isFieldLoop, fieldName, indexVarName);
+    }
+    return stmt;
+  }
+  if (auto *tryStmt = dynamic_cast<ast::TryStmt *>(stmt.get())) {
+    tryStmt->tryBlock = rewriteMetaStmt(std::move(tryStmt->tryBlock), loopVar,
+                                        props, isFieldLoop, fieldName,
+                                        indexVarName);
+    for (auto &catchStmt : tryStmt->catchStmts) {
+      if (catchStmt) {
+        catchStmt->body = rewriteMetaStmt(std::move(catchStmt->body), loopVar,
+                                          props, isFieldLoop, fieldName,
+                                          indexVarName);
+      }
+    }
+    return stmt;
+  }
+  if (auto *comptimeIf = dynamic_cast<ast::ComptimeIfStmt *>(stmt.get())) {
+    comptimeIf->condition = rewriteMetaExpr(std::move(comptimeIf->condition),
+                                            loopVar, props, isFieldLoop,
+                                            fieldName, indexVarName);
+    comptimeIf->thenBranch = rewriteMetaStmt(
+        std::move(comptimeIf->thenBranch), loopVar, props, isFieldLoop,
+        fieldName, indexVarName);
+    comptimeIf->elseBranch = rewriteMetaStmt(
+        std::move(comptimeIf->elseBranch), loopVar, props, isFieldLoop,
+        fieldName, indexVarName);
+    return stmt;
+  }
+  if (auto *comptimeStmt = dynamic_cast<ast::ComptimeStmt *>(stmt.get())) {
+    comptimeStmt->stmt = rewriteMetaStmt(std::move(comptimeStmt->stmt),
+                                         loopVar, props, isFieldLoop,
+                                         fieldName, indexVarName);
+    return stmt;
+  }
+  if (auto *comptimeFor = dynamic_cast<ast::ComptimeForStmt *>(stmt.get())) {
+    rewriteMetaForStmt(comptimeFor->forStmt.get(), loopVar, props,
+                       isFieldLoop, fieldName, indexVarName);
+    return stmt;
+  }
+  return stmt;
+}
+
 } // namespace
 
 // 编译期 for 展开：要求 init 是常量整数变量声明，condition/update 在语义
@@ -4207,6 +4567,114 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
         std::make_unique<ast::Literal>(ast::Literal::Type::Boolean, "false"));
   };
   if (forStmt->isForeach) {
+    // comptime for (var f : @T.fields / @T.methods)：在语义期展开反射元组。
+    if (auto *member =
+            dynamic_cast<ast::MemberExpr *>(forStmt->condition.get())) {
+      auto *refl =
+          dynamic_cast<ast::ReflectionExpr *>(member->object.get());
+      if (refl && refl->kind == ast::ReflectionExpr::TargetKind::Type &&
+          (member->member == "fields" || member->member == "methods")) {
+        std::string typeName;
+        if (auto *named = dynamic_cast<ast::NamedType *>(refl->type.get())) {
+          typeName = named->name;
+        }
+        const TypeMetadata *metadata =
+            typeName.empty() ? nullptr
+                             : MetadataRegistry::instance().getType(typeName);
+        if (!metadata) {
+          error("Unknown type in reflection tuple: " +
+                    (typeName.empty() ? std::string("<non-named>") : typeName),
+                *forStmt);
+          return nullptr;
+        }
+        auto *iterVar =
+            dynamic_cast<ast::VariableDecl *>(forStmt->init.get());
+        if (!iterVar || iterVar->name.empty()) {
+          error("comptime for reflection tuple requires a loop variable",
+                *forStmt);
+          return nullptr;
+        }
+        ast::VariableDecl *indexVar = nullptr;
+        if (forStmt->indexVar) {
+          indexVar =
+              dynamic_cast<ast::VariableDecl *>(forStmt->indexVar.get());
+          if (!indexVar || indexVar->name.empty()) {
+            error("comptime for reflection tuple index variable is invalid",
+                  *forStmt);
+            return nullptr;
+          }
+        }
+        const bool isFieldLoop = member->member == "fields";
+        const size_t entryCount =
+            isFieldLoop ? metadata->fields.size() : metadata->methods.size();
+        if (entryCount > 4096) {
+          error("comptime for reflection tuple exceeds maximum unroll "
+                "iterations (4096)",
+                *forStmt);
+          return nullptr;
+        }
+        auto escapeLiteral = [](const std::string &text) {
+          std::string out;
+          for (char c : text) {
+            if (c == '\\' || c == '"') {
+              out += '\\';
+            }
+            out += c;
+          }
+          return out;
+        };
+        std::vector<std::unique_ptr<ast::Node>> iterations;
+        for (size_t idx = 0; idx < entryCount; ++idx) {
+          MetaPropertyMap props;
+          props["index"] = {ast::Literal::Type::Integer, std::to_string(idx)};
+          std::string entryName;
+          if (isFieldLoop) {
+            const auto &field = metadata->fields[idx];
+            entryName = field.name;
+            props["name"] = {ast::Literal::Type::String,
+                             "\"" + escapeLiteral(field.name) + "\""};
+            props["offset"] = {ast::Literal::Type::Integer,
+                               std::to_string(field.offset)};
+            props["is_public"] = {ast::Literal::Type::Boolean,
+                                  field.isPublic ? "true" : "false"};
+            props["is_mutable"] = {ast::Literal::Type::Boolean,
+                                   field.isMutable ? "true" : "false"};
+          } else {
+            const auto &method = metadata->methods[idx];
+            entryName = method.name;
+            props["name"] = {ast::Literal::Type::String,
+                             "\"" + escapeLiteral(method.name) + "\""};
+            props["param_count"] = {ast::Literal::Type::Integer,
+                                    std::to_string(method.paramCount)};
+            props["is_public"] = {ast::Literal::Type::Boolean,
+                                  method.isPublic ? "true" : "false"};
+            props["is_static"] = {ast::Literal::Type::Boolean,
+                                  method.isStatic ? "true" : "false"};
+            props["is_virtual"] = {ast::Literal::Type::Boolean,
+                                   method.isVirtual ? "true" : "false"};
+          }
+          auto clonedBody =
+              ast::cloneStmtWithSubst(forStmt->body.get(), {});
+          if (!clonedBody) {
+            error("comptime for reflection tuple body contains a statement "
+                  "unsupported by unrolling",
+                  *forStmt);
+            return nullptr;
+          }
+          clonedBody = rewriteMetaStmt(
+              std::move(clonedBody), iterVar->name, props, isFieldLoop,
+              entryName, indexVar ? indexVar->name : "");
+          std::vector<std::unique_ptr<ast::Node>> blockStatements;
+          if (indexVar) {
+            blockStatements.push_back(makeConstIntDecl(indexVar->name, idx));
+          }
+          blockStatements.push_back(wrapLoopBody(std::move(clonedBody)));
+          iterations.push_back(
+              makeGuardedIteration(std::move(blockStatements)));
+        }
+        return makeOuterCompound(std::move(iterations));
+      }
+    }
     // comptime for (var i : 0..N) / comptime foreach (...)：在语义期展开常量范围。
     auto *iterVar = dynamic_cast<ast::VariableDecl *>(forStmt->init.get());
     auto *range = dynamic_cast<ast::BinaryExpr *>(forStmt->condition.get());
