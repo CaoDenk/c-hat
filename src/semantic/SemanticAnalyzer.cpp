@@ -7657,6 +7657,10 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
       if (std::dynamic_pointer_cast<types::LiteralViewType>(base)) {
         continue;
       }
+      if (auto *cls = dynamic_cast<types::ClassType *>(base.get());
+          cls && cls->getName() == "string") {
+        continue;
+      }
       if (auto *slice = dynamic_cast<types::SliceType *>(base.get())) {
         auto elem = types::unwrapReadonly(slice->getElementType());
         if (auto *prim = dynamic_cast<types::PrimitiveType *>(elem.get());
@@ -9562,6 +9566,28 @@ SemanticAnalyzer::analyzeCastExpr(ast::CastExpr *castExpr) {
   };
   if (srcPrim && dstPrim && isCastScalar(srcPrim) && isCastScalar(dstPrim)) {
     return targetType;
+  }
+
+  // 目标 string：支持标量（整数/浮点/char/bool）、literalview、byte 切片/指针
+  // 转成 literalview 布局的字符串视图；标量走和字符串插值相同的格式化路径。
+  if (auto *dstClass = dynamic_cast<types::ClassType *>(targetType.get());
+      dstClass && dstClass->getName() == "string") {
+    bool formattable = (srcPrim && isCastScalar(srcPrim)) ||
+                       operandType->isLiteralView();
+    if (!formattable) {
+      if (auto *slice = dynamic_cast<types::SliceType *>(operandType.get())) {
+        formattable = isByteLikeForCast(slice->getElementType());
+      } else if (auto *ptr =
+                     dynamic_cast<types::PointerType *>(operandType.get())) {
+        formattable = isByteLikeForCast(ptr->getPointeeType());
+      }
+    }
+    if (formattable) {
+      return targetType;
+    }
+    error("Unsupported 'as' cast to string from " + operandType->toString(),
+          *castExpr);
+    return nullptr;
   }
 
   // literalview -> byte![] / byte!^：把 C 字符串视图显式转成带长度的切片

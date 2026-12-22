@@ -5364,6 +5364,37 @@ TEST_CASE("Integration: string interpolation float and double",
       stdlibDir) == 42);
 }
 
+TEST_CASE("Integration: as string conversion",
+          "[integration][string][cast]") {
+  const std::string stdlibDir =
+      std::string(C_HAT_SOURCE_DIR) + "/stdlib";
+  REQUIRE(compileAndRunWithModules(
+      "import std.string;\n"
+      "func main() -> int {\n"
+      "    string s = 42 as string;\n"
+      "    if (!equal($\"{s}\", \"42\")) { return 1; }\n"
+      "    if (!equal($\"[{(0 - 7) as string}]\", \"[-7]\")) { return 2; }\n"
+      "    string f = 1.5 as string;\n"
+      "    if (!equal($\"{f}\", \"1.5\")) { return 3; }\n"
+      "    string w = \"hi\" as string;\n"
+      "    if (!equal($\"{w}!\", \"hi!\")) { return 4; }\n"
+      "    byte![] raw = \"xyz\";\n"
+      "    string v = raw as string;\n"
+      "    if (!equal($\"{v}\", \"xyz\")) { return 5; }\n"
+      "    return 42;\n"
+      "}\n",
+      stdlibDir) == 42);
+
+  // 不支持格式化的聚合类型转 string 必须在语义阶段拒绝。
+  REQUIRE(compileAndRun(
+      "struct P { int x; }\n"
+      "func main() -> int {\n"
+      "    P p = P(1);\n"
+      "    string s = p as string;\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: variadic pack initializer fold and explicit args",
           "[integration][generics][fold][expansion]") {
   REQUIRE(compileAndRun(
@@ -5652,8 +5683,8 @@ TEST_CASE("Integration: as cast precedence and errors",
 
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
-      "    int x = 1;\n"
-      "    var y = x as string;\n"
+      "    int[2] arr = [1, 2];\n"
+      "    string s = arr as string;\n"
       "    return 0;\n"
       "}\n") == -2);
 }

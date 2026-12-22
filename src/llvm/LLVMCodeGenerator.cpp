@@ -7358,6 +7358,40 @@ llvm::Value *LLVMCodeGenerator::generateInterpolationExpr(
       continue;
     }
 
+    if (auto *cls = dynamic_cast<types::ClassType *>(baseType.get());
+        cls && cls->getName() == "string") {
+      llvm::Value *strValue = argVal;
+      if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(strValue);
+          alloca && alloca->getAllocatedType()->isStructTy() &&
+          alloca->getAllocatedType()->getStructNumElements() == 2) {
+        strValue = builder()->CreateLoad(alloca->getAllocatedType(), alloca,
+                                         "interp.str.load");
+      }
+      if (strValue->getType()->isStructTy() &&
+          strValue->getType()->getStructNumElements() == 2) {
+        llvm::Value *ptrVal =
+            builder()->CreateExtractValue(strValue, {0}, "interp.str.ptr");
+        llvm::Value *lenVal =
+            builder()->CreateExtractValue(strValue, {1}, "interp.str.len");
+        if (!lenVal->getType()->isIntegerTy(64)) {
+          lenVal = builder()->CreateIntCast(lenVal, i64Ty, false,
+                                            "interp.str.len64");
+        }
+        pos = builder()->CreateCall(
+            appendBytesFn, {buf, capVal, pos, ptrVal, lenVal},
+            "interp.str.pos");
+        continue;
+      }
+      if (strValue->getType()->isPointerTy()) {
+        pos = builder()->CreateCall(appendCstrFn,
+                                    {buf, capVal, pos, strValue},
+                                    "interp.str.cstr.pos");
+        continue;
+      }
+      error("Unsupported string value representation in interpolation");
+      return nullptr;
+    }
+
     if (auto *sliceType =
             dynamic_cast<types::SliceType *>(baseType.get())) {
       auto elem = types::unwrapReadonly(sliceType->getElementType());
@@ -9139,6 +9173,7 @@ static bool isUnsignedCastPrimitive(types::PrimitiveType::Kind kind) {
          kind == Kind::ULong || kind == Kind::Bool;
 }
 
+// 生成 as 安全转换表达式。
 static bool isCastScalarPrimitive(const std::shared_ptr<types::PrimitiveType> &p) {
   if (!p) {
     return false;
@@ -9161,6 +9196,45 @@ llvm::Value *LLVMCodeGenerator::generateCastExpr(
   if (!resultType || !operandType) {
     error("Missing semantic type for 'as' cast", castExpr.get());
     return nullptr;
+  }
+
+  // 标量/literalview/byte 视图 as string：复用字符串插值的格式化与字节
+  // 拼接路径，把结果从 byte![] 切片表示转换成 literalview {ptr, len}。
+  if (auto dstCls = std::dynamic_pointer_cast<types::ClassType>(resultType);
+      dstCls && dstCls->getName() == "string" && castExpr->expr &&
+      operandType->toString() != resultType->toString()) {
+    std::vector<std::unique_ptr<ast::Expression>> syntheticArgs;
+    syntheticArgs.push_back(std::move(castExpr->expr));
+    auto syntheticCall = std::make_unique<ast::CallExpr>(
+        std::make_unique<ast::Identifier>("__c_hat_interp"),
+        std::move(syntheticArgs));
+    llvm::Value *sliceValue =
+        generateInterpolationExpr(syntheticCall.get());
+    if (!sliceValue) {
+      return nullptr;
+    }
+    if (!sliceValue->getType()->isStructTy() ||
+        sliceValue->getType()->getStructNumElements() != 2) {
+      error("Unexpected string conversion result representation",
+            castExpr.get());
+      return nullptr;
+    }
+    llvm::Value *ptr =
+        builder()->CreateExtractValue(sliceValue, {0}, "as.str.ptr");
+    llvm::Value *len =
+        builder()->CreateExtractValue(sliceValue, {1}, "as.str.len");
+    llvm::Type *literalViewType = getLiteralViewType();
+    if (!literalViewType || !literalViewType->isStructTy()) {
+      error("Missing literalview LLVM type for string conversion",
+            castExpr.get());
+      return nullptr;
+    }
+    llvm::Value *literalView = llvm::UndefValue::get(literalViewType);
+    literalView = builder()->CreateInsertValue(literalView, ptr, 0,
+                                                "as.str.ptr.insert");
+    literalView = builder()->CreateInsertValue(literalView, len, 1,
+                                                "as.str.len.insert");
+    return literalView;
   }
 
   llvm::Value *value = generateExpression(std::move(castExpr->expr));
