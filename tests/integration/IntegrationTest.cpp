@@ -4028,6 +4028,44 @@ func main() -> int {
 )CH",
         stdlibDir) == 42);
   }
+
+  SECTION("double fields and arrays") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(import std.serde;
+struct Metrics {
+    double ratio;
+    double offset;
+    double[] samples;
+}
+func main() -> int {
+    var samples = new double[4];
+    samples[0] = 3.25;
+    samples[1] = 0.0 - 0.5;
+    samples[2] = 0.3;
+    samples[3] = 3.14159265;
+    Metrics m = Metrics(12.5, 0.0, samples);
+    var buf = new byte[512];
+    JsonWriter w = json_writer(buf, 512);
+    to_json(m, &w);
+    if (w.failed) { return 1; }
+    if (!json_writer_matches(&w, "{\"ratio\":12.5,\"offset\":0,\"samples\":[3.25,-0.5,0.3,3.14159265]}")) {
+        return 2;
+    }
+    var seedSamples = new double[0];
+    Metrics seed = Metrics(0.0, 0.0, seedSamples);
+    Metrics p = from_json(seed, "{\"samples\":[1.5e2, 0.001, -2.75, 42], \"offset\": -0.25, \"ratio\": 0.1}");
+    if (p.ratio < 0.099999 || p.ratio > 0.100001) { return 3; }
+    if (p.offset > -0.249999 || p.offset < -0.250001) { return 4; }
+    if (p.samples.len != 4) { return 5; }
+    if (p.samples[0] < 149.9 || p.samples[0] > 150.1) { return 6; }
+    if (p.samples[1] < 0.000999 || p.samples[1] > 0.001001) { return 7; }
+    if (p.samples[2] > -2.7499 || p.samples[2] < -2.7501) { return 8; }
+    if (p.samples[3] < 41.9 || p.samples[3] > 42.1) { return 9; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
 }
 
 TEST_CASE("Integration: module imports", "[integration][module]") {

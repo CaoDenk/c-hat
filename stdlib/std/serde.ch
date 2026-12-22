@@ -1,10 +1,11 @@
 module std.serde;
 
 // 基于静态反射的 JSON 序列化/反序列化。
-// 支持字段类型：int / long / bool / byte![] / 任意 T[]（含结构体数组与递归嵌套数组）/ 嵌套 struct。
+// 支持字段类型：int / long / double / bool / byte![] / 任意 T[]（含结构体数组与递归嵌套数组）/ 嵌套 struct。
 // byte![] 编码为 JSON 字符串，其余切片编码为 JSON 数组，结构体元素递归为对象。
 // [Skip] 字段会被跳过（需先声明 attribute Skip {}）；未知字段会被跳过。
 // 字段可用 [JsonField("wire_name")] 自定义 JSON 键名（需先声明 attribute JsonField {}）。
+// double 写出最多 9 位小数并裁剪尾随零；NaN 或绝对值 >= 1e18 时置 writer.failed。
 // 字符串写出会转义控制字符；读取支持标准转义与 \uXXXX（含代理对），
 // 无转义的字符串保持零拷贝输入视图，有转义时在堆上解码。
 
@@ -126,6 +127,75 @@ func writer_put_bool(JsonWriter& w, bool value) -> void {
     }
 }
 
+// 写出 JSON 浮点数：固定 9 位小数后裁剪尾随零，绝对值需小于 1e18。
+func writer_put_double(JsonWriter& w, double value) -> void {
+    if (w.failed) {
+        return;
+    }
+    if (value != value) {
+        w.failed = true;
+        return;
+    }
+    if (value == 0.0) {
+        writer_put_byte(&w, 48); // '0'
+        return;
+    }
+    if (value < 0.0) {
+        writer_put_byte(&w, 45); // '-'
+        value = 0.0 - value;
+    }
+    double limit = 1.0;
+    int li = 0;
+    while (li < 18) {
+        limit = limit * 10.0;
+        li = li + 1;
+    }
+    if (value >= limit || value < 0.0000000001) {
+        // 超出固定格式范围时避免误输出非法 JSON。
+        if (value >= limit) {
+            w.failed = true;
+            return;
+        }
+        writer_put_byte(&w, 48);
+        return;
+    }
+    // 四舍五入到 9 位小数，抵消二进制浮点反复相减的误差。
+    value = value + 0.0000000005;
+    double scale = 1.0;
+    while (scale * 10.0 <= value && scale < limit) {
+        scale = scale * 10.0;
+    }
+    while (scale >= 1.0) {
+        int digit = 0;
+        while (value >= scale) {
+            value = value - scale;
+            digit = digit + 1;
+        }
+        writer_put_byte(&w, 48 + digit);
+        scale = scale / 10.0;
+    }
+    writer_put_byte(&w, 46); // '.'
+    long dot_pos = w.length - 1;
+    double frac_scale = 0.1;
+    int digits = 0;
+    while (digits < 9) {
+        int digit = 0;
+        while (value >= frac_scale) {
+            value = value - frac_scale;
+            digit = digit + 1;
+        }
+        writer_put_byte(&w, 48 + digit);
+        frac_scale = frac_scale * 0.1;
+        digits = digits + 1;
+    }
+    while (w.length > dot_pos + 1 && w.data[w.length - 1] == 48) {
+        w.length = w.length - 1;
+    }
+    if (w.length == dot_pos + 1) {
+        w.length = w.length - 1;
+    }
+}
+
 func writer_put_json_string(JsonWriter& w, byte![] text) -> void {
     byte![] punct = "\"\\";
     byte quote = punct[0];
@@ -189,13 +259,17 @@ func write_array<T>(T[] values, JsonWriter& w) -> void {
                 comptime if (@T.name == "long") {
                     writer_put_long(&w, element);
                 } else {
-                    comptime if (@T.name == "bool") {
-                        writer_put_bool(&w, element);
+                    comptime if (@T.name == "double") {
+                        writer_put_double(&w, element);
                     } else {
-                        comptime if (@T.is_slice) {
-                            write_array(element, &w);
+                        comptime if (@T.name == "bool") {
+                            writer_put_bool(&w, element);
                         } else {
-                            write_object_body(element, &w);
+                            comptime if (@T.is_slice) {
+                                write_array(element, &w);
+                            } else {
+                                write_object_body(element, &w);
+                            }
                         }
                     }
                 }
@@ -229,16 +303,20 @@ func write_object_body<T>(T value, JsonWriter& w) -> void {
                 comptime if (f.type == typeof(long)) {
                     writer_put_long(&w, value.[f]);
                 } else {
-                    comptime if (f.type == typeof(bool)) {
-                        writer_put_bool(&w, value.[f]);
+                    comptime if (f.type == typeof(double)) {
+                        writer_put_double(&w, value.[f]);
                     } else {
-                        comptime if (f.type == typeof(byte![])) {
-                            writer_put_json_string(&w, value.[f]);
+                        comptime if (f.type == typeof(bool)) {
+                            writer_put_bool(&w, value.[f]);
                         } else {
-                            comptime if (f.type.is_slice) {
-                                write_array(value.[f], &w);
+                            comptime if (f.type == typeof(byte![])) {
+                                writer_put_json_string(&w, value.[f]);
                             } else {
-                                write_object_body(value.[f], &w);
+                                comptime if (f.type.is_slice) {
+                                    write_array(value.[f], &w);
+                                } else {
+                                    write_object_body(value.[f], &w);
+                                }
                             }
                         }
                     }
@@ -421,6 +499,94 @@ func reader_read_long(JsonReader^ r) -> long {
     }
     if (neg) {
         return 0 - value;
+    }
+    return value;
+}
+
+func reader_read_double(JsonReader^ r) -> double {
+    reader_skip_ws(r);
+    bool neg = false;
+    byte c0 = reader_peek(r);
+    if (c0 == 45) { // '-'
+        neg = true;
+        reader_advance(r);
+    } else if (c0 == 43) { // '+'
+        reader_advance(r);
+    }
+    double value = 0.0;
+    bool any = false;
+    while (r->pos < r->input.len) {
+        byte c = r->input[r->pos];
+        int d = digit_value(c);
+        if (d < 0) {
+            break;
+        }
+        any = true;
+        value = value * 10.0 + d;
+        reader_advance(r);
+    }
+    if (reader_peek(r) == 46) { // '.'
+        reader_advance(r);
+        double frac_scale = 0.1;
+        while (r->pos < r->input.len) {
+            byte c = r->input[r->pos];
+            int d = digit_value(c);
+            if (d < 0) {
+                break;
+            }
+            any = true;
+            value = value + d * frac_scale;
+            frac_scale = frac_scale * 0.1;
+            reader_advance(r);
+        }
+    }
+    if (!any) {
+        r->failed = true;
+        return 0.0;
+    }
+    if (reader_peek(r) == 101 || reader_peek(r) == 69) { // 'e' / 'E'
+        reader_advance(r);
+        bool exp_neg = false;
+        byte es = reader_peek(r);
+        if (es == 45) {
+            exp_neg = true;
+            reader_advance(r);
+        } else if (es == 43) {
+            reader_advance(r);
+        }
+        int exp = 0;
+        bool exp_any = false;
+        while (r->pos < r->input.len) {
+            byte c = r->input[r->pos];
+            int d = digit_value(c);
+            if (d < 0) {
+                break;
+            }
+            exp_any = true;
+            if (exp < 1000000) {
+                exp = exp * 10 + d;
+            }
+            reader_advance(r);
+        }
+        if (!exp_any) {
+            r->failed = true;
+            return 0.0;
+        }
+        if (exp > 400) {
+            r->failed = true;
+            return 0.0;
+        }
+        while (exp > 0) {
+            if (exp_neg) {
+                value = value / 10.0;
+            } else {
+                value = value * 10.0;
+            }
+            exp = exp - 1;
+        }
+    }
+    if (neg) {
+        return 0.0 - value;
     }
     return value;
 }
@@ -745,15 +911,19 @@ func reader_read_array<T>(T[] seed, JsonReader^ r) -> T[] {
                 comptime if (@T.name == "long") {
                     values[i] = reader_read_long(r);
                 } else {
-                    comptime if (@T.name == "bool") {
-                        values[i] = reader_read_bool(r);
+                    comptime if (@T.name == "double") {
+                        values[i] = reader_read_double(r);
                     } else {
-                        comptime if (@T.is_slice) {
-                            T nested = values[i];
-                            values[i] = reader_read_array(nested, r);
+                        comptime if (@T.name == "bool") {
+                            values[i] = reader_read_bool(r);
                         } else {
-                            T item = values[i];
-                            values[i] = read_object_body(item, r);
+                            comptime if (@T.is_slice) {
+                                T nested = values[i];
+                                values[i] = reader_read_array(nested, r);
+                            } else {
+                                T item = values[i];
+                                values[i] = read_object_body(item, r);
+                            }
                         }
                     }
                 }
@@ -820,16 +990,20 @@ func read_object_body<T>(T seed, JsonReader^ r) -> T {
                         comptime if (f.type == typeof(long)) {
                             result.[f] = reader_read_long(r);
                         } else {
-                            comptime if (f.type == typeof(bool)) {
-                                result.[f] = reader_read_bool(r);
+                            comptime if (f.type == typeof(double)) {
+                                result.[f] = reader_read_double(r);
                             } else {
-                                comptime if (f.type == typeof(byte![])) {
-                                    result.[f] = reader_read_string(r);
+                                comptime if (f.type == typeof(bool)) {
+                                    result.[f] = reader_read_bool(r);
                                 } else {
-                                    comptime if (f.type.is_slice) {
-                                        result.[f] = reader_read_array(result.[f], r);
+                                    comptime if (f.type == typeof(byte![])) {
+                                        result.[f] = reader_read_string(r);
                                     } else {
-                                        result.[f] = read_object_body(result.[f], r);
+                                        comptime if (f.type.is_slice) {
+                                            result.[f] = reader_read_array(result.[f], r);
+                                        } else {
+                                            result.[f] = read_object_body(result.[f], r);
+                                        }
                                     }
                                 }
                             }
