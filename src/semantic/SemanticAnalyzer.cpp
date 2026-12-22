@@ -6909,7 +6909,70 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
   case ast::BinaryExpr::Op::Lt:
   case ast::BinaryExpr::Op::Le:
   case ast::BinaryExpr::Op::Gt:
-  case ast::BinaryExpr::Op::Ge:
+  case ast::BinaryExpr::Op::Ge: {
+    auto stripWrappers = [](std::shared_ptr<types::Type> type) {
+      while (type && (type->isReadonly() || type->isReference())) {
+        type = type->isReadonly() ? type->getBaseType()
+                                  : std::dynamic_pointer_cast<types::ReferenceType>(
+                                        type)
+                                        ->getBaseType();
+      }
+      return type;
+    };
+    auto orderComparable = [&](auto &&self,
+                               std::shared_ptr<types::Type> rawType) -> bool {
+      auto type = stripWrappers(rawType);
+      if (!type) {
+        return false;
+      }
+      if (type->isPrimitive()) {
+        return !type->isVoid();
+      }
+      if (type->isEnum() || type->isPointer()) {
+        return true;
+      }
+      if (type->isTuple()) {
+        auto tupleType = std::dynamic_pointer_cast<types::TupleType>(type);
+        if (!tupleType) {
+          return false;
+        }
+        for (const auto &elementType : tupleType->getElementTypes()) {
+          if (!self(self, elementType)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (type->isArray()) {
+        auto arrayType = std::dynamic_pointer_cast<types::ArrayType>(type);
+        return arrayType && self(self, arrayType->getElementType());
+      }
+      return false;
+    };
+
+    auto leftOrderType = stripWrappers(leftValueType);
+    auto rightOrderType = stripWrappers(rightValueType);
+    const bool leftIsTuple = leftOrderType && leftOrderType->isTuple();
+    const bool rightIsTuple = rightOrderType && rightOrderType->isTuple();
+    if (leftIsTuple || rightIsTuple) {
+      if (!leftIsTuple || !rightIsTuple ||
+          !leftOrderType->isCompatibleWith(*rightOrderType) ||
+          !rightOrderType->isCompatibleWith(*leftOrderType)) {
+        error("Tuple ordering comparison requires operands of the same tuple "
+              "type",
+              *binaryExpr);
+        return nullptr;
+      }
+      if (!orderComparable(orderComparable, leftOrderType)) {
+        error("Tuple ordering comparison requires order-comparable element "
+              "types",
+              *binaryExpr);
+        return nullptr;
+      }
+    }
+    return types::TypeFactory::getPrimitiveType(
+        types::PrimitiveType::Kind::Bool);
+  }
   case ast::BinaryExpr::Op::Eq:
   case ast::BinaryExpr::Op::Ne:
     return types::TypeFactory::getPrimitiveType(

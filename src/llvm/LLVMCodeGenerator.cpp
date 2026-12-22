@@ -5171,6 +5171,73 @@ llvm::Value *emitAggregateEquality(llvm::IRBuilder<> &builder, llvm::Value *lhs,
   }
   return nullptr;
 }
+
+// 递归生成聚合值的字典序比较结果：less = lhs < rhs，equal = lhs == rhs。
+// 元组/固定数组按元素顺序依次比较，前面的元素相等时才比较后续元素。
+bool emitAggregateOrdering(llvm::IRBuilder<> &builder, llvm::Value *lhs,
+                           llvm::Value *rhs, llvm::Type *type,
+                           llvm::Value *&less, llvm::Value *&equal,
+                           const char *namePrefix) {
+  if (!lhs || !rhs || !type || lhs->getType() != rhs->getType() ||
+      lhs->getType() != type) {
+    return false;
+  }
+  if (type->isStructTy() || type->isArrayTy()) {
+    llvm::Value *accLess =
+        llvm::ConstantInt::getFalse(builder.getContext());
+    llvm::Value *accEqual =
+        llvm::ConstantInt::getTrue(builder.getContext());
+    unsigned count = 0;
+    llvm::Type *elemType = nullptr;
+    if (auto *structType = llvm::dyn_cast<llvm::StructType>(type)) {
+      count = structType->getNumElements();
+    } else if (auto *arrayType = llvm::dyn_cast<llvm::ArrayType>(type)) {
+      count = static_cast<unsigned>(arrayType->getNumElements());
+      elemType = arrayType->getElementType();
+    }
+    for (unsigned i = 0; i < count; ++i) {
+      llvm::Type *fieldType = elemType;
+      if (type->isStructTy()) {
+        fieldType = llvm::cast<llvm::StructType>(type)->getElementType(i);
+      }
+      llvm::Value *leftElem =
+          builder.CreateExtractValue(lhs, i, "agg.ord.lhs");
+      llvm::Value *rightElem =
+          builder.CreateExtractValue(rhs, i, "agg.ord.rhs");
+      llvm::Value *elemLess = nullptr;
+      llvm::Value *elemEqual = nullptr;
+      if (!emitAggregateOrdering(builder, leftElem, rightElem, fieldType,
+                                 elemLess, elemEqual, namePrefix)) {
+        return false;
+      }
+      llvm::Value *prefixLess = builder.CreateAnd(
+          accEqual, elemLess, std::string(namePrefix) + ".prefix");
+      accLess =
+          builder.CreateOr(accLess, prefixLess, std::string(namePrefix) + ".less");
+      accEqual =
+          builder.CreateAnd(accEqual, elemEqual, std::string(namePrefix) + ".eq");
+    }
+    less = accLess;
+    equal = accEqual;
+    return true;
+  }
+  if (type->isFloatingPointTy()) {
+    less = builder.CreateFCmpOLT(lhs, rhs, std::string(namePrefix) + ".lt");
+    equal = builder.CreateFCmpOEQ(lhs, rhs, std::string(namePrefix) + ".eq");
+    return true;
+  }
+  if (type->isIntegerTy()) {
+    less = builder.CreateICmpSLT(lhs, rhs, std::string(namePrefix) + ".lt");
+    equal = builder.CreateICmpEQ(lhs, rhs, std::string(namePrefix) + ".eq");
+    return true;
+  }
+  if (type->isPointerTy()) {
+    less = builder.CreateICmpULT(lhs, rhs, std::string(namePrefix) + ".lt");
+    equal = builder.CreateICmpEQ(lhs, rhs, std::string(namePrefix) + ".eq");
+    return true;
+  }
+  return false;
+}
 } // namespace
 
 // 生成二元表达式
@@ -5786,6 +5853,8 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
     return phi;
   }
 
+  auto leftSemanticType = getExpressionSemanticType(binaryExpr->left.get());
+  auto rightSemanticType = getExpressionSemanticType(binaryExpr->right.get());
   llvm::Value *lhs = generateExpression(std::move(binaryExpr->left));
   llvm::Value *rhs = generateExpression(std::move(binaryExpr->right));
 
@@ -5880,6 +5949,34 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
     }
   }
 
+  auto emitAggregateOrderOp = [&](ast::BinaryExpr::Op op)
+      -> llvm::Value * {
+    if (!leftSemanticType || !leftSemanticType->isTuple() ||
+        !rightSemanticType || !rightSemanticType->isTuple()) {
+      error("Unsupported ordering comparison for aggregate type",
+            binaryExpr.get());
+      return nullptr;
+    }
+    if (!lhs->getType()->isStructTy() && !lhs->getType()->isArrayTy()) {
+      error("Unsupported tuple ordering representation", binaryExpr.get());
+      return nullptr;
+    }
+    const bool swapped =
+        op == ast::BinaryExpr::Op::Gt || op == ast::BinaryExpr::Op::Ge;
+    const bool includeEqual =
+        op == ast::BinaryExpr::Op::Le || op == ast::BinaryExpr::Op::Ge;
+    llvm::Value *less = nullptr;
+    llvm::Value *equal = nullptr;
+    if (!emitAggregateOrdering(*builder(), swapped ? rhs : lhs,
+                               swapped ? lhs : rhs, lhs->getType(), less,
+                               equal, "agg.ord")) {
+      error("Unsupported tuple element type in ordering comparison",
+            binaryExpr.get());
+      return nullptr;
+    }
+    return includeEqual ? builder()->CreateOr(less, equal, "cmpordeq") : less;
+  };
+
   switch (binaryExpr->op) {
   case ast::BinaryExpr::Op::Add:
     if (lhs->getType()->isFloatingPointTy()) {
@@ -5934,21 +6031,33 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
     }
     return builder()->CreateICmpNE(lhs, rhs, "netmp");
   case ast::BinaryExpr::Op::Lt:
+    if (lhs->getType()->isStructTy() || lhs->getType()->isArrayTy()) {
+      return emitAggregateOrderOp(ast::BinaryExpr::Op::Lt);
+    }
     if (lhs->getType()->isFloatingPointTy()) {
       return builder()->CreateFCmpOLT(lhs, rhs, "lttmp");
     }
     return builder()->CreateICmpSLT(lhs, rhs, "lttmp");
   case ast::BinaryExpr::Op::Le:
+    if (lhs->getType()->isStructTy() || lhs->getType()->isArrayTy()) {
+      return emitAggregateOrderOp(ast::BinaryExpr::Op::Le);
+    }
     if (lhs->getType()->isFloatingPointTy()) {
       return builder()->CreateFCmpOLE(lhs, rhs, "letmp");
     }
     return builder()->CreateICmpSLE(lhs, rhs, "letmp");
   case ast::BinaryExpr::Op::Gt:
+    if (lhs->getType()->isStructTy() || lhs->getType()->isArrayTy()) {
+      return emitAggregateOrderOp(ast::BinaryExpr::Op::Gt);
+    }
     if (lhs->getType()->isFloatingPointTy()) {
       return builder()->CreateFCmpOGT(lhs, rhs, "gttmp");
     }
     return builder()->CreateICmpSGT(lhs, rhs, "gttmp");
   case ast::BinaryExpr::Op::Ge:
+    if (lhs->getType()->isStructTy() || lhs->getType()->isArrayTy()) {
+      return emitAggregateOrderOp(ast::BinaryExpr::Op::Ge);
+    }
     if (lhs->getType()->isFloatingPointTy()) {
       return builder()->CreateFCmpOGE(lhs, rhs, "getmp");
     }

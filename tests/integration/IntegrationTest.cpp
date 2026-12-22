@@ -2508,6 +2508,67 @@ TEST_CASE("Integration: tuple access and destructuring", "[integration][tuple]")
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: tuple ordered comparison", "[integration][tuple]") {
+  // 逐元素字典序：先比较第一个不同元素，包含嵌套元组与浮点字段。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var a = (1, 2);\n"
+      "    var b = (1, 3);\n"
+      "    if (!(a < b)) { return 1; }\n"
+      "    if (!(a <= b)) { return 2; }\n"
+      "    if (b <= a) { return 3; }\n"
+      "    if (!(b > a)) { return 4; }\n"
+      "    if (!(b >= a)) { return 5; }\n"
+      "    if (a >= b) { return 6; }\n"
+      "    var c = (1, 2);\n"
+      "    if (a < c) { return 7; }\n"
+      "    if (!(a <= c)) { return 8; }\n"
+      "    if (!(a >= c)) { return 9; }\n"
+      "    if (a > c) { return 10; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var n1 = ((1, 2), 5);\n"
+      "    var n2 = ((1, 2), 6);\n"
+      "    if (!(n1 < n2)) { return 1; }\n"
+      "    if (!(n2 > n1)) { return 2; }\n"
+      "    if (n1 >= n2) { return 3; }\n"
+      "    if (!(n1 <= n1)) { return 4; }\n"
+      "    var f1 = (1, 2.5);\n"
+      "    var f2 = (1, 2.5);\n"
+      "    if (!(f1 <= f2)) { return 5; }\n"
+      "    if (!(f1 >= f2)) { return 6; }\n"
+      "    if (f1 < f2) { return 7; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 元组有序比较要求两侧是相同元组类型。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var a = (1, 2);\n"
+      "    if (a < 1) { return 1; }\n"
+      "    return 0;\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var a = (1, 2);\n"
+      "    var b = (1, 2, 3);\n"
+      "    if (a < b) { return 1; }\n"
+      "    return 0;\n"
+      "}\n") == -2);
+
+  // 元素不可排序（如 literalview 字符串）时拒绝。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var a = (1, \"a\");\n"
+      "    var b = (1, \"b\");\n"
+      "    if (a < b) { return 1; }\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: match struct destructuring", "[integration][match]") {
   REQUIRE(compileAndRun(
       "struct Point { int x; int y; }\n"
