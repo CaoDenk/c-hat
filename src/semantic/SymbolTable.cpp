@@ -32,6 +32,11 @@ void SymbolTable::addSymbol(std::shared_ptr<Symbol> symbol) {
   scopes.back()[symbol->getName()].push_back(symbol);
 }
 
+void SymbolTable::addGlobalSymbol(std::shared_ptr<Symbol> symbol) {
+  symbol->setScopeLevel(0);
+  scopes.front()[symbol->getName()].push_back(symbol);
+}
+
 // 查找符号（从当前作用域开始向上查找）
 std::shared_ptr<Symbol> SymbolTable::lookupSymbol(const std::string &name) {
   // 从当前作用域开始向上查找

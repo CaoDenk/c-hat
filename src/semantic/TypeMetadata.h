@@ -31,6 +31,7 @@ struct FieldMetadata {
   size_t offset;
   bool isPublic;
   bool isMutable;
+  long long enumValue = 0;
   std::vector<std::string> attributes;
   std::vector<AttributeMetadata> attributeDetails;
 };

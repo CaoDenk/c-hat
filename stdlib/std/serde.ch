@@ -1,8 +1,8 @@
 module std.serde;
 
 // 基于静态反射的 JSON 序列化/反序列化。
-// 支持字段类型：int / long / double / bool / byte![] / 任意 T[]（含结构体数组与递归嵌套数组）/ 嵌套 struct。
-// byte![] 编码为 JSON 字符串，其余切片编码为 JSON 数组，结构体元素递归为对象。
+// 支持字段类型：int / long / double / bool / byte![] / 枚举 / 任意 T[]（含结构体数组、枚举数组与递归嵌套数组）/ 嵌套 struct。
+// byte![] 编码为 JSON 字符串，枚举默认编码为成员名字符串（反序列化也接受底层整数值），其余切片编码为 JSON 数组，结构体元素递归为对象。
 // [Skip] 字段会被跳过（需先声明 attribute Skip {}）；未知字段会被跳过。
 // 字段可用 [JsonField("wire_name")] 自定义 JSON 键名（需先声明 attribute JsonField {}）。
 // double 写出最多 9 位小数并裁剪尾随零；NaN 或绝对值 >= 1e18 时置 writer.failed。
@@ -243,6 +243,20 @@ func writer_put_byte_value(JsonWriter& w, byte value) -> void {
     }
 }
 
+// 枚举写出为成员名字符串；未知枚举值置失败。
+func write_enum<T>(T value, JsonWriter& w) -> void {
+    bool matched = false;
+    comptime for (var f : @T.fields) {
+        if (!matched && value == f.value) {
+            writer_put_json_string(&w, f.name);
+            matched = true;
+        }
+    }
+    if (!matched && !w.failed) {
+        w.failed = true;
+    }
+}
+
 // 通用 JSON 数组写出：元素类型由 T 静态决定，结构体元素递归写出为对象。
 func write_array<T>(T[] values, JsonWriter& w) -> void {
     writer_put_byte(&w, 91); // '['
@@ -265,10 +279,14 @@ func write_array<T>(T[] values, JsonWriter& w) -> void {
                         comptime if (@T.name == "bool") {
                             writer_put_bool(&w, element);
                         } else {
-                            comptime if (@T.is_slice) {
-                                write_array(element, &w);
+                            comptime if (@T.is_enum) {
+                                write_enum(element, &w);
                             } else {
-                                write_object_body(element, &w);
+                                comptime if (@T.is_slice) {
+                                    write_array(element, &w);
+                                } else {
+                                    write_object_body(element, &w);
+                                }
                             }
                         }
                     }
@@ -312,10 +330,14 @@ func write_object_body<T>(T value, JsonWriter& w) -> void {
                             comptime if (f.type == typeof(byte![])) {
                                 writer_put_json_string(&w, value.[f]);
                             } else {
-                                comptime if (f.type.is_slice) {
-                                    write_array(value.[f], &w);
+                                comptime if (f.type.is_enum) {
+                                    write_enum(value.[f], &w);
                                 } else {
-                                    write_object_body(value.[f], &w);
+                                    comptime if (f.type.is_slice) {
+                                        write_array(value.[f], &w);
+                                    } else {
+                                        write_object_body(value.[f], &w);
+                                    }
                                 }
                             }
                         }
@@ -791,6 +813,41 @@ func reader_read_string(JsonReader^ r) -> byte![] {
     return decoded[0..di];
 }
 
+// 枚举从成员名字符串或底层整数值读取；未知成员置失败。
+func read_enum<T>(T seed, JsonReader^ r) -> T {
+    T result = seed;
+    reader_skip_ws(r);
+    byte c = reader_peek(r);
+    bool matched = false;
+    if (c == 34) { // '"'
+        byte![] name = reader_read_string(r);
+        if (r->failed) {
+            return result;
+        }
+        comptime for (var f : @T.fields) {
+            if (!matched && bytes_equal(name, f.name)) {
+                result = f.value;
+                matched = true;
+            }
+        }
+    } else {
+        int raw = reader_read_int(r);
+        if (r->failed) {
+            return result;
+        }
+        comptime for (var f : @T.fields) {
+            if (!matched && f.value == raw) {
+                result = f.value;
+                matched = true;
+            }
+        }
+    }
+    if (!matched) {
+        r->failed = true;
+    }
+    return result;
+}
+
 func reader_skip_value(JsonReader^ r) -> void {
     reader_skip_ws(r);
     byte c = reader_peek(r);
@@ -917,12 +974,17 @@ func reader_read_array<T>(T[] seed, JsonReader^ r) -> T[] {
                         comptime if (@T.name == "bool") {
                             values[i] = reader_read_bool(r);
                         } else {
-                            comptime if (@T.is_slice) {
-                                T nested = values[i];
-                                values[i] = reader_read_array(nested, r);
+                            comptime if (@T.is_enum) {
+                                T enum_item = values[i];
+                                values[i] = read_enum(enum_item, r);
                             } else {
-                                T item = values[i];
-                                values[i] = read_object_body(item, r);
+                                comptime if (@T.is_slice) {
+                                    T nested = values[i];
+                                    values[i] = reader_read_array(nested, r);
+                                } else {
+                                    T item = values[i];
+                                    values[i] = read_object_body(item, r);
+                                }
                             }
                         }
                     }
@@ -999,10 +1061,14 @@ func read_object_body<T>(T seed, JsonReader^ r) -> T {
                                     comptime if (f.type == typeof(byte![])) {
                                         result.[f] = reader_read_string(r);
                                     } else {
-                                        comptime if (f.type.is_slice) {
-                                            result.[f] = reader_read_array(result.[f], r);
+                                        comptime if (f.type.is_enum) {
+                                            result.[f] = read_enum(result.[f], r);
                                         } else {
-                                            result.[f] = read_object_body(result.[f], r);
+                                            comptime if (f.type.is_slice) {
+                                                result.[f] = reader_read_array(result.[f], r);
+                                            } else {
+                                                result.[f] = read_object_body(result.[f], r);
+                                            }
                                         }
                                     }
                                 }

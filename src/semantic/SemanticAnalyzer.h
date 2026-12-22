@@ -95,6 +95,7 @@ private:
   std::vector<std::unique_ptr<ast::ClassDecl>> classSpecializations_;
   std::vector<std::unique_ptr<ast::StructDecl>> structSpecializations_;
   std::unordered_set<std::string> instantiatedFunctions_;
+  bool registeringGenericSpecialization_ = false;
   std::unordered_map<std::string, ast::FunctionDecl *> specializedFunctionDecls_;
   std::unordered_map<std::string, ast::ClassDecl *> specializedClassDecls_;
   std::unordered_map<std::string, ast::StructDecl *> specializedStructDecls_;

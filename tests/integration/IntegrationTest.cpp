@@ -4066,6 +4066,61 @@ func main() -> int {
 )CH",
         stdlibDir) == 42);
   }
+
+  SECTION("enum fields and arrays") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(import std.serde;
+enum Color { Red, Green, Blue }
+enum Status { Ok = 200, NotFound = 404 }
+struct Widget {
+    Color color;
+    Status status;
+    Color[] palette;
+}
+func count_enum_fields<T>() -> int {
+    int r = 0;
+    comptime for (var f : @T.fields) {
+        comptime if (f.type.is_enum) { r += 1; }
+    }
+    return r;
+}
+func is_enum_type<T>() -> int {
+    comptime if (@T.is_enum) { return 1; }
+    return 0;
+}
+func main() -> int {
+    var pal = new Color[2];
+    pal[0] = Color.Blue;
+    pal[1] = Color.Red;
+    Widget w = Widget(Color.Green, Status.NotFound, pal);
+    var buf = new byte[512];
+    JsonWriter writer = json_writer(buf, 512);
+    to_json(w, &writer);
+    if (writer.failed) { return 1; }
+    if (!json_writer_matches(&writer, "{\"color\":\"Green\",\"status\":\"NotFound\",\"palette\":[\"Blue\",\"Red\"]}")) {
+        return 2;
+    }
+    var emptyPal = new Color[0];
+    Widget seed = Widget(Color.Red, Status.Ok, emptyPal);
+    Widget p = from_json(seed, "{\"palette\":[\"Blue\",\"Green\"],\"status\":\"NotFound\",\"color\":\"Green\"}");
+    if (p.color != Color.Green) { return 3; }
+    if (p.status != Status.NotFound) { return 4; }
+    if (p.palette.len != 2) { return 5; }
+    if (p.palette[0] != Color.Blue || p.palette[1] != Color.Green) { return 6; }
+    Widget q = from_json(seed, "{\"color\":2,\"status\":404,\"palette\":[1,0]}");
+    if (q.color != Color.Blue) { return 7; }
+    if (q.status != Status.NotFound) { return 8; }
+    if (q.palette[0] != Color.Green || q.palette[1] != Color.Red) { return 9; }
+    JsonReader^ bad = new_json_reader("{\"color\":\"Purple\"}");
+    Widget b = from_json_reader(seed, bad);
+    if (!json_reader_failed(bad)) { return 10; }
+    if (count_enum_fields<Widget>() != 2) { return 11; }
+    if (is_enum_type<Color>() != 1 || is_enum_type<Widget>() != 0) { return 12; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
 }
 
 TEST_CASE("Integration: module imports", "[integration][module]") {

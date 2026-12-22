@@ -975,7 +975,11 @@ void SemanticAnalyzer::analyzeFunctionDecl(
         }
         funcSymbol->setTemplateParamNames(templateParamNames);
       }
-      symbolTable.addSymbol(funcSymbol);
+      if (registeringGenericSpecialization_) {
+        symbolTable.addGlobalSymbol(funcSymbol);
+      } else {
+        symbolTable.addSymbol(funcSymbol);
+      }
     }
   }
 
@@ -2390,6 +2394,9 @@ astTypeFromSemanticType(const std::shared_ptr<types::Type> &type) {
   if (auto cls = std::dynamic_pointer_cast<types::ClassType>(type)) {
     return std::make_unique<ast::NamedType>(cls->getName());
   }
+  if (auto en = std::dynamic_pointer_cast<types::EnumType>(type)) {
+    return std::make_unique<ast::NamedType>(en->getName());
+  }
   if (auto ptr = std::dynamic_pointer_cast<types::PointerType>(type)) {
     return std::make_unique<ast::PointerType>(
         astTypeFromSemanticType(ptr->getPointeeType()));
@@ -2714,7 +2721,10 @@ ast::FunctionDecl *SemanticAnalyzer::instantiateGenericFunction(
   functionSpecializations_.push_back(std::move(cloned));
 
   // 先注册具体化后的签名，再分析函数体。
+  // 特化符号放到全局作用域，避免嵌套泛型调用返回后符号随局部作用域失效。
+  registeringGenericSpecialization_ = true;
   analyzeFunctionDecl(raw, nullptr, false);
+  registeringGenericSpecialization_ = false;
   analyzeFunctionDecl(raw, nullptr, true);
   return raw;
 }
@@ -3006,6 +3016,7 @@ void SemanticAnalyzer::analyzeEnumDecl(ast::EnumDecl *enumDecl) {
   symbolTable.addSymbol(enumSymbol);
 
   int currentValue = 0;
+  std::vector<long long> memberValues;
   for (auto &member : enumDecl->members) {
     if (auto *enumMember = dynamic_cast<ast::EnumMember *>(member.get())) {
       if (enumMember->value) {
@@ -3015,6 +3026,7 @@ void SemanticAnalyzer::analyzeEnumDecl(ast::EnumDecl *enumDecl) {
           }
         }
       }
+      memberValues.push_back(currentValue);
       auto constSymbol = std::make_shared<VariableSymbol>(
           enumDecl->name + "_" + enumMember->name, intType,
           ast::VariableKind::Let, true);
@@ -3033,6 +3045,7 @@ void SemanticAnalyzer::analyzeEnumDecl(ast::EnumDecl *enumDecl) {
   metadata.size = sizeof(int);
   metadata.align = alignof(int);
 
+  size_t valueIndex = 0;
   for (auto &member : enumDecl->members) {
     if (auto *enumMember = dynamic_cast<ast::EnumMember *>(member.get())) {
       FieldMetadata fieldMeta;
@@ -3041,6 +3054,10 @@ void SemanticAnalyzer::analyzeEnumDecl(ast::EnumDecl *enumDecl) {
       fieldMeta.offset = 0;
       fieldMeta.isPublic = true;
       fieldMeta.isMutable = false;
+      if (valueIndex < memberValues.size()) {
+        fieldMeta.enumValue = memberValues[valueIndex];
+      }
+      valueIndex++;
       metadata.fields.push_back(fieldMeta);
     }
   }
@@ -4609,12 +4626,39 @@ std::unique_ptr<ast::Expression> rewriteMetaExpr(
             return std::make_unique<ast::Literal>(
                 ast::Literal::Type::Boolean, isSlice ? "true" : "false");
           }
+          if (member->member == "is_enum") {
+            const TypeMetadata *typeMeta =
+                MetadataRegistry::instance().getType(fieldTypeName);
+            if (!typeMeta) {
+              std::string linked = fieldTypeName;
+              for (char &ch : linked) {
+                if (ch == '.') ch = '_';
+              }
+              if (linked != fieldTypeName) {
+                linked = linked.substr(0, linked.rfind('_')) + "__" +
+                         linked.substr(linked.rfind('_') + 1);
+                typeMeta = MetadataRegistry::instance().getType(linked);
+              }
+            }
+            bool isEnum = typeMeta && typeMeta->isEnum;
+            return std::make_unique<ast::Literal>(
+                ast::Literal::Type::Boolean, isEnum ? "true" : "false");
+          }
         }
       }
     }
     if (auto *objIdent =
             dynamic_cast<ast::Identifier *>(member->object.get())) {
       if (objIdent->name == loopVar) {
+        if (isFieldLoop && member->member == "value") {
+          auto enumTypeIt = props.find("__enum_type");
+          if (enumTypeIt != props.end() && !fieldName.empty()) {
+            auto enumAccess = std::make_unique<ast::MemberExpr>(
+                std::make_unique<ast::Identifier>(enumTypeIt->second.value),
+                fieldName);
+            return enumAccess;
+          }
+        }
         auto it = props.find(member->member);
         if (it != props.end()) {
           return std::make_unique<ast::Literal>(it->second.type,
@@ -5252,6 +5296,10 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
                                    field.isMutable ? "true" : "false"};
             props["type"] = {ast::Literal::Type::String,
                              "\"" + escapeLiteral(field.typeName) + "\""};
+            if (metadata->isEnum) {
+              props["__enum_type"] = {ast::Literal::Type::String,
+                                      metadata->name};
+            }
             setAttributeProps(field.attributes, field.attributeDetails);
           } else {
             const auto &method = metadata->methods[idx];

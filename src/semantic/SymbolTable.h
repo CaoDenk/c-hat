@@ -33,6 +33,9 @@ public:
   // 添加符号
   void addSymbol(std::shared_ptr<Symbol> symbol);
 
+  // 添加符号到全局作用域（用于泛型特化，避免随调用点局部作用域销毁）
+  void addGlobalSymbol(std::shared_ptr<Symbol> symbol);
+
   // 查找符号（从当前作用域开始向上查找）
   std::shared_ptr<Symbol> lookupSymbol(const std::string &name);
 
