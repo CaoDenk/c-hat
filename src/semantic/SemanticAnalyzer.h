@@ -110,7 +110,8 @@ private:
       const std::vector<ast::Type *> &typeArgs);
   ast::FunctionDecl *specializePackFunction(
       const std::string &lookupName, ast::FunctionDecl *generic,
-      const std::vector<std::shared_ptr<types::Type>> &argTypes);
+      const std::vector<std::shared_ptr<types::Type>> &argTypes,
+      const std::vector<std::shared_ptr<types::Type>> &explicitTypeArgs);
   std::shared_ptr<types::Type>
   instantiateGenericClass(const std::string &name,
                           const std::vector<ast::Type *> &typeArgs);

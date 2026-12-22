@@ -7330,6 +7330,53 @@ llvm::Value *LLVMCodeGenerator::generateInterpolationExpr(
           appendIntFn, {buf, capVal, pos, intVal}, "interp.pos");
       break;
     }
+    case types::PrimitiveType::Kind::Float:
+    case types::PrimitiveType::Kind::Double:
+    case types::PrimitiveType::Kind::Fp16:
+    case types::PrimitiveType::Kind::Bf16: {
+      llvm::Value *doubleVal = argVal;
+      if (!doubleVal->getType()->isFloatingPointTy()) {
+        error("Floating-point interpolation argument is not a floating value");
+        return nullptr;
+      }
+      auto *doubleTy = llvm::Type::getDoubleTy(ctx);
+      if (doubleVal->getType()->getPrimitiveSizeInBits() < 64) {
+        doubleVal = builder()->CreateFPExt(doubleVal, doubleTy, "interp.f64");
+      } else if (doubleVal->getType()->getPrimitiveSizeInBits() > 64) {
+        doubleVal = builder()->CreateFPTrunc(doubleVal, doubleTy, "interp.f64");
+      }
+      const bool isDouble =
+          prim->getKind() == types::PrimitiveType::Kind::Double;
+      llvm::Value *fmtPtr = makeGlobalCstr(isDouble ? "%.15g" : "%.9g");
+      auto *tmpTy = llvm::ArrayType::get(i8Ty, 128);
+      llvm::AllocaInst *tmpAlloca =
+          createEntryAlloca(tmpTy, "interp.f.tmp");
+      llvm::Value *tmpPtr = builder()->CreateInBoundsGEP(
+          tmpTy, tmpAlloca, {zero32, zero32}, "interp.f.ptr");
+      llvm::Type *ptrTy = llvm::PointerType::getUnqual(ctx);
+      llvm::FunctionCallee snprintfFn = module()->getOrInsertFunction(
+          "snprintf",
+          llvm::FunctionType::get(i32Ty, {ptrTy, i64Ty, ptrTy}, true));
+      llvm::Value *fmtLen = builder()->CreateCall(
+          snprintfFn,
+          {tmpPtr, llvm::ConstantInt::get(i64Ty, 128), fmtPtr, doubleVal},
+          "interp.f.len");
+      llvm::Value *fmtLen64 =
+          builder()->CreateIntCast(fmtLen, i64Ty, true, "interp.f.len64");
+      llvm::Value *zero64 = llvm::ConstantInt::get(i64Ty, 0);
+      llvm::Value *negLen =
+          builder()->CreateICmpSLT(fmtLen64, zero64, "interp.f.neg");
+      fmtLen64 =
+          builder()->CreateSelect(negLen, zero64, fmtLen64, "interp.f.clamp0");
+      llvm::Value *tooBig = builder()->CreateICmpSGT(
+          fmtLen64, llvm::ConstantInt::get(i64Ty, 127), "interp.f.big");
+      fmtLen64 = builder()->CreateSelect(
+          tooBig, llvm::ConstantInt::get(i64Ty, 127), fmtLen64,
+          "interp.f.clamp");
+      pos = builder()->CreateCall(
+          appendBytesFn, {buf, capVal, pos, tmpPtr, fmtLen64}, "interp.pos");
+      break;
+    }
     default:
       error("Unsupported primitive type in string interpolation: " +
             prim->toString());

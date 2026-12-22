@@ -2776,7 +2776,8 @@ ast::FunctionDecl *SemanticAnalyzer::instantiateGenericFunction(
 
 ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
     const std::string &lookupName, ast::FunctionDecl *generic,
-    const std::vector<std::shared_ptr<types::Type>> &argTypes) {
+    const std::vector<std::shared_ptr<types::Type>> &argTypes,
+    const std::vector<std::shared_ptr<types::Type>> &explicitTypeArgs) {
   if (!generic) {
     return nullptr;
   }
@@ -2820,15 +2821,38 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
     return ptr;
   };
 
-  for (auto *tp : templateParams) {
+  if (!explicitTypeArgs.empty() &&
+      explicitTypeArgs.size() != templateParams.size()) {
+    error("Pack function '" + lookupName + "' expects " +
+              std::to_string(templateParams.size()) +
+              " explicit template argument(s), got " +
+              std::to_string(explicitTypeArgs.size()),
+          *generic);
+    return nullptr;
+  }
+  for (size_t ti = 0; ti < templateParams.size(); ++ti) {
+    auto *tp = templateParams[ti];
+    const bool hasExplicit =
+        !explicitTypeArgs.empty() && ti < explicitTypeArgs.size();
     if (tp->isVariadic) {
-      if (argTypes.size() <= packParamIndex || !argTypes[packParamIndex]) {
-        error("Cannot deduce variadic type pack '" + tp->name +
-                  "' from empty argument list",
+      std::shared_ptr<types::Type> packType;
+      if (hasExplicit) {
+        packType = explicitTypeArgs[ti];
+      } else {
+        if (argTypes.size() <= packParamIndex || !argTypes[packParamIndex]) {
+          error("Cannot deduce variadic type pack '" + tp->name +
+                    "' from empty argument list",
+                *generic);
+          return nullptr;
+        }
+        packType = argTypes[packParamIndex];
+      }
+      if (!packType) {
+        error("Cannot deduce variadic type pack '" + tp->name + "'",
               *generic);
         return nullptr;
       }
-      const std::string expected = argTypes[packParamIndex]->toString();
+      const std::string expected = packType->toString();
       for (size_t i = packParamIndex; i < argTypes.size(); ++i) {
         if (!argTypes[i] || argTypes[i]->toString() != expected) {
           error("Variadic pack '" + packParam->name +
@@ -2838,7 +2862,7 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
           return nullptr;
         }
       }
-      ast::Type *inferred = holdInferred(argTypes[packParamIndex]);
+      ast::Type *inferred = holdInferred(packType);
       if (!inferred) {
         error("Cannot deduce variadic type pack '" + tp->name + "'",
               *generic);
@@ -2848,28 +2872,34 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
     } else {
       std::shared_ptr<types::Type> inferredType;
       bool found = false;
-      for (size_t pi = 0; pi < generic->params.size(); ++pi) {
-        auto *param =
-            dynamic_cast<ast::Parameter *>(generic->params[pi].get());
-        if (!param || !param->type) {
-          continue;
-        }
-        auto *paramType = dynamic_cast<ast::Type *>(param->type.get());
-        if (!paramType) {
-          continue;
-        }
-        size_t actualIndex = pi < packParamIndex
-                                 ? pi
-                                 : (argTypes.size() > packParamIndex
-                                        ? packParamIndex
-                                        : argTypes.size());
-        if (actualIndex >= argTypes.size()) {
-          continue;
-        }
-        if (inferTemplateArgumentFromPattern(paramType, argTypes[actualIndex],
-                                             tp->name, inferredType)) {
-          found = true;
-          break;
+      if (hasExplicit) {
+        inferredType = explicitTypeArgs[ti];
+        found = inferredType != nullptr;
+      }
+      if (!found) {
+        for (size_t pi = 0; pi < generic->params.size(); ++pi) {
+          auto *param =
+              dynamic_cast<ast::Parameter *>(generic->params[pi].get());
+          if (!param || !param->type) {
+            continue;
+          }
+          auto *paramType = dynamic_cast<ast::Type *>(param->type.get());
+          if (!paramType) {
+            continue;
+          }
+          size_t actualIndex = pi < packParamIndex
+                                   ? pi
+                                   : (argTypes.size() > packParamIndex
+                                          ? packParamIndex
+                                          : argTypes.size());
+          if (actualIndex >= argTypes.size()) {
+            continue;
+          }
+          if (inferTemplateArgumentFromPattern(paramType, argTypes[actualIndex],
+                                               tp->name, inferredType)) {
+            found = true;
+            break;
+          }
         }
       }
       if (!found || !inferredType) {
@@ -2892,10 +2922,19 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
   const std::string resolvedName = generic->name;
   std::string specializedName = resolvedName + "__pk";
   if (argTypes.empty()) {
-    specializedName += "_0_" +
-                       sanitizeTypeName(packParam->type
-                                            ? packParam->type->toString()
-                                            : std::string("empty"));
+    specializedName += "_0";
+    if (!explicitTypeArgs.empty()) {
+      for (const auto &type : explicitTypeArgs) {
+        specializedName += "_" +
+                           sanitizeTypeName(type ? type->toString()
+                                                 : std::string("unknown"));
+      }
+    } else {
+      specializedName += "_" +
+                         sanitizeTypeName(packParam->type
+                                              ? packParam->type->toString()
+                                              : std::string("empty"));
+    }
   } else {
     for (const auto &type : argTypes) {
       specializedName += "_" +
@@ -2977,13 +3016,47 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
       return true;
     }
     if (auto *fold = dynamic_cast<ast::FoldExpr *>(expr.get())) {
-      auto *packId = dynamic_cast<ast::Identifier *>(fold->expr.get());
-      if (packId && packId->name == packName) {
-        if (packValueNames.empty()) {
-          error("Cannot fold over empty variadic pack '" + packName + "'",
-                *fold);
+      if (fold->foldType == ast::FoldExpr::FoldType::Binary) {
+        auto *packId = dynamic_cast<ast::Identifier *>(fold->expr.get());
+        if (packId && packId->name == packName) {
+          if (!fold->right) {
+            error("Initializer fold expression requires an initial value",
+                  *fold);
+            return false;
+          }
+          auto op = parseFoldOp(fold->op);
+          if (!op) {
+            error("Unsupported fold operator '" + fold->op + "'", *fold);
+            return false;
+          }
+          auto makeBinary = [&](std::unique_ptr<ast::Expression> left,
+                                std::unique_ptr<ast::Expression> right) {
+            return std::make_unique<ast::BinaryExpr>(
+                std::move(left), *op, std::move(right));
+          };
+          if (!rewriteExpr(fold->right)) {
+            return false;
+          }
+          // (init op ... op pack)：左折叠；空 pack 直接得到 init。
+          std::unique_ptr<ast::Expression> acc = std::move(fold->right);
+          for (const auto &valueName : packValueNames) {
+            acc = makeBinary(
+                std::move(acc),
+                std::make_unique<ast::Identifier>(valueName));
+          }
+          expr = std::move(acc);
+          return true;
+        }
+        if (!rewriteExpr(fold->expr)) {
           return false;
         }
+        if (fold->right && !rewriteExpr(fold->right)) {
+          return false;
+        }
+        return true;
+      }
+      auto *packId = dynamic_cast<ast::Identifier *>(fold->expr.get());
+      if (packId && packId->name == packName) {
         auto op = parseFoldOp(fold->op);
         if (!op) {
           error("Unsupported fold operator '" + fold->op + "'", *fold);
@@ -2994,6 +3067,24 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
           return std::make_unique<ast::BinaryExpr>(
               std::move(left), *op, std::move(right));
         };
+        if (packValueNames.empty()) {
+          // 空 pack 的一元折叠：&& 恒等元 true，|| 恒等元 false。
+          if (fold->op == "&&") {
+            expr = std::make_unique<ast::Literal>(
+                ast::Literal::Type::Boolean, "true");
+            return true;
+          }
+          if (fold->op == "||") {
+            expr = std::make_unique<ast::Literal>(
+                ast::Literal::Type::Boolean, "false");
+            return true;
+          }
+          error("Cannot fold over empty variadic pack '" + packName +
+                    "'; use an initializer fold such as (init " + fold->op +
+                    " ... " + fold->op + " pack)",
+                *fold);
+          return false;
+        }
         if (packValueNames.size() == 1) {
           expr = std::make_unique<ast::Identifier>(packValueNames[0]);
           return true;
@@ -3117,6 +3208,13 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
       for (auto &arg : newExpr->args) {
         if (!rewriteExpr(arg)) {
           return false;
+        }
+      }
+      for (auto &group : newExpr->elementArgs) {
+        for (auto &arg : group) {
+          if (!rewriteExpr(arg)) {
+            return false;
+          }
         }
       }
       return true;
@@ -7206,9 +7304,7 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
         case types::PrimitiveType::Kind::Double:
         case types::PrimitiveType::Kind::Fp16:
         case types::PrimitiveType::Kind::Bf16:
-          error("String interpolation does not support floating-point values yet",
-                *arg);
-          return nullptr;
+          continue;
         default:
           break;
         }
@@ -7534,15 +7630,30 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
     // 具名变参参数包函数：按实际实参数量和类型单态化为固定参数函数。
     if (auto resolvedPack = resolvePackFunction(identifier->name);
         resolvedPack.second != nullptr) {
-      if (!identifier->templateArgs.empty()) {
-        error("Explicit template arguments on variadic pack function '" +
-                  identifier->name + "' are not supported yet",
-              *callExpr);
-        return nullptr;
+      std::vector<std::shared_ptr<types::Type>> explicitTypeArgs;
+      for (auto &templateArg : identifier->templateArgs) {
+        auto *typeNode = dynamic_cast<ast::Type *>(templateArg.get());
+        if (!typeNode) {
+          error("Explicit template arguments on variadic pack function '" +
+                    identifier->name + "' must be types",
+                *callExpr);
+          return nullptr;
+        }
+        auto explicitType = analyzeType(typeNode);
+        if (!explicitType) {
+          error("Invalid explicit template argument for variadic pack "
+                "function '" +
+                    identifier->name + "'",
+                *callExpr);
+          return nullptr;
+        }
+        explicitTypeArgs.push_back(explicitType);
       }
       if (auto *specialized = specializePackFunction(
-              resolvedPack.first, resolvedPack.second, argTypes)) {
+              resolvedPack.first, resolvedPack.second, argTypes,
+              explicitTypeArgs)) {
         identifier->name = specialized->name;
+        identifier->templateArgs.clear();
       } else {
         return nullptr;
       }

@@ -1,4 +1,6 @@
 #include "LLVMIRGenerator.h"
+#include <cstdarg>
+#include <cstdio>
 #include <iostream>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
@@ -22,6 +24,19 @@
 #endif
 
 namespace c_hat::llvm_codegen {
+
+namespace {
+// JIT 进程内可能没有导出 UCRT 的 snprintf 符号（Windows 下常为内联
+// 转发到 __stdio_common_vsnprintf_s），这里提供同 ABI 的可变参包装，
+// 让生成的代码通过显式注册的绝对符号调用。
+int cHatJitSnprintf(char *buffer, size_t size, const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  int result = std::vsnprintf(buffer, size, format, args);
+  va_end(args);
+  return result;
+}
+} // namespace
 
 struct LLVMIRGenerator::JITState {
   std::unique_ptr<llvm::orc::LLJIT> jit;
@@ -61,6 +76,11 @@ LLVMIRGenerator::LLVMIRGenerator(const std::string &moduleName)
 
   // 创建 JIT
   jit = std::make_unique<JITState>();
+  addExternalSymbol(
+      "snprintf",
+      reinterpret_cast<void *>(
+          static_cast<int (*)(char *, size_t, const char *, ...)>(
+              &cHatJitSnprintf)));
 }
 
 LLVMIRGenerator::~LLVMIRGenerator() = default;

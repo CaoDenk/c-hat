@@ -47,6 +47,10 @@ private:
 
   // 匹配并消费指定类型的词法单元
   bool match(lexer::TokenType type);
+  // 解析折叠初始化表达式时：若当前二元运算符后跟 `...`，不消费该运算符，
+  // 留给外层二元折叠语法处理。
+  bool matchExpressionOperator(lexer::TokenType type);
+  bool stopBeforeFoldEllipsis_ = false;
 
   // 期望并消费指定类型的词法单元
   void expect(lexer::TokenType type, const std::string &message);

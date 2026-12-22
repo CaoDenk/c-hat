@@ -5074,16 +5074,85 @@ TEST_CASE("Integration: string interpolation byte slice",
       stdlibDir) == 42);
 }
 
-TEST_CASE("Integration: string interpolation rejects unsupported float",
+TEST_CASE("Integration: string interpolation float and double",
           "[integration][string][interpolation]") {
   const std::string stdlibDir =
       std::string(C_HAT_SOURCE_DIR) + "/stdlib";
   REQUIRE(compileAndRunWithModules(
+      "import std.string;\n"
       "func main() -> int {\n"
-      "    var s = $\"{1.5}\";\n"
-      "    return 0;\n"
+      "    float f = 1.5;\n"
+      "    double d = 2.25;\n"
+      "    if (!equal($\"f={f} d={d}\", \"f=1.5 d=2.25\")) { return 1; }\n"
+      "    double whole = 2.0;\n"
+      "    if (!equal($\"w={whole}\", \"w=2\")) { return 2; }\n"
+      "    float neg = -0.5;\n"
+      "    if (!equal($\"n={neg}\", \"n=-0.5\")) { return 3; }\n"
+      "    if (!equal($\"calc={1.5 + 2.0}\", \"calc=3.5\")) { return 4; }\n"
+      "    return 42;\n"
       "}\n",
-      stdlibDir) == -2);
+      stdlibDir) == 42);
+}
+
+TEST_CASE("Integration: variadic pack initializer fold and explicit args",
+          "[integration][generics][fold][expansion]") {
+  REQUIRE(compileAndRun(
+      "func sum_init(int... xs) -> int {\n"
+      "    return (100 + ... + xs);\n"
+      "}\n"
+      "func sub_init(int... xs) -> int {\n"
+      "    return (10 - ... - xs);\n"
+      "}\n"
+      "func all_true(bool... flags) -> bool {\n"
+      "    return (flags && ...);\n"
+      "}\n"
+      "func any_true(bool... flags) -> bool {\n"
+      "    return (flags || ...);\n"
+      "}\n"
+      "func add_all<T...>(T... values) -> T {\n"
+      "    return (0 + ... + values);\n"
+      "}\n"
+      "func sum_generic<T...>(T... values) -> T {\n"
+      "    return (values + ...);\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (sum_init(1, 2, 3) != 106) { return 1; }\n"
+      "    if (sum_init() != 100) { return 2; }\n"
+      "    if (sub_init(3, 2) != 5) { return 3; }\n"
+      "    if (!all_true()) { return 4; }\n"
+      "    if (any_true()) { return 5; }\n"
+      "    int z = add_all<int>();\n"
+      "    if (z != 0) { return 6; }\n"
+      "    int s = add_all<int>(1, 2, 3);\n"
+      "    if (s != 6) { return 7; }\n"
+      "    if (sum_generic<int>(1, 2, 3) != 6) { return 8; }\n"
+      "    double d = sum_generic<double>(1.5, 2.25);\n"
+      "    if (d < 3.74 || d > 3.76) { return 9; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 显式模板实参必须与实参类型一致。
+  REQUIRE(compileAndRun(
+      "func sum_generic<T...>(T... values) -> T {\n"
+      "    return (values + ...);\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    double d = sum_generic<int>(1, 2.0);\n"
+      "    return 0;\n"
+      "}\n") == -2);
+  // 显式模板实参数量必须匹配。
+  REQUIRE(compileAndRun(
+      "func sum_generic<T...>(T... values) -> T {\n"
+      "    return (values + ...);\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    int d = sum_generic<int, int>(1, 2);\n"
+      "    return 0;\n"
+      "}\n") == -2);
+  // 无初始值的空 pack 折叠仅允许 &&/||。
+  REQUIRE(compileAndRun(
+      "func product(int... xs) -> int { return (xs * ...); }\n"
+      "func main() -> int { return product(); }\n") == -2);
 }
 
 TEST_CASE("Integration: variadic pack fold and expansion",

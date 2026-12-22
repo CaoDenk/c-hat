@@ -78,6 +78,23 @@ bool Parser::match(lexer::TokenType type) {
   return false;
 }
 
+bool Parser::matchExpressionOperator(lexer::TokenType type) {
+  if (!check(type)) {
+    return false;
+  }
+  if (stopBeforeFoldEllipsis_) {
+    ParserState state = saveState();
+    advance();
+    bool followedByEllipsis = check(lexer::TokenType::Ellipsis);
+    restoreState(state);
+    if (followedByEllipsis) {
+      return false;
+    }
+  }
+  advance();
+  return true;
+}
+
 // 期望并消费指定类型的词法单元
 void Parser::expect(lexer::TokenType type, const std::string &message) {
   if (!match(type)) {
@@ -2435,7 +2452,7 @@ std::unique_ptr<ast::Expression> Parser::parseConditionalExpr() {
 std::unique_ptr<ast::Expression> Parser::parseLogicalOrExpr() {
   auto left = parseLogicalAndExpr();
 
-  while (match(lexer::TokenType::LogicOr)) {
+  while (matchExpressionOperator(lexer::TokenType::LogicOr)) {
     auto op = ast::BinaryExpr::Op::LogicOr;
     auto right = parseLogicalAndExpr();
     left = std::make_unique<ast::BinaryExpr>(std::move(left), op,
@@ -2449,7 +2466,7 @@ std::unique_ptr<ast::Expression> Parser::parseLogicalOrExpr() {
 std::unique_ptr<ast::Expression> Parser::parseLogicalAndExpr() {
   auto left = parseInclusiveOrExpr();
 
-  while (match(lexer::TokenType::LogicAnd)) {
+  while (matchExpressionOperator(lexer::TokenType::LogicAnd)) {
     auto op = ast::BinaryExpr::Op::LogicAnd;
     auto right = parseInclusiveOrExpr();
     left = std::make_unique<ast::BinaryExpr>(std::move(left), op,
@@ -2463,7 +2480,7 @@ std::unique_ptr<ast::Expression> Parser::parseLogicalAndExpr() {
 std::unique_ptr<ast::Expression> Parser::parseInclusiveOrExpr() {
   auto left = parseExclusiveOrExpr();
 
-  while (match(lexer::TokenType::Or)) {
+  while (matchExpressionOperator(lexer::TokenType::Or)) {
     auto op = ast::BinaryExpr::Op::Or;
     auto right = parseExclusiveOrExpr();
     left = std::make_unique<ast::BinaryExpr>(std::move(left), op,
@@ -2477,7 +2494,7 @@ std::unique_ptr<ast::Expression> Parser::parseInclusiveOrExpr() {
 std::unique_ptr<ast::Expression> Parser::parseExclusiveOrExpr() {
   auto left = parseAndExpr();
 
-  while (match(lexer::TokenType::Xor)) {
+  while (matchExpressionOperator(lexer::TokenType::Xor)) {
     auto op = ast::BinaryExpr::Op::Xor;
     auto right = parseAndExpr();
     left = std::make_unique<ast::BinaryExpr>(std::move(left), op,
@@ -2491,7 +2508,7 @@ std::unique_ptr<ast::Expression> Parser::parseExclusiveOrExpr() {
 std::unique_ptr<ast::Expression> Parser::parseAndExpr() {
   auto left = parseEqualityExpr();
 
-  while (match(lexer::TokenType::And)) {
+  while (matchExpressionOperator(lexer::TokenType::And)) {
     auto op = ast::BinaryExpr::Op::And;
     auto right = parseEqualityExpr();
     left = std::make_unique<ast::BinaryExpr>(std::move(left), op,
@@ -2507,9 +2524,9 @@ std::unique_ptr<ast::Expression> Parser::parseEqualityExpr() {
 
   while (true) {
     ast::BinaryExpr::Op op;
-    if (match(lexer::TokenType::Eq)) {
+    if (matchExpressionOperator(lexer::TokenType::Eq)) {
       op = ast::BinaryExpr::Op::Eq;
-    } else if (match(lexer::TokenType::Ne)) {
+    } else if (matchExpressionOperator(lexer::TokenType::Ne)) {
       op = ast::BinaryExpr::Op::Ne;
     } else {
       break;
@@ -2613,13 +2630,13 @@ std::unique_ptr<ast::Expression> Parser::parseRelationalExpr() {
     }
 
     ast::BinaryExpr::Op op;
-    if (match(lexer::TokenType::Lt)) {
+    if (matchExpressionOperator(lexer::TokenType::Lt)) {
       op = ast::BinaryExpr::Op::Lt;
-    } else if (match(lexer::TokenType::Le)) {
+    } else if (matchExpressionOperator(lexer::TokenType::Le)) {
       op = ast::BinaryExpr::Op::Le;
-    } else if (match(lexer::TokenType::Gt)) {
+    } else if (matchExpressionOperator(lexer::TokenType::Gt)) {
       op = ast::BinaryExpr::Op::Gt;
-    } else if (match(lexer::TokenType::Ge)) {
+    } else if (matchExpressionOperator(lexer::TokenType::Ge)) {
       op = ast::BinaryExpr::Op::Ge;
     } else {
       break;
@@ -2639,9 +2656,9 @@ std::unique_ptr<ast::Expression> Parser::parseShiftExpr() {
 
   while (true) {
     ast::BinaryExpr::Op op;
-    if (match(lexer::TokenType::Shl)) {
+    if (matchExpressionOperator(lexer::TokenType::Shl)) {
       op = ast::BinaryExpr::Op::Shl;
-    } else if (match(lexer::TokenType::Shr)) {
+    } else if (matchExpressionOperator(lexer::TokenType::Shr)) {
       op = ast::BinaryExpr::Op::Shr;
     } else {
       break;
@@ -2661,9 +2678,9 @@ std::unique_ptr<ast::Expression> Parser::parseAdditiveExpr() {
 
   while (true) {
     ast::BinaryExpr::Op op;
-    if (match(lexer::TokenType::Plus)) {
+    if (matchExpressionOperator(lexer::TokenType::Plus)) {
       op = ast::BinaryExpr::Op::Add;
-    } else if (match(lexer::TokenType::Minus)) {
+    } else if (matchExpressionOperator(lexer::TokenType::Minus)) {
       op = ast::BinaryExpr::Op::Sub;
     } else {
       break;
@@ -2683,11 +2700,11 @@ std::unique_ptr<ast::Expression> Parser::parseMultiplicativeExpr() {
 
   while (true) {
     ast::BinaryExpr::Op op;
-    if (match(lexer::TokenType::Multiply)) {
+    if (matchExpressionOperator(lexer::TokenType::Multiply)) {
       op = ast::BinaryExpr::Op::Mul;
-    } else if (match(lexer::TokenType::Divide)) {
+    } else if (matchExpressionOperator(lexer::TokenType::Divide)) {
       op = ast::BinaryExpr::Op::Div;
-    } else if (match(lexer::TokenType::Modulus)) {
+    } else if (matchExpressionOperator(lexer::TokenType::Modulus)) {
       op = ast::BinaryExpr::Op::Mod;
     } else {
       break;
@@ -3350,6 +3367,42 @@ std::unique_ptr<ast::Expression> Parser::parseTupleOrGrouping() {
     } else {
       restoreState(foldState);
     }
+  }
+
+  // 检测二折叠表达式: (init op ... op pack)
+  // 先暂停在“运算符后紧跟 ...”处，解析出左侧 init；若不是二折叠则回退按元组/分组解析。
+  {
+    ParserState initState = saveState();
+    bool previousStop = stopBeforeFoldEllipsis_;
+    stopBeforeFoldEllipsis_ = true;
+    std::unique_ptr<ast::Expression> initExpr;
+    bool parsedInit = false;
+    try {
+      initExpr = parseExpression();
+      parsedInit = initExpr != nullptr;
+    } catch (...) {
+      parsedInit = false;
+    }
+    stopBeforeFoldEllipsis_ = previousStop;
+    if (parsedInit) {
+      ParserState afterInit = saveState();
+      std::string leftOp = consumeFoldOperator();
+      if (!leftOp.empty() && match(lexer::TokenType::Ellipsis)) {
+        std::string rightOp = consumeFoldOperator();
+        if (rightOp.empty() || rightOp != leftOp) {
+          error("Expected matching fold operator after '...'");
+          return nullptr;
+        }
+        auto packExpr = parseExpression();
+        expect(lexer::TokenType::RParen,
+               "Expected ')' after binary fold expression");
+        return std::make_unique<ast::FoldExpr>(
+            ast::FoldExpr::FoldType::Binary, std::move(packExpr), leftOp,
+            std::move(initExpr));
+      }
+      restoreState(afterInit);
+    }
+    restoreState(initState);
   }
 
   std::vector<std::unique_ptr<ast::Expression>> elements;
