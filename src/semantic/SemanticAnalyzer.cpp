@@ -8602,13 +8602,25 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
     return nullptr;
   }
 
-  // 如果对象是指针类型，自动解引用
+  // 如果对象是指针/引用/只读包装，自动解引用到实际对象类型。
   bool wasPointer = objectType->isPointer();
-  if (objectType->isPointer()) {
-    auto ptrType = std::dynamic_pointer_cast<types::PointerType>(objectType);
-    if (ptrType) {
-      objectType = ptrType->getPointeeType();
+  while (objectType &&
+         (objectType->isPointer() || objectType->isReference() ||
+          objectType->isReadonly())) {
+    if (objectType->isPointer()) {
+      auto ptrType = std::dynamic_pointer_cast<types::PointerType>(objectType);
+      objectType = ptrType ? ptrType->getPointeeType() : nullptr;
+    } else if (objectType->isReference()) {
+      auto refType =
+          std::dynamic_pointer_cast<types::ReferenceType>(objectType);
+      objectType = refType ? refType->getBaseType() : nullptr;
+    } else {
+      objectType = objectType->getBaseType();
     }
+  }
+  if (!objectType) {
+    error("Invalid object type in member expression", *memberExpr);
+    return nullptr;
   }
 
   // 检查是否是数组类型

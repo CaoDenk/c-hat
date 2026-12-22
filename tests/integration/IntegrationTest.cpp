@@ -2575,6 +2575,43 @@ TEST_CASE("Integration: nested slice literals", "[integration][array]") {
       "}\n") == -2);
 }
 
+TEST_CASE("Integration: member access on subscript elements",
+          "[integration][array][member]") {
+  REQUIRE(compileAndRun(
+      "struct P { int x; }\n"
+      "func read(P& r) -> int { return r.x; }\n"
+      "func main() -> int {\n"
+      "    P[2] ps = [P(9), P(10)];\n"
+      "    if (ps[1].x != 10) { return 1; }\n"
+      "    ps[0].x = 7;\n"
+      "    if (ps[0].x != 7) { return 2; }\n"
+      "    if (read(ps[1]) != 10) { return 3; }\n"
+      "    P[] sp = new P[2]{};\n"
+      "    sp[1].x = 11;\n"
+      "    if (sp[1].x != 11) { return 4; }\n"
+      "    P[2][2] grid = [[P(1), P(2)], [P(3), P(4)]];\n"
+      "    grid[1][0].x = 13;\n"
+      "    if (grid[1][0].x != 13) { return 5; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class C {\n"
+      "    int x;\n"
+      "    C(int v) { x = v; }\n"
+      "    func value() -> int { return x; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    late C[2] arr;\n"
+      "    arr = [C(9), C(10)];\n"
+      "    if (arr[1].x != 10) { return 1; }\n"
+      "    arr[0].x = 7;\n"
+      "    if (arr[0].x != 7) { return 2; }\n"
+      "    if (arr[0].value() != 7) { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: named tuple field access", "[integration][tuple]") {
   REQUIRE(compileAndRun(
       "func sum((int a, int b) p) -> int {\n"
