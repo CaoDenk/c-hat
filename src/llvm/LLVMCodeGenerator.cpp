@@ -494,10 +494,32 @@ void LLVMCodeGenerator::collectInterfaceInfo(ast::Program &program) {
         }
         for (const auto &baseName : it->second->baseInterfaces) {
           addInterfaceMethods(baseName, visiting);
+          auto baseMethodsIt = interfaceMethodParamTypes_.find(baseName);
+          if (baseMethodsIt != interfaceMethodParamTypes_.end()) {
+            auto &currentMethods = interfaceMethodParamTypes_[interfaceName];
+            for (const auto &[methodName, methodParams] :
+                 baseMethodsIt->second) {
+              currentMethods.emplace(methodName, methodParams);
+            }
+          }
         }
         for (auto &member : it->second->members) {
           if (auto *funcDecl =
                   dynamic_cast<ast::FunctionDecl *>(member.get())) {
+            std::vector<std::shared_ptr<types::Type>> paramTypes;
+            if (semanticModel_) {
+              for (auto &paramNode : funcDecl->params) {
+                if (auto *param = dynamic_cast<ast::Parameter *>(
+                        paramNode.get())) {
+                  paramTypes.push_back(
+                      semanticModel_->getTypeNodeType(param->type.get()));
+                } else {
+                  paramTypes.push_back(nullptr);
+                }
+              }
+            }
+            interfaceMethodParamTypes_[interfaceName][funcDecl->name] =
+                std::move(paramTypes);
             if (interfaceMethodSlots_.count(funcDecl->name) == 0) {
               interfaceMethodSlots_[funcDecl->name] =
                   static_cast<unsigned>(interfaceMethods_.size());
@@ -6553,6 +6575,17 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
       }
     }
 
+    std::vector<std::shared_ptr<types::Type>> *interfaceParamTypes = nullptr;
+    if (!methodSigFn && interfaceNames_.count(className) > 0) {
+      auto ifaceIt = interfaceMethodParamTypes_.find(className);
+      if (ifaceIt != interfaceMethodParamTypes_.end()) {
+        auto methodIt = ifaceIt->second.find(member->member);
+        if (methodIt != ifaceIt->second.end()) {
+          interfaceParamTypes = &methodIt->second;
+        }
+      }
+    }
+
     // 方法第一个参数是 this；把对象统一成指向结构体的指针。
     llvm::Value *thisPtr = object;
     if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(object)) {
@@ -6572,13 +6605,20 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
     std::vector<llvm::Value *> args;
     args.push_back(thisPtr);
     for (auto &arg : callExpr->args) {
+      size_t argIndex = args.size() - 1;
       llvm::Value *argValue = nullptr;
       if (methodSigFn && methodSigFn->getFunctionType() &&
-          methodArgOffset + (args.size() - 1) <
+          methodArgOffset + argIndex <
               methodSigFn->getFunctionType()->getNumParams()) {
         llvm::Type *paramTy = methodSigFn->getFunctionType()->getParamType(
-            methodArgOffset + (args.size() - 1));
+            methodArgOffset + argIndex);
         argValue = tryBuildByValueClassArg(arg, paramTy);
+      } else if (interfaceParamTypes &&
+                 argIndex < interfaceParamTypes->size()) {
+        if (auto paramType = (*interfaceParamTypes)[argIndex]) {
+          llvm::Type *paramTy = lowerSemanticType(paramType);
+          argValue = tryBuildByValueClassArg(arg, paramTy);
+        }
       }
       if (!argValue) {
         argValue = generateExpression(std::move(arg));

@@ -1891,6 +1891,57 @@ TEST_CASE("Integration: by-value class parameter copy/move and destructor",
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: by-value class parameter through virtual and interface dispatch",
+          "[integration][interface][virtual][parameter][copy][move][raii]") {
+  REQUIRE(compileAndRun(
+      "var copies = 0;\n"
+      "var moves = 0;\n"
+      "var closed = 0;\n"
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "    public C(C& other) { copies = copies + 1; v = other.v + 10; }\n"
+      "    public C(C~ other) { moves = moves + 1; v = other.v + 20; other.v = 0; }\n"
+      "    public ~C() { closed = closed + 1; }\n"
+      "}\n"
+      "interface BaseI { func take(C c) -> int; }\n"
+      "interface I : BaseI { func extra() -> int; }\n"
+      "class Impl : I {\n"
+      "    public int off;\n"
+      "    public Impl(int o) { off = o; }\n"
+      "    public func take(C c) -> int { return off + c.v; }\n"
+      "    public func extra() -> int { return 1; }\n"
+      "}\n"
+      "class Base {\n"
+      "    public int off;\n"
+      "    public Base(int o) { off = o; }\n"
+      "    public virtual func take(C c) -> int { return off + c.v; }\n"
+      "}\n"
+      "class Derived : Base {\n"
+      "    public Derived(int o) : base(o) {}\n"
+      "    public override func take(C c) -> int { return off + c.v + 1000; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        C a = C(5);\n"
+      "        I^ i = new Impl(10);\n"
+      "        if (i->take(a) != 25) { return 1; }\n"
+      "        if (copies != 1) { return 2; }\n"
+      "        Base^ b = new Derived(20);\n"
+      "        if (b->take(a) != 1035) { return 3; }\n"
+      "        if (copies != 2) { return 4; }\n"
+      "        C tmp = C(1);\n"
+      "        if (i->take(tmp~) != 31) { return 5; }\n"
+      "        if (moves != 1) { return 6; }\n"
+      "        I val = new Impl(10);\n"
+      "        if (val.take(a) != 25) { return 7; }\n"
+      "        if (copies != 3) { return 8; }\n"
+      "    }\n"
+      "    if (closed != 5) { return 9; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: NRVO and copy elision",
           "[integration][rvo][copy][move][ctor]") {
   // NRVO：返回局部对象时直接构造在 sret 返回槽中，调用方的接收变量

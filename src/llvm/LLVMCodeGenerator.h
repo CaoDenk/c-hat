@@ -479,6 +479,14 @@ private:
   std::unordered_set<std::string> interfaceNames_;
   std::unordered_map<std::string, unsigned> interfaceMethodSlots_;
   std::vector<std::string> interfaceMethods_;
+  // 接口方法参数类型（含继承接口的方法），供 codegen 在动态派发调用点
+  // 获取按值 class 形参的 LLVM 类型以执行拷贝/移动构造。
+  // 注意：接口 AST 在类型布局阶段会被释放，这里保存语义类型副本。
+  std::unordered_map<
+      std::string,
+      std::unordered_map<std::string,
+                         std::vector<std::shared_ptr<types::Type>>>>
+      interfaceMethodParamTypes_;
   unsigned interfaceBaseSlot_ = 0;
   std::unordered_map<std::string, std::unordered_set<std::string>>
       classDeclaredMethods_;
