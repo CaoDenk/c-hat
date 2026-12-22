@@ -2541,6 +2541,27 @@ TEST_CASE("Integration: nested slice literals", "[integration][array]") {
       "    return 42;\n"
       "}\n") == 42);
 
+  // 赋值与调用实参上下文中的嵌套切片字面量：借助目标/形参类型确定切片类型。
+  REQUIRE(compileAndRun(
+      "func sum2d(int[][] m) -> int {\n"
+      "    return m[0][0] + m[1][1];\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    int[][] s = [[1, 2], [3, 4]];\n"
+      "    s = [[5, 6], [7, 8]];\n"
+      "    if (s.len != 2 || s[0][0] != 5 || s[1][1] != 8) { return 1; }\n"
+      "    int[] flat = [1, 2];\n"
+      "    flat = [7];\n"
+      "    if (flat.len != 1 || flat[0] != 7) { return 2; }\n"
+      "    if (sum2d([[10, 20], [30, 40]]) != 50) { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 切片字面量底层数据在当前栈帧，返回它会产生悬垂切片，必须拒绝。
+  REQUIRE(compileAndRun(
+      "func bad() -> int[] { return [1, 2]; }\n"
+      "func main() -> int { return 0; }\n") == -2);
+
   // 固定二维数组维度不一致、切片字面量元素类型不匹配均报错。
   REQUIRE(compileAndRun(
       "func main() -> int {\n"

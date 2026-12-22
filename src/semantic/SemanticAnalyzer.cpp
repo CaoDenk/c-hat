@@ -4474,6 +4474,11 @@ bool SemanticAnalyzer::referencesLocalStackStorage(
     return false;
   }
   if (auto *arrayInit = dynamic_cast<const ast::ArrayInitExpr *>(expr)) {
+    if (auto initType = model_.getExpressionType(arrayInit);
+        initType && initType->isSlice()) {
+      // 切片字面量的数据区构造在当前栈帧中，视作局部栈视图。
+      return true;
+    }
     if (arrayInit->isRepeat()) {
       return referencesLocalStackStorage(arrayInit->repeatValue.get());
     }
@@ -4526,7 +4531,20 @@ bool SemanticAnalyzer::referencesLocalStackStorage(
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeReturnStmt(ast::ReturnStmt *returnStmt) {
   if (returnStmt->expr) {
-    auto returnType = analyzeExpression(returnStmt->expr.get());
+    std::shared_ptr<types::Type> returnType;
+    if (auto *arrayInit =
+            dynamic_cast<ast::ArrayInitExpr *>(returnStmt->expr.get());
+        arrayInit && currentFunctionReturnType_ &&
+        (currentFunctionReturnType_->isSlice() ||
+         currentFunctionReturnType_->isArray())) {
+      returnType =
+          analyzeArrayInitExpr(arrayInit, currentFunctionReturnType_);
+      if (returnType) {
+        model_.setExpressionType(arrayInit, returnType);
+      }
+    } else {
+      returnType = analyzeExpression(returnStmt->expr.get());
+    }
     if (currentFunctionReturnType_ && returnType &&
         !isTypeCompatible(currentFunctionReturnType_, returnType)) {
       error("Return type mismatch", *returnStmt);
@@ -6795,8 +6813,34 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
       leftType = analyzeExpression(binaryExpr->left.get());
     }
 
-    // 分析右操作数（赋值值）
-    auto rightType = analyzeExpression(binaryExpr->right.get());
+    // 分析右操作数（赋值值）。数组/切片字面量借助左值类型获得期望类型，
+    // 从而支持 s = [[1, 2], [3, 4]] 这类嵌套字面量赋值。
+    std::shared_ptr<types::Type> rightType;
+    if (auto *arrayInit =
+            dynamic_cast<ast::ArrayInitExpr *>(binaryExpr->right.get())) {
+      auto unwrappedLeft = leftType;
+      while (unwrappedLeft &&
+             (unwrappedLeft->isReference() || unwrappedLeft->isReadonly())) {
+        if (unwrappedLeft->isReference()) {
+          auto ref = std::dynamic_pointer_cast<types::ReferenceType>(
+              unwrappedLeft);
+          unwrappedLeft = ref ? ref->getBaseType() : nullptr;
+        } else {
+          unwrappedLeft = unwrappedLeft->getBaseType();
+        }
+      }
+      if (unwrappedLeft &&
+          (unwrappedLeft->isSlice() || unwrappedLeft->isArray())) {
+        rightType = analyzeArrayInitExpr(arrayInit, unwrappedLeft);
+        if (rightType) {
+          model_.setExpressionType(arrayInit, rightType);
+        }
+      } else {
+        rightType = analyzeExpression(binaryExpr->right.get());
+      }
+    } else {
+      rightType = analyzeExpression(binaryExpr->right.get());
+    }
 
     // 检查是否是 let 变量的重新赋值
     if (auto *identifier =
@@ -7666,7 +7710,9 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
   // 分析参数类型。等待 out 解析的 &late 参数先不触发读取检查。
   std::vector<std::shared_ptr<types::Type>> argTypes;
   std::vector<bool> uninitializedRefArgs;
-  for (auto &arg : callExpr->args) {
+  for (size_t argIndex = 0; argIndex < callExpr->args.size();
+       ++argIndex) {
+    auto &arg = callExpr->args[argIndex];
     if (auto *unary = dynamic_cast<ast::UnaryExpr *>(arg.get());
         unary && unary->op == ast::UnaryExpr::Op::Ref) {
       if (auto *ident =
@@ -7685,7 +7731,46 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
         }
       }
     }
-    auto argType = analyzeExpression(arg.get());
+    auto argType = std::shared_ptr<types::Type>{};
+    if (auto *arrayInit = dynamic_cast<ast::ArrayInitExpr *>(arg.get())) {
+      std::shared_ptr<types::Type> expectedArgType;
+      if (auto *calleeIdent =
+              dynamic_cast<ast::Identifier *>(callExpr->callee.get())) {
+        auto candidates =
+            symbolTable.lookupFunctionSymbols(calleeIdent->name);
+        if (candidates.size() == 1 && candidates[0] &&
+            candidates[0]->getType()) {
+          const auto &paramTypes =
+              candidates[0]->getType()->getParameterTypes();
+          if (argIndex < paramTypes.size()) {
+            auto candidate = paramTypes[argIndex];
+            while (candidate &&
+                   (candidate->isReference() || candidate->isReadonly())) {
+              if (candidate->isReference()) {
+                auto ref = std::dynamic_pointer_cast<types::ReferenceType>(
+                    candidate);
+                candidate = ref ? ref->getBaseType() : nullptr;
+              } else {
+                candidate = candidate->getBaseType();
+              }
+            }
+            if (candidate &&
+                (candidate->isSlice() || candidate->isArray())) {
+              expectedArgType = candidate;
+            }
+          }
+        }
+      }
+      if (expectedArgType) {
+        argType = analyzeArrayInitExpr(arrayInit, expectedArgType);
+        if (argType) {
+          model_.setExpressionType(arrayInit, argType);
+        }
+      }
+    }
+    if (!argType) {
+      argType = analyzeExpression(arg.get());
+    }
     if (!argType) {
       error("Invalid argument type", *arg);
       return nullptr;

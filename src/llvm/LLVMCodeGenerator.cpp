@@ -8735,6 +8735,48 @@ llvm::Value *LLVMCodeGenerator::buildSliceLiteralValue(
 // 生成数组初始化表达式
 llvm::Value *LLVMCodeGenerator::generateArrayInitExpr(
     std::unique_ptr<ast::ArrayInitExpr> arrayInitExpr) {
+  // 带期望切片类型的数组字面量（变量初始化之外：赋值、调用实参等）：
+  // 构造切片视图 alloca，嵌套维度由 buildSliceLiteralValue 递归完成。
+  if (semanticModel_) {
+    auto semanticType = getExpressionSemanticType(arrayInitExpr.get());
+    if (semanticType) {
+      while (semanticType &&
+             (semanticType->isReference() || semanticType->isReadonly())) {
+        if (semanticType->isReference()) {
+          auto ref =
+              std::dynamic_pointer_cast<types::ReferenceType>(semanticType);
+          semanticType = ref ? ref->getBaseType() : nullptr;
+        } else {
+          semanticType = semanticType->getBaseType();
+        }
+      }
+      if (semanticType && semanticType->isSlice()) {
+        auto sliceSemantic =
+            std::dynamic_pointer_cast<types::SliceType>(semanticType);
+        if (sliceSemantic) {
+          llvm::Type *elementType =
+              lowerSemanticType(sliceSemantic->getElementType());
+          if (!elementType) {
+            error("Invalid slice element type in array literal",
+                  arrayInitExpr.get());
+            return nullptr;
+          }
+          llvm::StructType *sliceStruct =
+              llvm::cast<llvm::StructType>(getOrCreateSliceType(elementType));
+          llvm::Value *sliceValue = buildSliceLiteralValue(
+              sliceStruct, elementType, arrayInitExpr.get());
+          if (!sliceValue) {
+            return nullptr;
+          }
+          llvm::AllocaInst *sliceAlloca =
+              createEntryAlloca(sliceStruct, "slice.literal");
+          builder()->CreateStore(sliceValue, sliceAlloca);
+          return sliceAlloca;
+        }
+      }
+    }
+  }
+
   // 重复数组初始化 [value; N]
   if (arrayInitExpr->isRepeat()) {
     auto *countLiteral =
