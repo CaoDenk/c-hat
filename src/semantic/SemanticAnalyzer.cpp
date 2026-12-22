@@ -8900,6 +8900,24 @@ SemanticAnalyzer::analyzeCastExpr(ast::CastExpr *castExpr) {
     return targetType;
   }
 
+  // 标量数值转换：整数/浮点/char/bool 之间允许显式 `as` 转换。
+  auto srcPrim = std::dynamic_pointer_cast<types::PrimitiveType>(operandType);
+  auto dstPrim = std::dynamic_pointer_cast<types::PrimitiveType>(targetType);
+  auto isCastScalar = [](const std::shared_ptr<types::PrimitiveType> &p) {
+    if (!p) {
+      return false;
+    }
+    if (isNumericType(p)) {
+      return true;
+    }
+    auto kind = p->getKind();
+    return kind == types::PrimitiveType::Kind::Bool ||
+           kind == types::PrimitiveType::Kind::Char;
+  };
+  if (srcPrim && dstPrim && isCastScalar(srcPrim) && isCastScalar(dstPrim)) {
+    return targetType;
+  }
+
   // literalview -> byte![] / byte!^：把 C 字符串视图显式转成带长度的切片
   // 或裸字节指针。
   if (operandType->isLiteralView()) {

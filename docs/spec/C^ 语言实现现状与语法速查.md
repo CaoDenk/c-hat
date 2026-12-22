@@ -410,7 +410,7 @@ extern "C" {
 - 虚析构已支持；接口类型已支持模块前缀、限定形式、默认实现和接口值。
 - 派生类构造函数支持 `: base(...)`（当前支持 0 或 1 个参数）；基类字段会展开到派生类布局中。
 - `static` 字段初始化目前只支持字面量；静态方法不能访问实例成员（语义层会检查）。
-- 栈上 class 值、`late` 对象、固定数组元素已支持自动析构；defer/析构统一 LIFO；`new T[n]` 元素析构仍未实现。
+- 栈上 class 值、`late` 对象、固定数组元素已支持自动析构；defer/析构统一 LIFO；`new T[n]` 的元素由 `delete[]` 逐元素析构，切片视图本身不自动释放底层数组（需显式 `delete[]`）。
 - 多继承、跨模块接口值 ABI、属性与继承的复杂交互仍不完整。
 
 ### 异常实现限制（v1）
@@ -444,7 +444,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 112 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片（含运行时长度 `new T[n]`、`new C[n](args)` 构造/拷贝/移动与 `delete[]` 析构）、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数与赋值运算符、右值临时移动/拷贝赋值及临时析构、`new C(a)` 堆拷贝/移动构造、按值 class 形参拷贝/移动构造与参数析构（含虚方法/接口派发）、NRVO/URVO 拷贝消除与异常清理路径、泛型按形参模式推导与隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`、泛型单态化后的 `@T.name`/`@T.is_*` 折叠与 `field.type.name`/`field.type.is_slice`/`field.type.is_enum`/枚举成员 `f.value`）、具名变参 pack 的 Fold/Expansion（左/右折叠、调用实参展开、泛型同质类型 pack 推导与错误诊断）、`std.serde` 静态反射 JSON 序列化/反序列化（嵌套结构体、`[Skip]`、未知字段、数组字段含结构体数组与嵌套数组、特性参数反射与 `[JsonField(...)]` 自定义键名、double/float 字段与数组、枚举字段与枚举数组、严格模式与缺失字段诊断、转义与 Unicode 解码、错误状态），共 384 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 113 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片（含运行时长度 `new T[n]`、`new C[n](args)` 构造/拷贝/移动与 `delete[]` 析构）、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换（含数值标量转换）、拷贝/移动构造函数与赋值运算符、右值临时移动/拷贝赋值及临时析构、`new C(a)` 堆拷贝/移动构造、按值 class 形参拷贝/移动构造与参数析构（含虚方法/接口派发）、NRVO/URVO 拷贝消除与异常清理路径、泛型按形参模式推导与隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`、泛型单态化后的 `@T.name`/`@T.is_*` 折叠与 `field.type.name`/`field.type.is_slice`/`field.type.is_enum`/枚举成员 `f.value`）、具名变参 pack 的 Fold/Expansion（左/右折叠、调用实参展开、泛型同质类型 pack 推导与错误诊断）、`std.serde` 静态反射 JSON 序列化/反序列化（嵌套结构体、`[Skip]`、未知字段、数组字段含结构体数组与嵌套数组、特性参数反射与 `[JsonField(...)]` 自定义键名、double/float 字段与数组、枚举字段与枚举数组、严格模式与缺失字段诊断、转义与 Unicode 解码、错误状态），共 385 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 
@@ -460,7 +460,7 @@ extern "C" {
 | `for (var x in xs)` / `for (var x : xs)` | 改为 `foreach (var x : xs)` |
 | 数组字面量 `{1, 2, 3}` | 改为 `[1, 2, 3]` |
 | `$"Hello {name}"` 字符串插值 | v1 experimental 已实现：支持整数/char/bool/`literalview`/`byte![]`/`byte^`，`{{`/`}}` 转义，洞内支持嵌套表达式与引号；结果类型为 `byte![]`，栈上 1024 字节缓冲（当前函数帧内有效）；浮点暂不支持；`std.text` Handler 协议尚未接入 |
-| `x as T` 安全转换 | v1 已实现（experimental）：多态类指针 checked downcast/crosscast（vtable 运行时校验，失败返回 null，空指针保持 null）；向上转型与同类型为 no-op；接口指针/fat 接口值与类之间转换；`literalview` → `byte![]` / `byte!^`；优先级与关系运算同级左结合（`x as int < 10` → `(x as int) < 10`）。结果类型为 `T^`（非 `T?`）；非多态类向下转换语义报错；数值转换与目标 `string` 暂不支持 |
+| `x as T` 安全转换 | v1 已实现（experimental）：多态类指针 checked downcast/crosscast（vtable 运行时校验，失败返回 null，空指针保持 null）；向上转型与同类型为 no-op；接口指针/fat 接口值与类之间转换；`literalview` → `byte![]` / `byte!^`；标量数值转换（整数/浮点/char/bool 之间显式 `as`，按目标类型做截断、扩展、符号/无符号转换与浮点截断）；优先级与关系运算同级左结合（`x as int < 10` → `(x as int) < 10`）。结果类型为 `T^`（非 `T?`）；非多态类向下转换语义报错；目标 `string` 暂不支持 |
 | `self~` 移动接收者 | v1 已实现（experimental：消费调用方变量并关闭其析构 flag，方法内可从 self~ 转发到 self~） |
 | `obj.@[field]` | 当前文档/实现使用 `obj.[field]` |
 | 运行期反射 `[Reflectable]` + `obj.rtti` | 只有设计，未完整实现 |

@@ -5174,7 +5174,44 @@ TEST_CASE("Integration: as cast precedence and errors",
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
       "    int x = 1;\n"
-      "    var y = x as long;\n"
+      "    var y = x as string;\n"
       "    return 0;\n"
       "}\n") == -2);
+}
+
+TEST_CASE("Integration: as numeric scalar conversions",
+          "[integration][cast][numeric]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int i = -7;\n"
+      "    long l = i as long;\n"
+      "    if (l != -7) { return 1; }\n"
+      "    int back = l as int;\n"
+      "    if (back != -7) { return 2; }\n"
+      "    int u = 300;\n"
+      "    byte b = u as byte;\n"
+      "    if ((b as int) != 44) { return 3; }\n"
+      "    double d = i as double;\n"
+      "    if (d != -7.0) { return 4; }\n"
+      "    int di = d as int;\n"
+      "    if (di != -7) { return 5; }\n"
+      "    double dd = 3.9;\n"
+      "    int t = dd as int;\n"
+      "    if (t != 3) { return 6; }\n"
+      "    bool bb = i as bool;\n"
+      "    if (!bb) { return 7; }\n"
+      "    int fromBool = bb as int;\n"
+      "    if (fromBool != 1) { return 8; }\n"
+      "    bool zb = 0 as bool;\n"
+      "    if (zb) { return 9; }\n"
+      "    char ch = 'A';\n"
+      "    int code = ch as int;\n"
+      "    if (code != 65) { return 10; }\n"
+      "    char backCh = code as char;\n"
+      "    if (backCh != 'A') { return 11; }\n"
+      "    int big = 5;\n"
+      "    float f = big as float;\n"
+      "    if (f != 5.0) { return 12; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
 }

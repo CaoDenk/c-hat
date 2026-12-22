@@ -8687,6 +8687,24 @@ llvm::Value *LLVMCodeGenerator::generateTypeIsExpr(
 }
 
 // 生成 as 安全转换表达式。
+static bool isUnsignedCastPrimitive(types::PrimitiveType::Kind kind) {
+  using Kind = types::PrimitiveType::Kind;
+  return kind == Kind::Byte || kind == Kind::UShort || kind == Kind::UInt ||
+         kind == Kind::ULong || kind == Kind::Bool;
+}
+
+static bool isCastScalarPrimitive(const std::shared_ptr<types::PrimitiveType> &p) {
+  if (!p) {
+    return false;
+  }
+  using Kind = types::PrimitiveType::Kind;
+  auto kind = p->getKind();
+  if (kind == Kind::Void) {
+    return false;
+  }
+  return p->isInteger() || p->isFloatingPoint() || kind == Kind::Bool;
+}
+
 llvm::Value *LLVMCodeGenerator::generateCastExpr(
     std::unique_ptr<ast::CastExpr> castExpr) {
   auto resultType = getExpressionSemanticType(castExpr.get());
@@ -8711,6 +8729,72 @@ llvm::Value *LLVMCodeGenerator::generateCastExpr(
   // 同类型转换（含 bare class 目标归一化成 Class^ 后与源同型）：no-op。
   if (operandType->toString() == resultType->toString()) {
     return value;
+  }
+
+  // 标量数值转换：整数/浮点/char/bool 之间使用 LLVM 转换指令。
+  auto srcPrim = std::dynamic_pointer_cast<types::PrimitiveType>(operandType);
+  auto dstPrim = std::dynamic_pointer_cast<types::PrimitiveType>(resultType);
+  if (isCastScalarPrimitive(srcPrim) && isCastScalarPrimitive(dstPrim)) {
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value)) {
+      if (alloca->getAllocatedType()->isIntegerTy() ||
+          alloca->getAllocatedType()->isFloatingPointTy()) {
+        value = builder()->CreateLoad(alloca->getAllocatedType(), value,
+                                      "as.scalar.load");
+      }
+    }
+    llvm::Type *dstLLVM = lowerSemanticType(resultType);
+    llvm::Type *srcLLVM = value->getType();
+    if (!dstLLVM || dstLLVM == srcLLVM) {
+      return value;
+    }
+    bool srcFloat = srcLLVM->isFloatingPointTy();
+    bool dstFloat = dstLLVM->isFloatingPointTy();
+    bool srcUnsigned = isUnsignedCastPrimitive(srcPrim->getKind());
+    bool dstUnsigned = isUnsignedCastPrimitive(dstPrim->getKind());
+    if (dstFloat) {
+      if (srcFloat) {
+        unsigned srcBits = srcLLVM->getPrimitiveSizeInBits();
+        unsigned dstBits = dstLLVM->getPrimitiveSizeInBits();
+        if (dstBits > srcBits) {
+          return builder()->CreateFPExt(value, dstLLVM, "as.fpext");
+        }
+        if (dstBits < srcBits) {
+          return builder()->CreateFPTrunc(value, dstLLVM, "as.fptrunc");
+        }
+        return value;
+      }
+      if (srcLLVM->isIntegerTy(1)) {
+        value = builder()->CreateZExt(
+            value, llvm::Type::getInt32Ty(context()), "as.bool.zext");
+        return builder()->CreateUIToFP(value, dstLLVM, "as.uitofp");
+      }
+      return srcUnsigned ? builder()->CreateUIToFP(value, dstLLVM, "as.uitofp")
+                         : builder()->CreateSIToFP(value, dstLLVM, "as.sitofp");
+    }
+    if (srcFloat) {
+      if (dstLLVM->isIntegerTy(1)) {
+        llvm::Type *i32 = llvm::Type::getInt32Ty(context());
+        llvm::Value *tmp = dstUnsigned
+                               ? builder()->CreateFPToUI(value, i32, "as.fptoui")
+                               : builder()->CreateFPToSI(value, i32, "as.fptosi");
+        return builder()->CreateICmpNE(
+            tmp, llvm::ConstantInt::get(i32, 0), "as.fp2bool");
+      }
+      return dstUnsigned
+                 ? builder()->CreateFPToUI(value, dstLLVM, "as.fptoui")
+                 : builder()->CreateFPToSI(value, dstLLVM, "as.fptosi");
+    }
+    if (dstLLVM->isIntegerTy(1)) {
+      if (srcLLVM->isIntegerTy(1)) {
+        return value;
+      }
+      return builder()->CreateICmpNE(
+          value, llvm::ConstantInt::get(srcLLVM, 0), "as.int2bool");
+    }
+    if (srcLLVM->isIntegerTy(1)) {
+      return builder()->CreateZExt(value, dstLLVM, "as.bool.zext");
+    }
+    return builder()->CreateIntCast(value, dstLLVM, !srcUnsigned, "as.int");
   }
 
   // 1) literalview as byte![] / byte!^
