@@ -529,6 +529,12 @@ private:
   std::unordered_map<std::string, llvm::Type *> sretReturnTypes_;
   llvm::Value *currentSretPtr_ = nullptr;
   llvm::Type *currentSretType_ = nullptr;
+  // NRVO：当函数所有 return 都返回同一个局部类对象时，让该对象直接
+  // 构造在 sret 返回槽中，返回时跳过它的析构并省去一次拷贝/移动构造。
+  const ast::VariableDecl *rvoVariableDecl_ = nullptr;
+  std::string rvoVariableName_;
+  void prepareRvoCandidate(ast::Statement *body,
+                           const std::string &returnClassName);
   std::unordered_map<const ast::CallExpr *, llvm::Value *>
       pendingSretDestinations_;
   std::unordered_set<std::string> lateUninitialized_;

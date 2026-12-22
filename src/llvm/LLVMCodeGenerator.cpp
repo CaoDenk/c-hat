@@ -1340,7 +1340,15 @@ normal_var_path:
     }
   }
 
-  llvm::AllocaInst *alloca = createEntryAlloca(varType, varDecl->name);
+  llvm::AllocaInst *alloca = nullptr;
+  llvm::Value *storage = nullptr;
+  if (rvoVariableDecl_ == varDecl.get() && currentSretPtr_) {
+    // NRVO：对象直接构造在调用方提供的 sret 返回槽中。
+    storage = currentSretPtr_;
+  } else {
+    alloca = createEntryAlloca(varType, varDecl->name);
+    storage = alloca;
+  }
 
   if (varDecl->isLate) {
     lateUninitialized_.insert(varDecl->name);
@@ -1354,10 +1362,10 @@ normal_var_path:
           (functions_.count(callee->name + "_" + callee->name) > 0 ||
            findCopyOrMoveCtor(callee->name, false) ||
            findCopyOrMoveCtor(callee->name, true))) {
-        if (emitConstructorInto(call, alloca, varType)) {
-          namedValues_[varDecl->name] = alloca;
-          maybeRegisterDestructor(varDecl.get(), alloca);
-          return alloca;
+        if (emitConstructorInto(call, storage, varType)) {
+          namedValues_[varDecl->name] = storage;
+          maybeRegisterDestructor(varDecl.get(), storage);
+          return storage;
         }
       }
     }
@@ -1366,10 +1374,10 @@ normal_var_path:
   // 返回值使用 sret 的工厂调用：直接构造到目标存储。
   if (varDecl->initializer && varType->isStructTy()) {
     if (auto *call = dynamic_cast<ast::CallExpr *>(varDecl->initializer.get())) {
-      if (emitSretCallInto(call, alloca, varType)) {
-        namedValues_[varDecl->name] = alloca;
-        maybeRegisterDestructor(varDecl.get(), alloca);
-        return alloca;
+      if (emitSretCallInto(call, storage, varType)) {
+        namedValues_[varDecl->name] = storage;
+        maybeRegisterDestructor(varDecl.get(), storage);
+        return storage;
       }
     }
   }
@@ -1404,7 +1412,7 @@ normal_var_path:
           sliceValue,
           llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), arraySize),
           1);
-      builder()->CreateStore(sliceValue, alloca);
+      builder()->CreateStore(sliceValue, storage);
     } else {
       llvm::Value *initValue =
           generateExpression(std::move(varDecl->initializer));
@@ -1423,13 +1431,13 @@ normal_var_path:
               llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()),
                                      arrayType->getNumElements()),
               1);
-          builder()->CreateStore(sliceValue, alloca);
+          builder()->CreateStore(sliceValue, storage);
         } else if (isSliceStructType(allocatedType)) {
           llvm::Value *sliceValue =
               builder()->CreateLoad(allocatedType, initAlloca, "slice.load");
-          builder()->CreateStore(sliceValue, alloca);
+          builder()->CreateStore(sliceValue, storage);
         } else {
-          builder()->CreateStore(initValue, alloca);
+          builder()->CreateStore(initValue, storage);
         }
       } else if (initValue->getType()->isArrayTy()) {
         // int[] s = fixedArray; 数组值先落到临时数组，再取首元素指针。
@@ -1448,7 +1456,7 @@ normal_var_path:
             llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()),
                                    arrayType->getNumElements()),
             1);
-        builder()->CreateStore(sliceValue, alloca);
+        builder()->CreateStore(sliceValue, storage);
       } else if (initValue->getType()->isPointerTy() &&
                  sliceElementType->isIntegerTy(8)) {
         // 字符串字面量 / byte 指针 -> byte![] 切片视图。
@@ -1461,9 +1469,9 @@ normal_var_path:
         llvm::Value *sliceValue = builder()->CreateInsertValue(
             llvm::UndefValue::get(sliceType), initValue, 0);
         sliceValue = builder()->CreateInsertValue(sliceValue, len, 1);
-        builder()->CreateStore(sliceValue, alloca);
+        builder()->CreateStore(sliceValue, storage);
       } else {
-        builder()->CreateStore(initValue, alloca);
+        builder()->CreateStore(initValue, storage);
       }
     }
   } else {
@@ -1478,11 +1486,11 @@ normal_var_path:
         }
         if (auto cls =
                 std::dynamic_pointer_cast<types::ClassType>(unwrapped)) {
-          if (tryEmitCopyMoveInit(varDecl->initializer.get(), alloca,
+          if (tryEmitCopyMoveInit(varDecl->initializer.get(), storage,
                                   cls->getName())) {
-            namedValues_[varDecl->name] = alloca;
-            maybeRegisterDestructor(varDecl.get(), alloca);
-            return alloca;
+            namedValues_[varDecl->name] = storage;
+            maybeRegisterDestructor(varDecl.get(), storage);
+            return storage;
           }
         }
       }
@@ -1490,7 +1498,7 @@ normal_var_path:
       if (varType->isStructTy()) {
         if (auto *call =
                 dynamic_cast<ast::CallExpr *>(varDecl->initializer.get())) {
-          pendingSretDestinations_[call] = alloca;
+          pendingSretDestinations_[call] = storage;
           pendingCall = call;
         }
       }
@@ -1503,9 +1511,9 @@ normal_var_path:
         pendingSretDestinations_.erase(pendingCall);
       }
       if (constructedInPlace) {
-        namedValues_[varDecl->name] = alloca;
-        maybeRegisterDestructor(varDecl.get(), alloca);
-        return alloca;
+        namedValues_[varDecl->name] = storage;
+        maybeRegisterDestructor(varDecl.get(), storage);
+        return storage;
       }
 
       // 检查是否是数组初始化表达式返回的切片结构体指针
@@ -1551,13 +1559,13 @@ normal_var_path:
       initValue = coerceScalarNumericType(initValue, varType, *builder(),
                                           "casttmp");
 
-      builder()->CreateStore(initValue, alloca);
+      builder()->CreateStore(initValue, storage);
     }
   }
 
-  namedValues_[varDecl->name] = alloca;
-  maybeRegisterDestructor(varDecl.get(), alloca);
-  return alloca;
+  namedValues_[varDecl->name] = storage;
+  maybeRegisterDestructor(varDecl.get(), storage);
+  return storage;
 }
 
 llvm::Value *LLVMCodeGenerator::generateTupleDestructuringDecl(
@@ -2323,6 +2331,12 @@ llvm::Value *setjmpResult =
     }
 
     if (auto *stmt = dynamic_cast<ast::Statement *>(funcDecl->body.get())) {
+      if (currentSretPtr_ && currentSretType_) {
+        if (auto *sretStruct =
+                llvm::dyn_cast<llvm::StructType>(currentSretType_)) {
+          prepareRvoCandidate(stmt, sretStruct->getName().str());
+        }
+      }
       // 函数体顶层块的落出清理由收尾的共享链统一负责。
       suppressTopScopeCleanup_ = true;
       generateStatement(std::unique_ptr<ast::Statement>(
@@ -2482,6 +2496,8 @@ llvm::Value *setjmpResult =
 
     c_hat::debugStream() << "Debug: Before setting currentFunction_ back" << std::endl;
     currentFunction_ = prevFunction;
+    rvoVariableDecl_ = nullptr;
+    rvoVariableName_.clear();
     c_hat::debugStream() << "Debug: Before clearing deferExpressions_" << std::endl;
     deferExpressions_.clear();
   deferSiteScopes_.clear();
@@ -3344,6 +3360,12 @@ llvm::Value *setjmpResult =
 
     // 处理函数体
     if (auto *stmt = dynamic_cast<ast::Statement *>(funcDecl->body.get())) {
+      if (currentSretPtr_ && currentSretType_) {
+        if (auto *sretStruct =
+                llvm::dyn_cast<llvm::StructType>(currentSretType_)) {
+          prepareRvoCandidate(stmt, sretStruct->getName().str());
+        }
+      }
       // 函数体顶层块的落出清理由收尾的共享链统一负责。
       suppressTopScopeCleanup_ = true;
       generateStatement(std::unique_ptr<ast::Statement>(
@@ -3492,6 +3514,8 @@ llvm::Value *setjmpResult =
     }
 
     currentFunction_ = prevFunction;
+    rvoVariableDecl_ = nullptr;
+    rvoVariableName_.clear();
     currentClassName_ = prevClassName;
     currentSretPtr_ = nullptr;
     currentSretType_ = nullptr;
@@ -9043,10 +9067,141 @@ llvm::Value *LLVMCodeGenerator::generateCompoundStmt(
 }
 
 // 生成返回语句
+void LLVMCodeGenerator::prepareRvoCandidate(
+    ast::Statement *body, const std::string &returnClassName) {
+  rvoVariableDecl_ = nullptr;
+  rvoVariableName_.clear();
+  if (!body || returnClassName.empty() || !currentSretPtr_ || !semanticModel_) {
+    return;
+  }
+
+  bool sawReturn = false;
+  bool valid = true;
+  std::string candidate;
+  std::vector<ast::VariableDecl *> declarations;
+
+  auto visit = [&](auto &&self, ast::Statement *stmt) -> void {
+    if (!stmt || !valid) {
+      return;
+    }
+    if (auto *ret = dynamic_cast<ast::ReturnStmt *>(stmt)) {
+      sawReturn = true;
+      auto *ident = ret->expr
+                        ? dynamic_cast<ast::Identifier *>(ret->expr.get())
+                        : nullptr;
+      if (!ident) {
+        valid = false;
+        return;
+      }
+      if (candidate.empty()) {
+        candidate = ident->name;
+      } else if (candidate != ident->name) {
+        valid = false;
+      }
+      return;
+    }
+    if (auto *varStmt = dynamic_cast<ast::VariableStmt *>(stmt)) {
+      if (varStmt->declaration) {
+        declarations.push_back(varStmt->declaration.get());
+      }
+      return;
+    }
+    if (auto *compound = dynamic_cast<ast::CompoundStmt *>(stmt)) {
+      for (auto &node : compound->statements) {
+        if (auto *child = dynamic_cast<ast::Statement *>(node.get())) {
+          self(self, child);
+        }
+      }
+      return;
+    }
+    if (auto *ifStmt = dynamic_cast<ast::IfStmt *>(stmt)) {
+      self(self, ifStmt->thenBranch.get());
+      self(self, ifStmt->elseBranch.get());
+      return;
+    }
+    if (auto *whileStmt = dynamic_cast<ast::WhileStmt *>(stmt)) {
+      self(self, whileStmt->body.get());
+      return;
+    }
+    if (auto *doWhile = dynamic_cast<ast::DoWhileStmt *>(stmt)) {
+      self(self, doWhile->body.get());
+      return;
+    }
+    if (auto *forStmt = dynamic_cast<ast::ForStmt *>(stmt)) {
+      self(self, forStmt->body.get());
+      return;
+    }
+    if (auto *tryStmt = dynamic_cast<ast::TryStmt *>(stmt)) {
+      self(self, tryStmt->tryBlock.get());
+      for (const auto &catchStmt : tryStmt->catchStmts) {
+        if (catchStmt) {
+          self(self, catchStmt->body.get());
+        }
+      }
+      return;
+    }
+    if (auto *matchStmt = dynamic_cast<ast::MatchStmt *>(stmt)) {
+      for (const auto &arm : matchStmt->arms) {
+        if (arm) {
+          self(self, arm->body.get());
+        }
+      }
+      return;
+    }
+  };
+  visit(visit, body);
+
+  if (!valid || !sawReturn || candidate.empty()) {
+    return;
+  }
+
+  ast::VariableDecl *found = nullptr;
+  for (auto *decl : declarations) {
+    if (decl->name == candidate) {
+      if (found) {
+        return; // 同名局部变量存在遮蔽，保守放弃 NRVO。
+      }
+      found = decl;
+    }
+  }
+  if (!found || found->isLate || found->isStatic || found->isConst ||
+      !found->initializer) {
+    return;
+  }
+
+  auto declaredType = semanticModel_->getDeclarationType(found);
+  while (auto ro = std::dynamic_pointer_cast<types::ReadonlyType>(declaredType)) {
+    declaredType = ro->getBaseType();
+  }
+  auto classType = std::dynamic_pointer_cast<types::ClassType>(declaredType);
+  if (!classType || classType->getName() != returnClassName) {
+    return;
+  }
+
+  rvoVariableDecl_ = found;
+  rvoVariableName_ = candidate;
+}
+
 llvm::Value *LLVMCodeGenerator::generateReturnStmt(
     std::unique_ptr<ast::ReturnStmt> returnStmt) {
   llvm::Type *returnType = currentFunction_ ? currentFunction_->getReturnType()
                                             : llvm::Type::getVoidTy(context());
+
+  // NRVO：返回的局部对象已直接构造在 sret 返回槽中，无需再拷贝/移动；
+  // 关闭它的自动析构标志，让返回值所有权交给调用方。
+  if (returnStmt->expr && currentSretPtr_ && rvoVariableDecl_) {
+    if (auto *ident =
+            dynamic_cast<ast::Identifier *>(returnStmt->expr.get())) {
+      auto valueIt = namedValues_.find(ident->name);
+      if (ident->name == rvoVariableName_ && valueIt != namedValues_.end() &&
+          valueIt->second == currentSretPtr_) {
+        disableDestructorFlagsForStorage(currentSretPtr_);
+        restoreExceptionHandlers();
+        emitReturnThroughCleanup(nullptr, returnType);
+        return nullptr;
+      }
+    }
+  }
 
   // 返回值拷贝/移动构造：return a; / return a~; 在定义对应构造函数时
 // 直接构造到 sret 返回槽。

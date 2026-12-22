@@ -1651,7 +1651,7 @@ TEST_CASE("Integration: copy and move constructors v1",
       "    return moved * 10 + closed;\n"
       "}\n") == 21);
 
-  // return 局部变量：有拷贝构造时构造到 sret 返回槽；
+  // return 局部变量：NRVO 直接构造到 sret 返回槽，省去返回拷贝；
   // return a~ 触发移动构造且不再析构局部源对象。
   REQUIRE(compileAndRun(
       "var copies = 0;\n"
@@ -1667,10 +1667,10 @@ TEST_CASE("Integration: copy and move constructors v1",
       "    {\n"
       "        Buf a = Buf(5);\n"
       "        Buf c = make(&a);\n"
-      "        if (c.val != 7) { return 1; }\n"
+      "        if (c.val != 6) { return 1; }\n"
       "    }\n"
-      "    if (copies != 2) { return 2; }\n"
-      "    if (closed != 3) { return 3; }\n"
+      "    if (copies != 1) { return 2; }\n"
+      "    if (closed != 2) { return 3; }\n"
       "    return 42;\n"
       "}\n") == 42);
   REQUIRE(compileAndRun(
@@ -1887,6 +1887,153 @@ TEST_CASE("Integration: by-value class parameter copy/move and destructor",
       "        }\n"
       "    }\n"
       "    if (closed != 6) { return 6; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: NRVO and copy elision",
+          "[integration][rvo][copy][move][ctor]") {
+  // NRVO：返回局部对象时直接构造在 sret 返回槽中，调用方的接收变量
+  // 也直接共用该槽；工厂转发同样零拷贝、零移动。
+  REQUIRE(compileAndRun(
+      "var copies = 0;\n"
+      "var moves = 0;\n"
+      "var closed = 0;\n"
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "    public C(C& other) { copies = copies + 1; v = other.v + 1; }\n"
+      "    public C(C~ other) { moves = moves + 1; v = other.v + 2; other.v = 0; }\n"
+      "    public ~C() { closed = closed + 1; }\n"
+      "}\n"
+      "func make(int x) -> C { C b = C(x); return b; }\n"
+      "func relay(int x) -> C { return make(x); }\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        C a = make(5);\n"
+      "        if (a.v != 5) { return 1; }\n"
+      "        C b = relay(7);\n"
+      "        if (b.v != 7) { return 2; }\n"
+      "    }\n"
+      "    if (copies != 0) { return 3; }\n"
+      "    if (moves != 0) { return 4; }\n"
+      "    if (closed != 2) { return 5; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 多个 return 都返回同一个局部变量、类方法返回局部对象也走 NRVO；
+  // 返回对象只由调用方析构一次。
+  REQUIRE(compileAndRun(
+      "var copies = 0;\n"
+      "var moves = 0;\n"
+      "var closed = 0;\n"
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "    public C(C& other) { copies = copies + 1; v = other.v + 1; }\n"
+      "    public C(C~ other) { moves = moves + 1; v = other.v + 2; other.v = 0; }\n"
+      "    public ~C() { closed = closed + 1; }\n"
+      "}\n"
+      "class Maker {\n"
+      "    public int off;\n"
+      "    public Maker(int o) { off = o; }\n"
+      "    public func pick(int x) -> C {\n"
+      "        C b = C(x + off);\n"
+      "        if (x < 0) { b.v = b.v + 1; return b; }\n"
+      "        b.v = b.v + 10;\n"
+      "        return b;\n"
+      "    }\n"
+      "}\n"
+      "func maybe(int x) -> C {\n"
+      "    C b = C(x);\n"
+      "    if (x > 0) { b.v = b.v + 100; return b; }\n"
+      "    return b;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        Maker m = Maker(10);\n"
+      "        C a = m.pick(-3);\n"
+      "        if (a.v != 8) { return 1; }\n"
+      "        C b = m.pick(5);\n"
+      "        if (b.v != 25) { return 2; }\n"
+      "        C c = maybe(2);\n"
+      "        if (c.v != 102) { return 3; }\n"
+      "        C d = maybe(-2);\n"
+      "        if (d.v != -2) { return 4; }\n"
+      "    }\n"
+      "    if (copies != 0 || moves != 0) { return 5; }\n"
+      "    if (closed != 4) { return 6; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // URVO：return C(x) 直接构造进 sret，不产生临时对象。
+  REQUIRE(compileAndRun(
+      "var copies = 0;\n"
+      "var moves = 0;\n"
+      "var closed = 0;\n"
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "    public C(C& other) { copies = copies + 1; v = other.v + 1; }\n"
+      "    public C(C~ other) { moves = moves + 1; v = other.v + 2; other.v = 0; }\n"
+      "    public ~C() { closed = closed + 1; }\n"
+      "}\n"
+      "func temp_ret(int x) -> C { return C(x); }\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        C a = temp_ret(11);\n"
+      "        if (a.v != 11) { return 1; }\n"
+      "    }\n"
+      "    if (copies != 0 || moves != 0) { return 2; }\n"
+      "    if (closed != 1) { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // NRVO 对象在 throw 展开时仍由被调函数清理一次。
+  REQUIRE(compileAndRun(
+      "var closed = 0;\n"
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "    public ~C() { closed = closed + 1; }\n"
+      "}\n"
+      "func boom(int x) -> C { C b = C(x); throw 7; return b; }\n"
+      "func main() -> int {\n"
+      "    try {\n"
+      "        C x = boom(3);\n"
+      "    } catch (int e) {\n"
+      "        if (e != 7) { return 1; }\n"
+      "    }\n"
+      "    if (closed != 1) { return 2; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 返回表达式不一致时保守放弃 NRVO，原有拷贝/析构语义保持正确。
+  REQUIRE(compileAndRun(
+      "var copies = 0;\n"
+      "var closed = 0;\n"
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "    public C(C& other) { copies = copies + 1; v = other.v + 1; }\n"
+      "    public ~C() { closed = closed + 1; }\n"
+      "}\n"
+      "func choose(int x) -> C {\n"
+      "    if (x > 0) {\n"
+      "        C b = C(x);\n"
+      "        return b;\n"
+      "    }\n"
+      "    return C(9);\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        C a = choose(1);\n"
+      "        if (a.v != 2) { return 1; }\n"
+      "        C b = choose(-1);\n"
+      "        if (b.v != 9) { return 2; }\n"
+      "    }\n"
+      "    if (copies != 1) { return 3; }\n"
+      "    if (closed != 3) { return 4; }\n"
       "    return 42;\n"
       "}\n") == 42);
 }
