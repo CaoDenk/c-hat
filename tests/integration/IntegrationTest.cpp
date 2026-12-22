@@ -3988,6 +3988,46 @@ func main() -> int {
 )CH",
         stdlibDir) == 42);
   }
+
+  SECTION("attribute argument reflection and JsonField rename") {
+    REQUIRE(compileAndRunWithModules(
+        R"CH(import std.serde;
+attribute JsonField { name: byte![] }
+attribute Range { min: int, max: int }
+attribute Skip {}
+struct User {
+    [JsonField("user_id")] int id;
+    [Range(min = 1, max = 9)] int level;
+    [JsonField("display_name")] byte![] name;
+    [Skip] int secret;
+}
+func inspect<T>() -> int {
+    int r = 0;
+    comptime for (var f : @T.fields) {
+        comptime if (f.attr_string("JsonField") == "user_id") { r += 1; }
+        comptime if (f.attr_string("JsonField", 0) == "user_id") { r += 10; }
+        comptime if (f.attr_int("Range", "min") == 1) { r += 100; }
+        comptime if (f.attr_int("Range", "max") == 9) { r += 1000; }
+    }
+    return r;
+}
+func main() -> int {
+    User u = User(7, 3, "ann", 99);
+    var buf = new byte[256];
+    JsonWriter w = json_writer(buf, 256);
+    to_json(u, &w);
+    if (w.failed) { return 1; }
+    if (!json_writer_matches(&w, "{\"user_id\":7,\"level\":3,\"display_name\":\"ann\"}")) { return 2; }
+    User seed = User(0, 0, "", 0);
+    User p = from_json(seed, "{\"display_name\":\"bob\",\"user_id\":11,\"level\":4}");
+    if (p.id != 11 || p.level != 4) { return 3; }
+    if (p.name.len != 3 || p.name[0] != 98 || p.name[2] != 98) { return 4; }
+    if (inspect<User>() != 1111) { return 5; }
+    return 42;
+}
+)CH",
+        stdlibDir) == 42);
+  }
 }
 
 TEST_CASE("Integration: module imports", "[integration][module]") {

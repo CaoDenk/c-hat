@@ -7,6 +7,24 @@
 namespace c_hat {
 namespace semantic {
 
+enum class AttributeArgumentKind {
+  String,
+  Integer,
+  Boolean,
+  Other,
+};
+
+struct AttributeArgumentMetadata {
+  std::string name;
+  AttributeArgumentKind kind = AttributeArgumentKind::Other;
+  std::string value;
+};
+
+struct AttributeMetadata {
+  std::string name;
+  std::vector<AttributeArgumentMetadata> arguments;
+};
+
 struct FieldMetadata {
   std::string name;
   std::string typeName;
@@ -14,6 +32,7 @@ struct FieldMetadata {
   bool isPublic;
   bool isMutable;
   std::vector<std::string> attributes;
+  std::vector<AttributeMetadata> attributeDetails;
 };
 
 struct MethodMetadata {
@@ -24,6 +43,7 @@ struct MethodMetadata {
   bool isStatic;
   bool isVirtual;
   std::vector<std::string> attributes;
+  std::vector<AttributeMetadata> attributeDetails;
 };
 
 struct TypeMetadata {

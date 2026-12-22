@@ -4,6 +4,7 @@ module std.serde;
 // 支持字段类型：int / long / bool / byte![] / 任意 T[]（含结构体数组与递归嵌套数组）/ 嵌套 struct。
 // byte![] 编码为 JSON 字符串，其余切片编码为 JSON 数组，结构体元素递归为对象。
 // [Skip] 字段会被跳过（需先声明 attribute Skip {}）；未知字段会被跳过。
+// 字段可用 [JsonField("wire_name")] 自定义 JSON 键名（需先声明 attribute JsonField {}）。
 // 字符串写出会转义控制字符；读取支持标准转义与 \uXXXX（含代理对），
 // 无转义的字符串保持零拷贝输入视图，有转义时在堆上解码。
 
@@ -216,7 +217,11 @@ func write_object_body<T>(T value, JsonWriter& w) -> void {
             } else {
                 writer_put_byte(&w, 44); // ','
             }
-            writer_put_json_string(&w, f.name);
+            comptime if (f.has_attr("JsonField")) {
+                writer_put_json_string(&w, f.attr_string("JsonField"));
+            } else {
+                writer_put_json_string(&w, f.name);
+            }
             writer_put_byte(&w, 58); // ':'
             comptime if (f.type == typeof(int)) {
                 writer_put_int(&w, value.[f]);
@@ -803,7 +808,11 @@ func read_object_body<T>(T seed, JsonReader^ r) -> T {
         bool matched = false;
         comptime for (var f : @T.fields) {
             comptime if (!f.has_attr("Skip")) {
-                if (bytes_equal(key, f.name)) {
+                bool key_match = bytes_equal(key, f.name);
+                comptime if (f.has_attr("JsonField")) {
+                    key_match = bytes_equal(key, f.attr_string("JsonField"));
+                }
+                if (key_match) {
                     matched = true;
                     comptime if (f.type == typeof(int)) {
                         result.[f] = reader_read_int(r);
