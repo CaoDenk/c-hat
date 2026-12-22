@@ -3289,30 +3289,61 @@ Parser::parseLambdaExprWithCaptures(std::vector<ast::Capture> captures) {
 
 // 解析元组表达式或分组表达式
 std::unique_ptr<ast::Expression> Parser::parseTupleOrGrouping() {
+  // 折叠运算符：与普通二元表达式保持一致（不含赋值与范围运算符）。
+  auto consumeFoldOperator = [&]() -> std::string {
+    if (match(lexer::TokenType::Plus)) return "+";
+    if (match(lexer::TokenType::Minus)) return "-";
+    if (match(lexer::TokenType::Multiply)) return "*";
+    if (match(lexer::TokenType::Divide)) return "/";
+    if (match(lexer::TokenType::Modulus)) return "%";
+    if (match(lexer::TokenType::And)) return "&";
+    if (match(lexer::TokenType::Or)) return "|";
+    if (match(lexer::TokenType::Xor)) return "^";
+    if (match(lexer::TokenType::Shl)) return "<<";
+    if (match(lexer::TokenType::Shr)) return ">>";
+    if (match(lexer::TokenType::Lt)) return "<";
+    if (match(lexer::TokenType::Le)) return "<=";
+    if (match(lexer::TokenType::Gt)) return ">";
+    if (match(lexer::TokenType::Ge)) return ">=";
+    if (match(lexer::TokenType::Eq)) return "==";
+    if (match(lexer::TokenType::Ne)) return "!=";
+    if (match(lexer::TokenType::LogicAnd)) return "&&";
+    if (match(lexer::TokenType::LogicOr)) return "||";
+    return "";
+  };
+
+  // 检测右折叠表达式: (pack op ...)
+  if (check(lexer::TokenType::Identifier)) {
+    ParserState rightState = saveState();
+    std::string packName = currentToken->getValue();
+    advance();
+    std::string rightOp = consumeFoldOperator();
+    if (!rightOp.empty() && match(lexer::TokenType::Ellipsis) &&
+        check(lexer::TokenType::RParen)) {
+      advance(); // ')'
+      return std::make_unique<ast::FoldExpr>(
+          ast::FoldExpr::FoldType::Right,
+          std::make_unique<ast::Identifier>(packName), rightOp);
+    }
+    restoreState(rightState);
+  }
+
   // 检测折叠表达式: (... op pack)
   if (check(lexer::TokenType::Ellipsis)) {
     ParserState foldState = saveState();
     advance();
-    std::string opStr;
-    if (match(lexer::TokenType::Plus)) {
-      opStr = "+";
-    } else if (match(lexer::TokenType::Minus)) {
-      opStr = "-";
-    } else if (match(lexer::TokenType::Multiply)) {
-      opStr = "*";
-    } else if (match(lexer::TokenType::Divide)) {
-      opStr = "/";
-    } else {
+    std::string opStr = consumeFoldOperator();
+    if (opStr.empty()) {
       restoreState(foldState);
-    }
-    if (!opStr.empty() && !check(lexer::TokenType::RParen)) {
+    } else if (!check(lexer::TokenType::RParen)) {
       auto packExpr = parseExpression();
       expect(lexer::TokenType::RParen,
              "Expected ')' after fold expression");
       return std::make_unique<ast::FoldExpr>(
           ast::FoldExpr::FoldType::Left, std::move(packExpr), opStr);
+    } else {
+      restoreState(foldState);
     }
-    restoreState(foldState);
   }
 
   std::vector<std::unique_ptr<ast::Expression>> elements;

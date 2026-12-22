@@ -53,6 +53,24 @@ private:
 
 } // namespace
 
+namespace {
+bool isPackParameter(const ast::Parameter *param) {
+  return param && param->isVariadic && !param->name.empty() && param->type;
+}
+
+ast::Parameter *getPackParameter(ast::FunctionDecl *func) {
+  if (!func || func->params.empty()) {
+    return nullptr;
+  }
+  auto *last = dynamic_cast<ast::Parameter *>(func->params.back().get());
+  return isPackParameter(last) ? last : nullptr;
+}
+
+bool isPackFunctionDecl(ast::FunctionDecl *func) {
+  return getPackParameter(func) != nullptr;
+}
+} // namespace
+
 SemanticAnalyzer::SemanticAnalyzer(const std::string &stdlibPath,
                                    bool requireMainFunction) {
   requireMainFunction_ = requireMainFunction;
@@ -101,6 +119,10 @@ void SemanticAnalyzer::analyze(ast::Program &program) {
       symbolTable.addSymbol(classSymbol);
     } else if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(decl.get())) {
       // 第一遍只注册顶层函数签名，函数体放到类成员注册完成后再分析
+      if (isPackFunctionDecl(funcDecl)) {
+        packFunctions_[funcDecl->name] = funcDecl;
+        continue;
+      }
       if (!funcDecl->templateParams.empty()) {
         genericFunctions_[funcDecl->name] = funcDecl;
         // 泛型声明本身不生成代码；签名会在调用点单态化时分析。
@@ -176,7 +198,7 @@ void SemanticAnalyzer::analyze(ast::Program &program) {
   // 第三遍：分析顶层函数体
   for (auto &decl : program.declarations) {
     if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(decl.get())) {
-      if (!funcDecl->templateParams.empty()) {
+      if (!funcDecl->templateParams.empty() || isPackFunctionDecl(funcDecl)) {
         continue;
       }
       analyzeFunctionDecl(funcDecl);
@@ -2722,6 +2744,441 @@ ast::FunctionDecl *SemanticAnalyzer::instantiateGenericFunction(
 
   // 先注册具体化后的签名，再分析函数体。
   // 特化符号放到全局作用域，避免嵌套泛型调用返回后符号随局部作用域失效。
+  registeringGenericSpecialization_ = true;
+  analyzeFunctionDecl(raw, nullptr, false);
+  registeringGenericSpecialization_ = false;
+  analyzeFunctionDecl(raw, nullptr, true);
+  return raw;
+}
+
+ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
+    const std::string &lookupName, ast::FunctionDecl *generic,
+    const std::vector<std::shared_ptr<types::Type>> &argTypes) {
+  if (!generic) {
+    return nullptr;
+  }
+  ast::Parameter *packParam = getPackParameter(generic);
+  if (!packParam) {
+    return nullptr;
+  }
+  size_t packParamIndex = generic->params.size() - 1;
+  // 确认具名变参参数位于参数列表末尾，且前面没有其它未命名变参。
+  for (size_t i = 0; i < packParamIndex; ++i) {
+    auto *p = dynamic_cast<ast::Parameter *>(generic->params[i].get());
+    if (p && p->isVariadic) {
+      error("variadic pack parameter must be the last parameter", *generic);
+      return nullptr;
+    }
+  }
+  if (argTypes.size() < packParamIndex) {
+    error("Pack function '" + lookupName + "' expects at least " +
+              std::to_string(packParamIndex) + " argument(s)",
+          *generic);
+    return nullptr;
+  }
+
+  std::vector<ast::TemplateParameter *> templateParams;
+  for (const auto &param : generic->templateParams) {
+    if (auto *tp = dynamic_cast<ast::TemplateParameter *>(param.get())) {
+      templateParams.push_back(tp);
+    }
+  }
+
+  std::vector<std::unique_ptr<ast::Type>> inferredStorage;
+  ast::TypeSubst subst;
+  auto holdInferred = [&](const std::shared_ptr<types::Type> &type)
+      -> ast::Type * {
+    auto astType = astTypeFromSemanticType(type);
+    if (!astType) {
+      return nullptr;
+    }
+    ast::Type *ptr = astType.get();
+    inferredStorage.push_back(std::move(astType));
+    return ptr;
+  };
+
+  for (auto *tp : templateParams) {
+    if (tp->isVariadic) {
+      if (argTypes.size() <= packParamIndex || !argTypes[packParamIndex]) {
+        error("Cannot deduce variadic type pack '" + tp->name +
+                  "' from empty argument list",
+              *generic);
+        return nullptr;
+      }
+      const std::string expected = argTypes[packParamIndex]->toString();
+      for (size_t i = packParamIndex; i < argTypes.size(); ++i) {
+        if (!argTypes[i] || argTypes[i]->toString() != expected) {
+          error("Variadic pack '" + packParam->name +
+                    "' requires all arguments to have the same type '" +
+                    expected + "'",
+                *generic);
+          return nullptr;
+        }
+      }
+      ast::Type *inferred = holdInferred(argTypes[packParamIndex]);
+      if (!inferred) {
+        error("Cannot deduce variadic type pack '" + tp->name + "'",
+              *generic);
+        return nullptr;
+      }
+      subst[tp->name] = inferred;
+    } else {
+      std::shared_ptr<types::Type> inferredType;
+      bool found = false;
+      for (size_t pi = 0; pi < generic->params.size(); ++pi) {
+        auto *param =
+            dynamic_cast<ast::Parameter *>(generic->params[pi].get());
+        if (!param || !param->type) {
+          continue;
+        }
+        auto *paramType = dynamic_cast<ast::Type *>(param->type.get());
+        if (!paramType) {
+          continue;
+        }
+        size_t actualIndex = pi < packParamIndex
+                                 ? pi
+                                 : (argTypes.size() > packParamIndex
+                                        ? packParamIndex
+                                        : argTypes.size());
+        if (actualIndex >= argTypes.size()) {
+          continue;
+        }
+        if (inferTemplateArgumentFromPattern(paramType, argTypes[actualIndex],
+                                             tp->name, inferredType)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found || !inferredType) {
+        error("Cannot deduce template argument '" + tp->name + "' for '" +
+                  lookupName + "'",
+              *generic);
+        return nullptr;
+      }
+      ast::Type *inferred = holdInferred(inferredType);
+      if (!inferred) {
+        error("Cannot deduce template argument '" + tp->name + "' for '" +
+                  lookupName + "'",
+              *generic);
+        return nullptr;
+      }
+      subst[tp->name] = inferred;
+    }
+  }
+
+  const std::string resolvedName = generic->name;
+  std::string specializedName = resolvedName + "__pk";
+  if (argTypes.empty()) {
+    specializedName += "_0_" +
+                       sanitizeTypeName(packParam->type
+                                            ? packParam->type->toString()
+                                            : std::string("empty"));
+  } else {
+    for (const auto &type : argTypes) {
+      specializedName += "_" +
+                         sanitizeTypeName(type ? type->toString()
+                                               : std::string("unknown"));
+    }
+  }
+  auto existing = packSpecializations_.find(specializedName);
+  if (existing != packSpecializations_.end()) {
+    return existing->second;
+  }
+
+  auto cloned = ast::cloneFunctionWithSubst(generic, subst, specializedName);
+  ast::FunctionDecl *raw = cloned.get();
+  ast::Parameter *clonedPack = nullptr;
+  if (packParamIndex < cloned->params.size()) {
+    clonedPack = dynamic_cast<ast::Parameter *>(
+        cloned->params[packParamIndex].get());
+  }
+  if (!clonedPack) {
+    error("Internal error: missing cloned variadic pack parameter", *generic);
+    return nullptr;
+  }
+
+  std::vector<std::string> packValueNames;
+  std::string packName = packParam->name;
+  size_t packArgCount = argTypes.size() - packParamIndex;
+  std::vector<std::unique_ptr<ast::Node>> expandedParams;
+  for (size_t i = 0; i < packParamIndex; ++i) {
+    expandedParams.push_back(std::move(cloned->params[i]));
+  }
+  for (size_t i = 0; i < packArgCount; ++i) {
+    auto paramCopy = ast::cloneParameterWithSubst(clonedPack, {});
+    paramCopy->name = "__pk_" + packName + "_" + std::to_string(i);
+    paramCopy->isVariadic = false;
+    packValueNames.push_back(paramCopy->name);
+    expandedParams.push_back(std::move(paramCopy));
+  }
+  cloned->params = std::move(expandedParams);
+  cloned->isVariadic = false;
+
+  auto parseFoldOp = [](const std::string &op)
+      -> std::optional<ast::BinaryExpr::Op> {
+    if (op == "+") return ast::BinaryExpr::Op::Add;
+    if (op == "-") return ast::BinaryExpr::Op::Sub;
+    if (op == "*") return ast::BinaryExpr::Op::Mul;
+    if (op == "/") return ast::BinaryExpr::Op::Div;
+    if (op == "%") return ast::BinaryExpr::Op::Mod;
+    if (op == "&") return ast::BinaryExpr::Op::And;
+    if (op == "|") return ast::BinaryExpr::Op::Or;
+    if (op == "^") return ast::BinaryExpr::Op::Xor;
+    if (op == "<<") return ast::BinaryExpr::Op::Shl;
+    if (op == ">>") return ast::BinaryExpr::Op::Shr;
+    if (op == "<") return ast::BinaryExpr::Op::Lt;
+    if (op == "<=") return ast::BinaryExpr::Op::Le;
+    if (op == ">") return ast::BinaryExpr::Op::Gt;
+    if (op == ">=") return ast::BinaryExpr::Op::Ge;
+    if (op == "==") return ast::BinaryExpr::Op::Eq;
+    if (op == "!=") return ast::BinaryExpr::Op::Ne;
+    if (op == "&&") return ast::BinaryExpr::Op::LogicAnd;
+    if (op == "||") return ast::BinaryExpr::Op::LogicOr;
+    return std::nullopt;
+  };
+
+  std::function<bool(std::unique_ptr<ast::Expression> &)> rewriteExpr;
+  std::function<bool(ast::Statement *)> rewriteStmt;
+
+  rewriteExpr = [&](std::unique_ptr<ast::Expression> &expr) -> bool {
+    if (!expr) {
+      return true;
+    }
+    if (auto *id = dynamic_cast<ast::Identifier *>(expr.get())) {
+      if (id->name == packName) {
+        error("Variadic pack '" + packName +
+                  "' must be used in a fold expression or call expansion",
+              *id);
+        return false;
+      }
+      return true;
+    }
+    if (auto *fold = dynamic_cast<ast::FoldExpr *>(expr.get())) {
+      auto *packId = dynamic_cast<ast::Identifier *>(fold->expr.get());
+      if (packId && packId->name == packName) {
+        if (packValueNames.empty()) {
+          error("Cannot fold over empty variadic pack '" + packName + "'",
+                *fold);
+          return false;
+        }
+        auto op = parseFoldOp(fold->op);
+        if (!op) {
+          error("Unsupported fold operator '" + fold->op + "'", *fold);
+          return false;
+        }
+        auto makeBinary = [&](std::unique_ptr<ast::Expression> left,
+                              std::unique_ptr<ast::Expression> right) {
+          return std::make_unique<ast::BinaryExpr>(
+              std::move(left), *op, std::move(right));
+        };
+        if (packValueNames.size() == 1) {
+          expr = std::make_unique<ast::Identifier>(packValueNames[0]);
+          return true;
+        }
+        if (fold->foldType == ast::FoldExpr::FoldType::Right) {
+          std::unique_ptr<ast::Expression> acc =
+              std::make_unique<ast::Identifier>(packValueNames.back());
+          for (size_t i = packValueNames.size() - 1; i > 0; --i) {
+            acc = makeBinary(
+                std::make_unique<ast::Identifier>(packValueNames[i - 1]),
+                std::move(acc));
+          }
+          expr = std::move(acc);
+          return true;
+        }
+        if (fold->foldType == ast::FoldExpr::FoldType::Left) {
+          std::unique_ptr<ast::Expression> acc =
+              std::make_unique<ast::Identifier>(packValueNames[0]);
+          for (size_t i = 1; i < packValueNames.size(); ++i) {
+            acc = makeBinary(
+                std::move(acc),
+                std::make_unique<ast::Identifier>(packValueNames[i]));
+          }
+          expr = std::move(acc);
+          return true;
+        }
+        error("Unsupported binary fold expression", *fold);
+        return false;
+      }
+      if (!rewriteExpr(fold->expr)) {
+        return false;
+      }
+      if (fold->right && !rewriteExpr(fold->right)) {
+        return false;
+      }
+      return true;
+    }
+    if (auto *call = dynamic_cast<ast::CallExpr *>(expr.get())) {
+      if (!rewriteExpr(call->callee)) {
+        return false;
+      }
+      std::vector<std::unique_ptr<ast::Expression>> newArgs;
+      for (auto &arg : call->args) {
+        if (auto *expansion =
+                dynamic_cast<ast::ExpansionExpr *>(arg.get())) {
+          if (auto *packId =
+                  dynamic_cast<ast::Identifier *>(expansion->expr.get());
+              packId && packId->name == packName) {
+            for (const auto &valueName : packValueNames) {
+              newArgs.push_back(std::make_unique<ast::Identifier>(valueName));
+            }
+            continue;
+          }
+        }
+        if (!rewriteExpr(arg)) {
+          return false;
+        }
+        newArgs.push_back(std::move(arg));
+      }
+      call->args = std::move(newArgs);
+      return true;
+    }
+    if (auto *expansion = dynamic_cast<ast::ExpansionExpr *>(expr.get())) {
+      if (auto *packId =
+              dynamic_cast<ast::Identifier *>(expansion->expr.get());
+          packId && packId->name == packName) {
+        error("Variadic pack expansion is only supported in call arguments",
+              *expansion);
+        return false;
+      }
+      return rewriteExpr(expansion->expr);
+    }
+    if (auto *binary = dynamic_cast<ast::BinaryExpr *>(expr.get())) {
+      return rewriteExpr(binary->left) && rewriteExpr(binary->right);
+    }
+    if (auto *unary = dynamic_cast<ast::UnaryExpr *>(expr.get())) {
+      return rewriteExpr(unary->expr);
+    }
+    if (auto *member = dynamic_cast<ast::MemberExpr *>(expr.get())) {
+      return rewriteExpr(member->object);
+    }
+    if (auto *subscript = dynamic_cast<ast::SubscriptExpr *>(expr.get())) {
+      return rewriteExpr(subscript->object) && rewriteExpr(subscript->index);
+    }
+    if (auto *cast = dynamic_cast<ast::CastExpr *>(expr.get())) {
+      return rewriteExpr(cast->expr);
+    }
+    if (auto *cond = dynamic_cast<ast::ConditionalExpr *>(expr.get())) {
+      return rewriteExpr(cond->condition) && rewriteExpr(cond->thenExpr) &&
+             rewriteExpr(cond->elseExpr);
+    }
+    if (auto *tuple = dynamic_cast<ast::TupleExpr *>(expr.get())) {
+      for (auto &element : tuple->elements) {
+        if (!rewriteExpr(element)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *arrayInit = dynamic_cast<ast::ArrayInitExpr *>(expr.get())) {
+      if (arrayInit->isRepeat()) {
+        return rewriteExpr(arrayInit->repeatValue) &&
+               rewriteExpr(arrayInit->repeatCount);
+      }
+      for (auto &element : arrayInit->elements) {
+        if (!rewriteExpr(element)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *structInit = dynamic_cast<ast::StructInitExpr *>(expr.get())) {
+      for (auto &field : structInit->fields) {
+        if (!rewriteExpr(field.second)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *newExpr = dynamic_cast<ast::NewExpr *>(expr.get())) {
+      for (auto &arg : newExpr->args) {
+        if (!rewriteExpr(arg)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *deleteExpr = dynamic_cast<ast::DeleteExpr *>(expr.get())) {
+      return rewriteExpr(deleteExpr->expr);
+    }
+    return true;
+  };
+
+  rewriteStmt = [&](ast::Statement *stmt) -> bool {
+    if (!stmt) {
+      return true;
+    }
+    if (auto *compound = dynamic_cast<ast::CompoundStmt *>(stmt)) {
+      for (auto &child : compound->statements) {
+        auto *childStmt = dynamic_cast<ast::Statement *>(child.get());
+        if (childStmt && !rewriteStmt(childStmt)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *exprStmt = dynamic_cast<ast::ExprStmt *>(stmt)) {
+      return rewriteExpr(exprStmt->expr);
+    }
+    if (auto *ret = dynamic_cast<ast::ReturnStmt *>(stmt)) {
+      return rewriteExpr(ret->expr);
+    }
+    if (auto *varStmt = dynamic_cast<ast::VariableStmt *>(stmt)) {
+      return varStmt->declaration
+                 ? rewriteExpr(varStmt->declaration->initializer)
+                 : true;
+    }
+    if (auto *ifStmt = dynamic_cast<ast::IfStmt *>(stmt)) {
+      return rewriteExpr(ifStmt->condition) &&
+             rewriteStmt(ifStmt->thenBranch.get()) &&
+             rewriteStmt(ifStmt->elseBranch.get());
+    }
+    if (auto *whileStmt = dynamic_cast<ast::WhileStmt *>(stmt)) {
+      return rewriteExpr(whileStmt->condition) &&
+             rewriteStmt(whileStmt->body.get());
+    }
+    if (auto *doWhile = dynamic_cast<ast::DoWhileStmt *>(stmt)) {
+      return rewriteStmt(doWhile->body.get()) &&
+             rewriteExpr(doWhile->condition);
+    }
+    if (auto *forStmt = dynamic_cast<ast::ForStmt *>(stmt)) {
+      if (forStmt->init) {
+        if (auto *initDecl =
+                dynamic_cast<ast::VariableDecl *>(forStmt->init.get())) {
+          if (!rewriteExpr(initDecl->initializer)) {
+            return false;
+          }
+        } else if (auto *initStmt =
+                       dynamic_cast<ast::Statement *>(forStmt->init.get())) {
+          if (!rewriteStmt(initStmt)) {
+            return false;
+          }
+        }
+      }
+      return rewriteExpr(forStmt->condition) &&
+             rewriteExpr(forStmt->update) &&
+             rewriteStmt(forStmt->body.get());
+    }
+    if (auto *throwStmt = dynamic_cast<ast::ThrowStmt *>(stmt)) {
+      return rewriteExpr(throwStmt->expr);
+    }
+    return true;
+  };
+
+  if (cloned->body) {
+    auto *bodyStmt = dynamic_cast<ast::Statement *>(cloned->body.get());
+    if (bodyStmt && !rewriteStmt(bodyStmt)) {
+      return nullptr;
+    }
+  }
+  if (cloned->arrowExpr && !rewriteExpr(cloned->arrowExpr)) {
+    return nullptr;
+  }
+
+  packSpecializations_[specializedName] = raw;
+  instantiatedFunctions_.insert(specializedName);
+  functionSpecializations_.push_back(std::move(cloned));
+
   registeringGenericSpecialization_ = true;
   analyzeFunctionDecl(raw, nullptr, false);
   registeringGenericSpecialization_ = false;
@@ -7025,6 +7482,48 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
       }
       return {"", nullptr};
     };
+
+    auto resolvePackFunction =
+        [&](const std::string &lookupName)
+        -> std::pair<std::string, ast::FunctionDecl *> {
+      auto it = packFunctions_.find(lookupName);
+      if (it != packFunctions_.end()) {
+        return {lookupName, it->second};
+      }
+      if (!currentModulePrefix_.empty()) {
+        std::string prefixedName = currentModulePrefix_ + lookupName;
+        it = packFunctions_.find(prefixedName);
+        if (it != packFunctions_.end()) {
+          return {prefixedName, it->second};
+        }
+      }
+      for (const auto &alias : moduleFunctionAliases_) {
+        if (alias.name == lookupName) {
+          it = packFunctions_.find(alias.linkName);
+          if (it != packFunctions_.end()) {
+            return {alias.linkName, it->second};
+          }
+        }
+      }
+      return {"", nullptr};
+    };
+
+    // 具名变参参数包函数：按实际实参数量和类型单态化为固定参数函数。
+    if (auto resolvedPack = resolvePackFunction(identifier->name);
+        resolvedPack.second != nullptr) {
+      if (!identifier->templateArgs.empty()) {
+        error("Explicit template arguments on variadic pack function '" +
+                  identifier->name + "' are not supported yet",
+              *callExpr);
+        return nullptr;
+      }
+      if (auto *specialized = specializePackFunction(
+              resolvedPack.first, resolvedPack.second, argTypes)) {
+        identifier->name = specialized->name;
+      } else {
+        return nullptr;
+      }
+    }
 
     // 隐式泛型调用：按形参类型模式从实参类型推导模板参数。
     if (identifier->templateArgs.empty()) {

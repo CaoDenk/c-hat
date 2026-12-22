@@ -722,6 +722,18 @@ void LLVMCodeGenerator::generate(std::unique_ptr<ast::Program> program) {
       if (!funcDecl->templateParams.empty()) {
         continue; // 泛型声明由语义层单态化后追加的副本生成
       }
+      // 具名变参参数包函数同样由语义层按实参单态化后追加，这里跳过原声明。
+      bool isPackFunction = false;
+      if (!funcDecl->params.empty()) {
+        if (auto *lastParam = dynamic_cast<ast::Parameter *>(
+                funcDecl->params.back().get())) {
+          isPackFunction = lastParam->isVariadic && !lastParam->name.empty() &&
+                           lastParam->type != nullptr;
+        }
+      }
+      if (isPackFunction) {
+        continue;
+      }
       c_hat::debugStream() << "Debug: Creating prototype for function: " << funcDecl->name
                 << std::endl;
       createFunctionPrototype(funcDecl.get());

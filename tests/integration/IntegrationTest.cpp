@@ -4570,6 +4570,75 @@ TEST_CASE("Integration: string interpolation rejects unsupported float",
       stdlibDir) == -2);
 }
 
+TEST_CASE("Integration: variadic pack fold and expansion",
+          "[integration][generics][fold][expansion]") {
+  REQUIRE(compileAndRun(
+      "func sum_ints(int... nums) -> int {\n"
+      "    return (... + nums);\n"
+      "}\n"
+      "func sub_left(int... nums) -> int {\n"
+      "    return (... - nums);\n"
+      "}\n"
+      "func sub_right(int... nums) -> int {\n"
+      "    return (nums - ...);\n"
+      "}\n"
+      "func all_true(bool... flags) -> bool {\n"
+      "    return (flags && ...);\n"
+      "}\n"
+      "func weighted(int a, int... nums) -> int {\n"
+      "    return a + (... + nums);\n"
+      "}\n"
+      "func count(int... xs) -> int {\n"
+      "    return 7;\n"
+      "}\n"
+      "func call_three(int a, int b, int c) -> int {\n"
+      "    return a * 100 + b * 10 + c;\n"
+      "}\n"
+      "func forward(int... xs) -> int {\n"
+      "    return call_three(xs...);\n"
+      "}\n"
+      "func sum_generic<T...>(T... values) -> T {\n"
+      "    return (values + ...);\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (sum_ints(1, 2, 3) != 6) { return 1; }\n"
+      "    if (sum_ints(10) != 10) { return 2; }\n"
+      "    if (sub_left(10, 3, 2) != 5) { return 3; }\n"
+      "    if (sub_right(10, 3, 2) != 9) { return 4; }\n"
+      "    if (!all_true(true, true, true)) { return 5; }\n"
+      "    if (all_true(true, false, true)) { return 6; }\n"
+      "    if (weighted(10, 1, 2, 3) != 16) { return 7; }\n"
+      "    if (weighted(5, 8) != 13) { return 8; }\n"
+      "    if (count() != 7) { return 9; }\n"
+      "    if (count(1, 2, 3) != 7) { return 10; }\n"
+      "    if (forward(4, 2, 7) != 427) { return 11; }\n"
+      "    if (sum_generic(1, 2, 3, 4) != 10) { return 12; }\n"
+      "    double d = sum_generic(1.5, 2.25);\n"
+      "    if (d < 3.74 || d > 3.76) { return 13; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // pack 不能脱离开折叠或实参展开直接作为值使用。
+  REQUIRE(compileAndRun(
+      "func bad(int... xs) -> int { return xs; }\n"
+      "func main() -> int { return bad(1, 2); }\n") == -2);
+  REQUIRE(compileAndRun(
+      "func bad(int... xs) -> int {\n"
+      "    int y = xs...;\n"
+      "    return y;\n"
+      "}\n"
+      "func main() -> int { return bad(1, 2); }\n") == -2);
+  // 同质类型 pack 推导要求所有实参类型一致。
+  REQUIRE(compileAndRun(
+      "func sum_generic<T...>(T... values) -> T {\n"
+      "    return (values + ...);\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    double d = sum_generic(1, 2.0);\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: as checked class downcast",
           "[integration][cast][class]") {
   REQUIRE(compileAndRun(

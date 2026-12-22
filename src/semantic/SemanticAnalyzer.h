@@ -82,6 +82,9 @@ private:
 
   // 泛型单态化
   std::unordered_map<std::string, ast::FunctionDecl *> genericFunctions_;
+  // 具名变参参数包函数：名称 -> 声明。
+  std::unordered_map<std::string, ast::FunctionDecl *> packFunctions_;
+  std::unordered_map<std::string, ast::FunctionDecl *> packSpecializations_;
 
   // 接口默认实现：接口名 -> 方法名 -> 默认方法声明。
   std::unordered_map<std::string,
@@ -105,6 +108,9 @@ private:
   ast::FunctionDecl *instantiateGenericFunction(
       const std::string &name,
       const std::vector<ast::Type *> &typeArgs);
+  ast::FunctionDecl *specializePackFunction(
+      const std::string &lookupName, ast::FunctionDecl *generic,
+      const std::vector<std::shared_ptr<types::Type>> &argTypes);
   std::shared_ptr<types::Type>
   instantiateGenericClass(const std::string &name,
                           const std::vector<ast::Type *> &typeArgs);

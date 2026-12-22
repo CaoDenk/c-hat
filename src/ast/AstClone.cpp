@@ -558,6 +558,11 @@ std::unique_ptr<Type> cloneTypeImpl(const Type *type, const TypeSubst &subst) {
 
 } // namespace
 
+std::unique_ptr<Parameter>
+cloneParameterWithSubst(const Parameter *param, const TypeSubst &subst) {
+  return cloneParameter(param, subst);
+}
+
 std::unique_ptr<Type> cloneTypeWithSubst(const Type *type,
                                          const TypeSubst &subst) {
   return cloneTypeImpl(type, subst);

@@ -37,6 +37,9 @@ std::unique_ptr<FunctionDecl>
 cloneFunctionWithSubst(const FunctionDecl *func, const TypeSubst &subst,
                        const std::string &newName);
 
+std::unique_ptr<Parameter>
+cloneParameterWithSubst(const Parameter *param, const TypeSubst &subst);
+
 std::unique_ptr<ClassDecl>
 cloneClassWithSubst(const ClassDecl *cls, const TypeSubst &subst,
                     const std::string &newName);
