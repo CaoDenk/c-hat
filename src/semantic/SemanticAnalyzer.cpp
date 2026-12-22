@@ -1241,6 +1241,20 @@ bool SemanticAnalyzer::isAwaitableType(
   return true;
 }
 
+static std::vector<std::string>
+collectDeclAttributeNames(const ast::Declaration *decl) {
+  std::vector<std::string> names;
+  if (!decl) {
+    return names;
+  }
+  for (const auto &attr : decl->attributes) {
+    if (attr && !attr->name.empty()) {
+      names.push_back(attr->name);
+    }
+  }
+  return names;
+}
+
 void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
   ModulePrefixGuard moduleGuard(currentModulePrefix_, classDecl->modulePrefix);
   // 保存当前的类名
@@ -1879,6 +1893,7 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
       auto visibility = parseVisibility({varDecl->specifiers});
       fieldMeta.isPublic = (visibilityToAccessModifier(visibility) == types::AccessModifier::Public);
       fieldMeta.isMutable = true;
+      fieldMeta.attributes = collectDeclAttributeNames(varDecl);
       metadata.fields.push_back(fieldMeta);
       metadata.size += 8;
     } else if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(member.get())) {
@@ -1890,6 +1905,7 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
       methodMeta.isPublic = (visibilityToAccessModifier(visibility) == types::AccessModifier::Public);
       methodMeta.isStatic = funcDecl->isStatic;
       methodMeta.isVirtual = (funcDecl->specifiers.find("virtual") != std::string::npos);
+      methodMeta.attributes = collectDeclAttributeNames(funcDecl);
       metadata.methods.push_back(methodMeta);
     }
   }
@@ -2597,6 +2613,7 @@ void SemanticAnalyzer::analyzeStructDecl(ast::StructDecl *structDecl) {
       fieldMeta.offset = metadata.size;
       fieldMeta.isPublic = (access == types::AccessModifier::Public);
       fieldMeta.isMutable = true;
+      fieldMeta.attributes = collectDeclAttributeNames(varDecl);
       metadata.fields.push_back(fieldMeta);
       metadata.size += 8;
     } else if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(member.get())) {
@@ -2649,6 +2666,7 @@ void SemanticAnalyzer::analyzeStructDecl(ast::StructDecl *structDecl) {
       methodMeta.isPublic = true;
       methodMeta.isStatic = false;
       methodMeta.isVirtual = false;
+      methodMeta.attributes = collectDeclAttributeNames(funcDecl);
       metadata.methods.push_back(methodMeta);
     }
   }
@@ -4327,6 +4345,48 @@ std::unique_ptr<ast::Expression> rewriteMetaExpr(
     return expr;
   }
   if (auto *call = dynamic_cast<ast::CallExpr *>(expr.get())) {
+    // field.has_attr("Name") / method.has_attr("Name") 编译期折叠。
+    if (auto *calleeMember =
+            dynamic_cast<ast::MemberExpr *>(call->callee.get())) {
+      if (calleeMember->member == "has_attr") {
+        if (auto *objIdent =
+                dynamic_cast<ast::Identifier *>(calleeMember->object.get());
+            objIdent && objIdent->name == loopVar && call->args.size() == 1) {
+          if (auto *argLit =
+                  dynamic_cast<ast::Literal *>(call->args[0].get());
+              argLit && argLit->type == ast::Literal::Type::String) {
+            std::string wanted = argLit->value;
+            if (wanted.size() >= 2 && wanted.front() == '"' &&
+                wanted.back() == '"') {
+              wanted = wanted.substr(1, wanted.size() - 2);
+            }
+            bool found = false;
+            auto attrIt = props.find("__attr_names");
+            if (attrIt != props.end() && !attrIt->second.value.empty()) {
+              const std::string &joined = attrIt->second.value;
+              size_t start = 0;
+              while (start <= joined.size()) {
+                size_t comma = joined.find(',', start);
+                std::string candidate =
+                    joined.substr(start, comma == std::string::npos
+                                             ? std::string::npos
+                                             : comma - start);
+                if (candidate == wanted) {
+                  found = true;
+                  break;
+                }
+                if (comma == std::string::npos) {
+                  break;
+                }
+                start = comma + 1;
+              }
+            }
+            return std::make_unique<ast::Literal>(
+                ast::Literal::Type::Boolean, found ? "true" : "false");
+          }
+        }
+      }
+    }
     call->callee = rewriteMetaExpr(std::move(call->callee), loopVar, props,
                                    isFieldLoop, fieldName, indexVarName);
     for (auto &arg : call->args) {
@@ -4729,6 +4789,20 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
           MetaPropertyMap props;
           props["index"] = {ast::Literal::Type::Integer, std::to_string(idx)};
           std::string entryName;
+          auto setAttributeProps = [&](const std::vector<std::string> &attrs) {
+            props["attr_count"] = {ast::Literal::Type::Integer,
+                                   std::to_string(attrs.size())};
+            std::string joined;
+            for (size_t ai = 0; ai < attrs.size(); ++ai) {
+              if (ai > 0) {
+                joined += ",";
+              }
+              joined += attrs[ai];
+            }
+            props["attrs"] = {ast::Literal::Type::String,
+                              "\"" + escapeLiteral(joined) + "\""};
+            props["__attr_names"] = {ast::Literal::Type::String, joined};
+          };
           if (isFieldLoop) {
             const auto &field = metadata->fields[idx];
             entryName = field.name;
@@ -4742,6 +4816,7 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
                                    field.isMutable ? "true" : "false"};
             props["type"] = {ast::Literal::Type::String,
                              "\"" + escapeLiteral(field.typeName) + "\""};
+            setAttributeProps(field.attributes);
           } else {
             const auto &method = metadata->methods[idx];
             entryName = method.name;
@@ -4755,6 +4830,7 @@ SemanticAnalyzer::buildUnrolledComptimeFor(ast::ForStmt *forStmt,
                                   method.isStatic ? "true" : "false"};
             props["is_virtual"] = {ast::Literal::Type::Boolean,
                                    method.isVirtual ? "true" : "false"};
+            setAttributeProps(method.attributes);
           }
           auto clonedBody =
               ast::cloneStmtWithSubst(forStmt->body.get(), {});

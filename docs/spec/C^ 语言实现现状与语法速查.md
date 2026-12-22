@@ -355,7 +355,7 @@ extern "C" {
 | `comptime if (const_expr)` | 语义阶段常量折叠，只分析/生成选中分支，未选分支不参与语义检查与 codegen；条件必须为常量布尔表达式（字面量、`const bool`、整数常量比较/逻辑运算） |
 | `comptime for` | 语义阶段展开为独立迭代块 `{ const int i = k; body }`；普通计数循环要求 init 为常量整数变量声明、条件可常量求值、update 支持 `i = expr`、复合赋值与 `i++/++i/i--/--i`；范围 foreach 支持 `comptime for (let i : a..b)` / `..=` 与 `comptime foreach (var idx, var v : a..b)`（可带索引变量），上下界须为常量整数表达式；上限 4096 次；展开后 `comptime if` 可读取当轮常量循环变量。支持作用于 comptime 循环的 `break/continue`（通过每轮运行时保护标志与包装 do-while 实现，不影响嵌套运行时/嵌套 comptime 循环自身的跳转）。尚未支持反射元组遍历 |
 | 编译期反射元数据 `@T.xxx` | `@T.size` / `@T.align` / `@T.field_count` / `@T.method_count` / `@T.name` / `@T.is_struct` / `@T.is_class` / `@T.is_enum` / `@T.is_primitive` / `@T.is_integer` / `@T.is_float` / `@T.is_pointer` / `@T.is_reference` / `@T.is_nullable` 在 codegen 直接折叠为常量；同时支持 `@typeof(expr).xxx` 与 `@T.field_count()` 调用形态 |
-| 编译期反射元组 `@T.fields` / `@T.methods`、`@typeof(expr).fields` | `comptime for/foreach (var f : @T.fields)` 与 `@T.methods` 在语义期展开为独立迭代块；字段元对象支持 `.name` / `.type` / `.offset` / `.index` / `.is_public` / `.is_mutable`，方法元对象支持 `.name` / `.param_count` / `.index` / `.is_public` / `.is_static` / `.is_virtual`；`obj.[field]` 改写为具名字段访问（可读写）；`comptime if` 支持字段/方法名字面量字符串 `==`/`!=` 比较，以及 `field.type == typeof(int)` / `typeof(long) == field.type` 这类内置类型比较（`typeof(内置类型关键字)` 解析为类型目标）。尚未支持属性/特性元数据与通用 Fold/Expansion |
+| 编译期反射元组 `@T.fields` / `@T.methods`、`@typeof(expr).fields` | `comptime for/foreach (var f : @T.fields)` 与 `@T.methods` 在语义期展开为独立迭代块；字段元对象支持 `.name` / `.type` / `.offset` / `.index` / `.is_public` / `.is_mutable` / `.attr_count` / `.attrs` / `.has_attr("Name")`，方法元对象支持 `.name` / `.param_count` / `.index` / `.is_public` / `.is_static` / `.is_virtual` / `.attr_count` / `.attrs` / `.has_attr("Name")`（特性元数据 v1 记录应用在字段/方法声明上的 `[Attr]` 名称列表）；`obj.[field]` 改写为具名字段访问（可读写）；`comptime if` 支持字段/方法名字面量字符串 `==`/`!=` 比较，以及 `field.type == typeof(int)` / `typeof(long) == field.type` 这类内置类型比较（`typeof(内置类型关键字)` 解析为类型目标）。尚未支持特性参数值反射与通用 Fold/Expansion |
 | 反射 `Fold` / `Expansion` | codegen 仍是 “not implemented” |
 | 协程 `await/yield` | 只有部分语法/分析 |
 
@@ -440,7 +440,7 @@ extern "C" {
 
 ### 单元测试覆盖
 
-现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 100 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数、泛型隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开，共 347 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
+现有单元测试主要验证 lexer/parser/semantic/AST 形状；`tests/integration` 已有 100 个端到端用例（函数、循环、类、结构体、match、foreach、异常、catch 类型匹配、defer 展开、SEH IR 形态、原生 exe 默认 SEH 展开、异步 SEH 硬件异常穿帧、defer/析构清理期抛异常与 `--eh` 解析矩阵、数组/切片、元组、do-while/goto/enum、属性/继承/static/析构、虚方法/接口/模块、字符串插值、`as` 安全转换、拷贝/移动构造函数、泛型隐式构造、comptime for/foreach 展开、编译期反射元数据常量与 `@T.fields`/`@T.methods` 元组展开（含字段/方法 `[Attr]` 特性元数据 `attr_count`/`attrs`/`has_attr`），共 348 条断言）；`tests/type_lowering` 另有 4 个用例 / 50 条断言覆盖 `TypeLowering`（ADR 008）。`Integration: FFI out reference` 依赖 POSIX `gettimeofday`，仅在非 Windows 构建启用。不要把“单测通过”等同于“端到端可用”。
 
 ### 文档里出现过、但当前实现不支持
 

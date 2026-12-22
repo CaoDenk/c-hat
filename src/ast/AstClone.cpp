@@ -4,6 +4,7 @@
 #include "declarations/FunctionDecl.h"
 #include "declarations/StructDecl.h"
 #include "declarations/VariableDecl.h"
+#include "others/AttributeApplication.h"
 #include "others/Parameter.h"
 #include "statements/CompoundStmt.h"
 #include "statements/ComptimeForStmt.h"
@@ -40,6 +41,31 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
 std::unique_ptr<Statement> cloneStmtImpl(const Statement *stmt,
                                          const TypeSubst &subst);
 
+std::vector<std::unique_ptr<AttributeApplication>>
+cloneAttributes(const std::vector<std::unique_ptr<AttributeApplication>> &attrs,
+                const TypeSubst &subst) {
+  std::vector<std::unique_ptr<AttributeApplication>> clonedAttrs;
+  for (const auto &attr : attrs) {
+    if (!attr) {
+      continue;
+    }
+    auto attrCopy = std::make_unique<AttributeApplication>(attr->name);
+    for (const auto &arg : attr->arguments) {
+      if (!arg) {
+        continue;
+      }
+      std::unique_ptr<Expression> argValue;
+      if (arg->value) {
+        argValue = cloneExprImpl(arg->value.get(), subst);
+      }
+      attrCopy->addArgument(std::make_unique<AttributeArgument>(
+          arg->name, std::move(argValue)));
+    }
+    clonedAttrs.push_back(std::move(attrCopy));
+  }
+  return clonedAttrs;
+}
+
 std::unique_ptr<VariableDecl> cloneVariableDecl(const VariableDecl *decl,
                                                 const TypeSubst &subst) {
   std::unique_ptr<Node> type;
@@ -52,9 +78,11 @@ std::unique_ptr<VariableDecl> cloneVariableDecl(const VariableDecl *decl,
   if (decl->initializer) {
     initializer = cloneExprImpl(decl->initializer.get(), subst);
   }
-  return std::make_unique<VariableDecl>(
+  auto cloned = std::make_unique<VariableDecl>(
       decl->specifiers, decl->isLate, decl->kind, std::move(type), decl->name,
       std::move(initializer), decl->isConst, decl->isStatic);
+  cloned->attributes = cloneAttributes(decl->attributes, subst);
+  return cloned;
 }
 
 std::unique_ptr<Parameter> cloneParameter(const Parameter *param,
@@ -562,12 +590,14 @@ cloneFunctionWithSubst(const FunctionDecl *func, const TypeSubst &subst,
     baseCall = cloneExprImpl(func->baseCall.get(), subst);
   }
 
-  return std::make_unique<FunctionDecl>(
+  auto cloned = std::make_unique<FunctionDecl>(
       func->specifiers, newName,
       std::vector<std::unique_ptr<Node>>(), std::move(params),
       std::move(returnType), nullptr, nullptr, std::move(body),
       std::move(arrowExpr), func->isImmutable, std::move(baseCall),
       func->isVariadic, func->isStatic);
+  cloned->attributes = cloneAttributes(func->attributes, subst);
+  return cloned;
 }
 
 std::unique_ptr<ClassDecl>

@@ -600,6 +600,34 @@ TEST_CASE("Integration: comptime unrolls @T.fields and @T.methods",
       "    }\n"
       "    return r;\n"
       "}\n") == 31);
+
+  // 字段/方法上的 [Attr] 特性元数据：attr_count / attrs / has_attr()。
+  REQUIRE(compileAndRun(
+      "attribute Serial { id: int }\n"
+      "attribute Tag {}\n"
+      "struct Point {\n"
+      "    [Serial] int x;\n"
+      "    int y;\n"
+      "    [Serial] [Tag] int z;\n"
+      "}\n"
+      "class Box {\n"
+      "    [Serial] func value() -> int { return 7; }\n"
+      "    func other() -> int { return 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Point p = Point(1, 2, 3);\n"
+      "    int r = 0;\n"
+      "    comptime for (var f : @Point.fields) {\n"
+      "        if (f.attr_count > 0) { r += 10; }\n"
+      "        comptime if (f.has_attr(\"Serial\")) { r += p.[f]; }\n"
+      "        comptime if (f.attrs == \"Serial,Tag\") { r += 100; }\n"
+      "        comptime if (f.has_attr(\"Missing\")) { r += 1000; }\n"
+      "    }\n"
+      "    comptime for (var m : @Box.methods) {\n"
+      "        comptime if (m.has_attr(\"Serial\")) { r += 1000; }\n"
+      "    }\n"
+      "    return r;\n"
+      "}\n") == 1124);
 }
 
 TEST_CASE("Integration: foreach", "[integration][foreach]") {

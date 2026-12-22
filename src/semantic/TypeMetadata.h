@@ -13,6 +13,7 @@ struct FieldMetadata {
   size_t offset;
   bool isPublic;
   bool isMutable;
+  std::vector<std::string> attributes;
 };
 
 struct MethodMetadata {
@@ -22,6 +23,7 @@ struct MethodMetadata {
   bool isPublic;
   bool isStatic;
   bool isVirtual;
+  std::vector<std::string> attributes;
 };
 
 struct TypeMetadata {
