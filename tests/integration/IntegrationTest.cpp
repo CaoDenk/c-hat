@@ -1845,6 +1845,52 @@ TEST_CASE("Integration: temporary assignment selects move/copy operator and dest
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: by-value class parameter copy/move and destructor",
+          "[integration][parameter][copy][move][raii]") {
+  REQUIRE(compileAndRun(
+      "var copies = 0;\n"
+      "var moves = 0;\n"
+      "var closed = 0;\n"
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "    public C(C& other) { copies = copies + 1; v = other.v + 10; }\n"
+      "    public C(C~ other) { moves = moves + 1; v = other.v + 20; other.v = 0; }\n"
+      "    public ~C() { closed = closed + 1; }\n"
+      "}\n"
+      "func read(C c) -> int {\n"
+      "    if (c.v < 0) { return -1; }\n"
+      "    return c.v;\n"
+      "}\n"
+      "func throw_with(C c) -> int {\n"
+      "    throw 7;\n"
+      "    return c.v;\n"
+      "}\n"
+      "class Holder {\n"
+      "    public int offset;\n"
+      "    public Holder(int b) { offset = b; }\n"
+      "    public func take(C c) -> int { return offset + c.v; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        C a = C(5);\n"
+      "        if (read(a) != 15 || copies != 1) { return 1; }\n"
+      "        if (read(C(7)) != 7) { return 2; }\n"
+      "        Holder h = Holder(10);\n"
+      "        if (h.take(a) != 25 || copies != 2) { return 3; }\n"
+      "        C b = C(3);\n"
+      "        if (read(b~) != 23 || moves != 1) { return 4; }\n"
+      "        try {\n"
+      "            throw_with(a);\n"
+      "        } catch (int e) {\n"
+      "            if (e != 7 || copies != 3) { return 5; }\n"
+      "        }\n"
+      "    }\n"
+      "    if (closed != 6) { return 6; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: returning views of local stack storage is rejected",
           "[integration][lifetime]") {
   // 局部数组返回为切片 / 切片区间 / .ptr 指针。

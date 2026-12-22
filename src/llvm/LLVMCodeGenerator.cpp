@@ -2254,6 +2254,13 @@ llvm::Value *LLVMCodeGenerator::generateFunctionBody(
               builder()->CreateAlloca(arg->getType(), nullptr, param->name);
           builder()->CreateStore(arg, alloca);
           namedValues_[param->name] = alloca;
+          if (semanticModel_) {
+            if (auto *paramTypeNode =
+                    dynamic_cast<ast::Type *>(param->type.get())) {
+              registerDestructorForType(
+                  alloca, semanticModel_->getTypeNodeType(paramTypeNode));
+            }
+          }
         }
 
         ++argIt;
@@ -3140,6 +3147,13 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
               builder()->CreateAlloca(arg->getType(), nullptr, param->name);
           builder()->CreateStore(arg, alloca);
           namedValues_[param->name] = alloca;
+          if (semanticModel_) {
+            if (auto *paramTypeNode =
+                    dynamic_cast<ast::Type *>(param->type.get())) {
+              registerDestructorForType(
+                  alloca, semanticModel_->getTypeNodeType(paramTypeNode));
+            }
+          }
         }
       }
     }
@@ -6382,6 +6396,57 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
     funcName = ident->name;
   }
 
+  // 按值传递 class 实参：如果形参是 LLVM 结构体，且对应类定义了
+// 拷贝/移动构造，则在调用方构造参数副本并返回加载后的结构体值。
+  auto tryBuildByValueClassArg =
+      [&](std::unique_ptr<ast::Expression> &arg,
+          llvm::Type *paramTy) -> llvm::Value * {
+    if (!paramTy || !paramTy->isStructTy()) {
+      return nullptr;
+    }
+    std::string paramClassName =
+        llvm::cast<llvm::StructType>(paramTy)->getStructName().str();
+    if (paramClassName.empty() ||
+        !expressionMatchesClass(arg.get(), paramClassName) ||
+        (functions_.find(paramClassName + "__copy_ctor") == functions_.end() &&
+         functions_.find(paramClassName + "__move_ctor") == functions_.end())) {
+      return nullptr;
+    }
+    bool isMoveArg = false;
+    ast::Expression *innerArg = arg.get();
+    if (auto *unary = dynamic_cast<ast::UnaryExpr *>(arg.get());
+        unary && unary->op == ast::UnaryExpr::Op::Move) {
+      isMoveArg = true;
+      innerArg = unary->expr.get();
+    }
+    std::string ctorKey =
+        paramClassName + (isMoveArg ? "__move_ctor" : "__copy_ctor");
+    auto ctorIt = functions_.find(ctorKey);
+    if (ctorIt == functions_.end()) {
+      return nullptr;
+    }
+    llvm::Value *srcPtr = nullptr;
+    if (isMoveArg) {
+      if (auto *ident = dynamic_cast<ast::Identifier *>(innerArg)) {
+        auto valueIt = namedValues_.find(ident->name);
+        if (valueIt != namedValues_.end() && valueIt->second) {
+          srcPtr = valueIt->second;
+          disableDestructorFlagsForStorage(srcPtr);
+        }
+      }
+    } else if (dynamic_cast<ast::Identifier *>(innerArg) ||
+               dynamic_cast<ast::MemberExpr *>(innerArg) ||
+               dynamic_cast<ast::SubscriptExpr *>(innerArg)) {
+      srcPtr = getExpressionLValue(cloneExpression(innerArg));
+    }
+    if (!srcPtr) {
+      return nullptr;
+    }
+    llvm::AllocaInst *copyTemp = createEntryAlloca(paramTy, "arg.copy.tmp");
+    builder()->CreateCall(ctorIt->second, {copyTemp, srcPtr});
+    return builder()->CreateLoad(paramTy, copyTemp, "arg.copy.value");
+  };
+
   // 成员方法调用：obj.method(args) / ptr->method(args)
   if (auto *member =
           dynamic_cast<ast::MemberExpr *>(callExpr->callee.get())) {
@@ -6442,6 +6507,28 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
       }
     }
 
+    // 查找方法签名（含继承链），用于按值 class 形参的拷贝/移动构造。
+    llvm::Function *methodSigFn = nullptr;
+    size_t methodArgOffset = 1; // this
+    {
+      std::string ownerClass = className;
+      auto sigIt = functions_.find(ownerClass + "_" + member->member);
+      while (sigIt == functions_.end()) {
+        auto baseIt = classBaseNames_.find(ownerClass);
+        if (baseIt == classBaseNames_.end() || baseIt->second.empty()) {
+          break;
+        }
+        ownerClass = baseIt->second;
+        sigIt = functions_.find(ownerClass + "_" + member->member);
+      }
+      if (sigIt != functions_.end()) {
+        methodSigFn = sigIt->second;
+        if (sretFunctions_.count(sigIt->first) > 0) {
+          methodArgOffset = 2; // sret + this
+        }
+      }
+    }
+
     // 方法第一个参数是 this；把对象统一成指向结构体的指针。
     llvm::Value *thisPtr = object;
     if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(object)) {
@@ -6461,7 +6548,17 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
     std::vector<llvm::Value *> args;
     args.push_back(thisPtr);
     for (auto &arg : callExpr->args) {
-      llvm::Value *argValue = generateExpression(std::move(arg));
+      llvm::Value *argValue = nullptr;
+      if (methodSigFn && methodSigFn->getFunctionType() &&
+          methodArgOffset + (args.size() - 1) <
+              methodSigFn->getFunctionType()->getNumParams()) {
+        llvm::Type *paramTy = methodSigFn->getFunctionType()->getParamType(
+            methodArgOffset + (args.size() - 1));
+        argValue = tryBuildByValueClassArg(arg, paramTy);
+      }
+      if (!argValue) {
+        argValue = generateExpression(std::move(arg));
+      }
       if (!argValue) {
         error("Failed to generate method argument");
         return nullptr;
@@ -6674,8 +6771,30 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
 
   // 生成参数。数组标识符保留 alloca，以便按形参类型决定是按值加载
   // 还是构造切片视图，避免切片参数悄悄指向临时副本。
+  // 按值传递 class 形参时，若类定义拷贝/移动构造，则在调用方构造参数副本，
+  // 再按 ABI 传入结构体值；参数析构由被调函数负责。
+  llvm::Function *targetFn = nullptr;
+  size_t targetArgOffset = 0;
+  if (!callExpr->resolvedMangledName.empty()) {
+    auto targetIt = functions_.find(callExpr->resolvedMangledName);
+    if (targetIt != functions_.end()) {
+      targetFn = targetIt->second;
+      targetArgOffset =
+          sretFunctions_.count(callExpr->resolvedMangledName) > 0 ? 1 : 0;
+    }
+  }
   std::vector<llvm::Value *> args;
   for (auto &arg : callExpr->args) {
+    if (targetFn && targetFn->getFunctionType() &&
+        targetArgOffset + args.size() <
+            targetFn->getFunctionType()->getNumParams()) {
+      llvm::Type *paramTy = targetFn->getFunctionType()->getParamType(
+          targetArgOffset + args.size());
+      if (llvm::Value *copyVal = tryBuildByValueClassArg(arg, paramTy)) {
+        args.push_back(copyVal);
+        continue;
+      }
+    }
     if (auto *ident = dynamic_cast<ast::Identifier *>(arg.get())) {
       auto valueIt = namedValues_.find(ident->name);
       if (valueIt != namedValues_.end()) {
