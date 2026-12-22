@@ -3364,6 +3364,27 @@ TEST_CASE("Integration: catch type matching", "[integration][exception]") {
       "    catch (ErrorB^ e) { return e->code + 2; }\n"
       "    return 0;\n"
       "}\n") == 7);
+
+  // 结构体按值抛出/按值捕获：值被复制到全局异常存储，catch 参数加载出副本。
+  REQUIRE(compileAndRun(
+      "struct Err { int code; int extra; }\n"
+      "func fail() { throw Err(40, 2); }\n"
+      "func main() -> int {\n"
+      "    try { fail(); }\n"
+      "    catch (Err e) { return e.code + e.extra; }\n"
+      "    return 1;\n"
+      "}\n") == 42);
+
+  // 结构体异常经 catch 重新抛出后，外层 catch 仍能读取完整的结构体值。
+  REQUIRE(compileAndRun(
+      "struct Err { int code; int extra; }\n"
+      "func main() -> int {\n"
+      "    try {\n"
+      "        try { throw Err(20, 22); }\n"
+      "        catch (Err e) { throw; }\n"
+      "    } catch (Err e) { return e.code + e.extra; }\n"
+      "    return 1;\n"
+      "}\n") == 42);
 }
 
 TEST_CASE("Integration: block scope restores outer binding",

@@ -261,6 +261,17 @@ llvm::GlobalVariable *getOrCreateGlobal(llvm::Module *module, const char *name,
                                   initializer, name);
 }
 
+llvm::GlobalVariable *getExceptionStructStorageGlobal(llvm::Module *module) {
+  constexpr uint64_t kExceptionStructCapacity = 4096;
+  llvm::Type *bufferType = llvm::ArrayType::get(
+      llvm::Type::getInt8Ty(module->getContext()), kExceptionStructCapacity);
+  llvm::GlobalVariable *global = getOrCreateGlobal(
+      module, "c_hat_exception_struct_storage", bufferType,
+      llvm::Constant::getNullValue(bufferType));
+  global->setAlignment(llvm::Align(16));
+  return global;
+}
+
 llvm::GlobalVariable *getExceptionValueGlobal(llvm::Module *module) {
   return getOrCreateGlobal(
       module, "c_hat_exception_value",
@@ -442,6 +453,12 @@ llvm::Value *fromExceptionWord(llvm::IRBuilder<> *builder,
   }
   if (targetTy->isDoubleTy()) {
     return builder->CreateBitCast(word, targetTy, "exc.f64");
+  }
+  if (targetTy->isStructTy() || targetTy->isArrayTy()) {
+    llvm::Type *ptrTy = llvm::PointerType::getUnqual(builder->getContext());
+    llvm::Value *ptr =
+        builder->CreateIntToPtr(word, ptrTy, "exc.aggregate.ptr");
+    return builder->CreateLoad(targetTy, ptr, "exc.aggregate.load");
   }
   return llvm::Constant::getNullValue(targetTy);
 }
@@ -11559,11 +11576,74 @@ llvm::Value *LLVMCodeGenerator::generateThrowStmt(
   // 无表达式的 `throw;` 是重新抛出：保留当前异常值和类型标签，
   // 这样外层具体类型的 catch 仍能匹配原始异常。
   if (throwStmt->expr) {
+    std::shared_ptr<types::Type> thrownSemanticType;
+    if (semanticModel_) {
+      thrownSemanticType = getExpressionSemanticType(throwStmt->expr.get());
+    }
     llvm::Value *value = generateExpression(std::move(throwStmt->expr));
     if (!value) {
       value = llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0);
     }
-    llvm::Value *word = toExceptionWord(builder(), value);
+    llvm::Type *aggregateThrowType = nullptr;
+    if (thrownSemanticType) {
+      auto stripped = thrownSemanticType;
+      while (stripped &&
+             (stripped->isReference() || stripped->isReadonly())) {
+        if (stripped->isReference()) {
+          auto ref = std::dynamic_pointer_cast<types::ReferenceType>(stripped);
+          stripped = ref ? ref->getBaseType() : nullptr;
+        } else {
+          stripped = stripped->getBaseType();
+        }
+      }
+      if (stripped) {
+        llvm::Type *lowered = lowerSemanticType(stripped);
+        if (lowered &&
+            (lowered->isStructTy() || lowered->isArrayTy())) {
+          aggregateThrowType = lowered;
+        }
+      }
+    }
+    llvm::Value *word = nullptr;
+    if (aggregateThrowType) {
+      llvm::Value *sourcePtr = nullptr;
+      if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(value);
+          alloca && alloca->getAllocatedType() == aggregateThrowType) {
+        sourcePtr = alloca;
+      } else if (value->getType() == aggregateThrowType) {
+        llvm::AllocaInst *tmp =
+            createEntryAlloca(aggregateThrowType, "throw.agg.tmp");
+        builder()->CreateStore(value, tmp);
+        sourcePtr = tmp;
+      } else {
+        error("Unsupported aggregate value representation in throw",
+              throwStmt.get());
+        return nullptr;
+      }
+      uint64_t byteSize = module()
+                              ->getDataLayout()
+                              .getTypeAllocSize(aggregateThrowType)
+                              .getFixedValue();
+      if (byteSize > 4096) {
+        error("Thrown struct/array value exceeds exception storage limit "
+              "(4096 bytes)",
+              throwStmt.get());
+        return nullptr;
+      }
+      auto *buffer = getExceptionStructStorageGlobal(module());
+      llvm::Type *i32Ty = llvm::Type::getInt32Ty(context());
+      llvm::Value *zero32 = llvm::ConstantInt::get(i32Ty, 0);
+      llvm::Value *dst = builder()->CreateInBoundsGEP(
+          buffer->getValueType(), buffer, {zero32, zero32},
+          "throw.agg.dst");
+      llvm::Value *aggValue = builder()->CreateLoad(
+          aggregateThrowType, sourcePtr, "throw.agg.value");
+      builder()->CreateStore(aggValue, dst);
+      word = builder()->CreatePtrToInt(dst, llvm::Type::getInt64Ty(context()),
+                                       "throw.agg.ptr");
+    } else {
+      word = toExceptionWord(builder(), value);
+    }
     builder()->CreateStore(word, excValue);
     builder()->CreateStore(
         llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()),
