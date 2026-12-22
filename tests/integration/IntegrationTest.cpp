@@ -1257,6 +1257,69 @@ TEST_CASE("Integration: new array element lifecycle", "[integration][array][raii
       "}\n") == 3);
 }
 
+TEST_CASE("Integration: new array constructor arguments",
+          "[integration][array][ctor][copy][move][raii]") {
+  REQUIRE(compileAndRun(
+      "var copies = 0;\n"
+      "var moves = 0;\n"
+      "var closed = 0;\n"
+      "var total = 0;\n"
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; total = total + x; }\n"
+      "    public C(C& other) { copies = copies + 1; v = other.v + 10; total = total + v; }\n"
+      "    public C(C~ other) { moves = moves + 1; v = other.v + 20; total = total + v; other.v = 0; }\n"
+      "    public ~C() { closed = closed + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        C[] a = new C[3](7);\n"
+      "        if (a.len != 3 || total != 21) { return 1; }\n"
+      "        delete[] a;\n"
+      "        if (closed != 3) { return 2; }\n"
+      "        total = 0;\n"
+      "        C src = C(5);\n"
+      "        C[] b = new C[2](src);\n"
+      "        if (copies != 2 || src.v != 5 || total != 35) { return 3; }\n"
+      "        delete[] b;\n"
+      "        if (closed != 5) { return 4; }\n"
+      "        C tmp = C(1);\n"
+      "        C[] one = new C[1](tmp~);\n"
+      "        if (moves != 1 || total != 57) { return 5; }\n"
+      "        delete[] one;\n"
+      "        if (closed != 6) { return 6; }\n"
+      "        int n = 2;\n"
+      "        C[] c = new C[n](9);\n"
+      "        if (c.len != 2 || total != 75) { return 7; }\n"
+      "        delete[] c;\n"
+      "        if (closed != 8) { return 8; }\n"
+      "    }\n"
+      "    if (closed != 9) { return 9; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 移动构造同一源对象到多个元素是不允许的，元素数量非编译期常量 1 时报错。
+  REQUIRE(compileAndRun(
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    C a = C(1);\n"
+      "    C[] s = new C[2](a~);\n"
+      "    delete[] s;\n"
+      "    return 0;\n"
+      "}\n") == -2);
+
+  // 非 class 元素不支持带构造参数。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var s = new int[2](3);\n"
+      "    delete[] s;\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: repeat array initializer", "[integration][array]") {
   REQUIRE(compileAndRun(
       "func main() -> int {\n"

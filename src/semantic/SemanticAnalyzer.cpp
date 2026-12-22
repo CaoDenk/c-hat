@@ -8467,16 +8467,36 @@ SemanticAnalyzer::analyzeNewExpr(ast::NewExpr *newExpr) {
         error("new array size must be an integer expression", *newExpr);
         return nullptr;
       }
-      if (auto constSize = evaluateConstIntExpr(arrayType->size.get())) {
+      auto constSize = evaluateConstIntExpr(arrayType->size.get());
+      if (constSize) {
         if (*constSize < 0) {
           error("new array size must be a non-negative integer", *newExpr);
           return nullptr;
         }
       }
       if (!newExpr->args.empty()) {
-        error("new array expression cannot take constructor arguments",
-              *newExpr);
-        return nullptr;
+        if (!elementType->isClass()) {
+          error("new array constructor arguments require a class element type",
+                *newExpr);
+          return nullptr;
+        }
+        for (auto &arg : newExpr->args) {
+          if (!analyzeExpression(arg.get())) {
+            error("Invalid constructor argument", *newExpr);
+            return nullptr;
+          }
+        }
+        if (newExpr->args.size() == 1) {
+          if (auto *unary = dynamic_cast<ast::UnaryExpr *>(
+                  newExpr->args[0].get());
+              unary && unary->op == ast::UnaryExpr::Op::Move) {
+            if (!constSize || *constSize != 1) {
+              error("new array can only move-construct when element count is 1",
+                    *newExpr);
+              return nullptr;
+            }
+          }
+        }
       }
       return std::make_shared<types::SliceType>(elementType);
     }
