@@ -704,7 +704,19 @@ void SemanticAnalyzer::analyzeVariableDecl(ast::VariableDecl *varDecl) {
 
   // 分析初始化表达式
   if (varDecl->initializer) {
-    auto initType = analyzeExpression(varDecl->initializer.get());
+    std::shared_ptr<types::Type> initType;
+    if (auto *arrayInit =
+            dynamic_cast<ast::ArrayInitExpr *>(varDecl->initializer.get());
+        arrayInit && varType && (varType->isSlice() || varType->isArray())) {
+      // 将声明类型作为期望类型传入，支持多维/嵌套切片字面量上下文推断
+      // （例如 int[][] 中每行长度可以不同，int[2][2] 校验每维长度）。
+      initType = analyzeArrayInitExpr(arrayInit, varType);
+      if (initType) {
+        model_.setExpressionType(arrayInit, initType);
+      }
+    } else {
+      initType = analyzeExpression(varDecl->initializer.get());
+    }
     // 如果变量没有显式类型，则从初始化表达式推断类型
     if (!varType && initType) {
       varType = initType;
@@ -8969,7 +8981,34 @@ SemanticAnalyzer::analyzeLambdaExpr(ast::LambdaExpr *lambdaExpr) {
   return std::make_shared<types::FunctionType>(returnType, paramTypes);
 }
 std::shared_ptr<types::Type>
-SemanticAnalyzer::analyzeArrayInitExpr(ast::ArrayInitExpr *arrayInitExpr) {
+SemanticAnalyzer::analyzeArrayInitExpr(
+    ast::ArrayInitExpr *arrayInitExpr,
+    std::shared_ptr<types::Type> expectedType) {
+  auto stripWrappers = [](std::shared_ptr<types::Type> type) {
+    while (type && (type->isReadonly() || type->isReference())) {
+      if (type->isReadonly()) {
+        type = type->getBaseType();
+      } else {
+        auto reference =
+            std::dynamic_pointer_cast<types::ReferenceType>(type);
+        type = reference ? reference->getBaseType() : nullptr;
+      }
+    }
+    return type;
+  };
+  expectedType = stripWrappers(expectedType);
+
+  std::shared_ptr<types::Type> expectedElementType;
+  if (expectedType) {
+    if (auto slice =
+            std::dynamic_pointer_cast<types::SliceType>(expectedType)) {
+      expectedElementType = slice->getElementType();
+    } else if (auto array =
+                   std::dynamic_pointer_cast<types::ArrayType>(expectedType)) {
+      expectedElementType = array->getElementType();
+    }
+  }
+
   if (arrayInitExpr->isRepeat()) {
     auto elementType = analyzeExpression(arrayInitExpr->repeatValue.get());
     auto countType = analyzeExpression(arrayInitExpr->repeatCount.get());
@@ -8990,21 +9029,51 @@ SemanticAnalyzer::analyzeArrayInitExpr(ast::ArrayInitExpr *arrayInitExpr) {
     // 把折叠后的常量写回转义节点，后续 codegen（含 defer 克隆）只需按字面量读取。
     arrayInitExpr->repeatCount = std::make_unique<ast::Literal>(
         ast::Literal::Type::Integer, std::to_string(count));
-    if (!elementType->isPrimitive() && !elementType->isPointer()) {
+    if (expectedElementType) {
+      if (!isTypeCompatible(expectedElementType, elementType) &&
+          !isTypeCompatible(elementType, expectedElementType)) {
+        error("Array elements must have the same type", *arrayInitExpr);
+        return nullptr;
+      }
+      elementType = expectedElementType;
+    }
+    if (!elementType->isPrimitive() && !elementType->isPointer() &&
+        !expectedElementType) {
       error("Repeat array initializer currently supports scalar or pointer "
             "elements",
             *arrayInitExpr);
       return nullptr;
+    }
+    if (expectedType) {
+      if (auto expectedArray =
+              std::dynamic_pointer_cast<types::ArrayType>(expectedType);
+          expectedArray &&
+          expectedArray->getSize() != static_cast<size_t>(count)) {
+        error("Repeat array literal size does not match array type",
+              *arrayInitExpr);
+        return nullptr;
+      }
+      return expectedType;
     }
     return std::make_shared<types::ArrayType>(elementType,
                                               static_cast<size_t>(count));
   }
 
   // 分析数组元素类型
-  std::shared_ptr<types::Type> elementType;
+  std::shared_ptr<types::Type> elementType =
+      expectedElementType ? expectedElementType : nullptr;
 
   for (auto &element : arrayInitExpr->elements) {
-    auto elementExprType = analyzeExpression(element.get());
+    std::shared_ptr<types::Type> elementExprType;
+    if (auto *nestedInit = dynamic_cast<ast::ArrayInitExpr *>(element.get())) {
+      elementExprType =
+          analyzeArrayInitExpr(nestedInit, expectedElementType);
+      if (elementExprType) {
+        model_.setExpressionType(nestedInit, elementExprType);
+      }
+    } else {
+      elementExprType = analyzeExpression(element.get());
+    }
     if (!elementExprType) {
       return nullptr;
     }
@@ -9013,18 +9082,32 @@ SemanticAnalyzer::analyzeArrayInitExpr(ast::ArrayInitExpr *arrayInitExpr) {
     if (!elementType) {
       elementType = elementExprType;
     } else {
-      // 检查所有元素的类型是否一致
-      if (!isTypeCompatible(elementType, elementExprType)) {
+      // 检查所有元素的类型是否一致（期望类型存在时按期望元素类型校验，
+      // 允许如 int[][] 中长度不同的内层切片字面量）。
+      if (!isTypeCompatible(elementType, elementExprType) &&
+          !isTypeCompatible(elementExprType, elementType)) {
         error("Array elements must have the same type", *arrayInitExpr);
         return nullptr;
       }
     }
   }
 
-  // 如果没有元素，则默认使用 int 类型
+  // 如果没有元素，则默认使用 int 类型（或期望元素类型）。
   if (!elementType) {
     elementType =
         types::TypeFactory::getPrimitiveType(types::PrimitiveType::Kind::Int);
+  }
+
+  if (expectedType) {
+    if (auto expectedArray =
+            std::dynamic_pointer_cast<types::ArrayType>(expectedType);
+        expectedArray &&
+        expectedArray->getSize() != arrayInitExpr->elements.size()) {
+      error("Array literal size does not match fixed array type",
+            *arrayInitExpr);
+      return nullptr;
+    }
+    return expectedType;
   }
 
   // 创建数组类型

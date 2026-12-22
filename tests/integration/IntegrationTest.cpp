@@ -2508,6 +2508,52 @@ TEST_CASE("Integration: tuple access and destructuring", "[integration][tuple]")
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: nested slice literals", "[integration][array]") {
+  // 二维切片字面量：外层切片元素为内层切片结构体。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[][] s = [[1, 2], [3, 4]];\n"
+      "    if (s[0][0] != 1) { return 1; }\n"
+      "    if (s[0][1] != 2) { return 2; }\n"
+      "    if (s[1][0] != 3) { return 3; }\n"
+      "    if (s[1][1] != 4) { return 4; }\n"
+      "    s[1][0] = 9;\n"
+      "    if (s[1][0] != 9) { return 5; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 三维切片 + 不等长行（ragged）+ 取出行切片复用。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[][][] cube = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]];\n"
+      "    if (cube[0][1][0] != 3) { return 1; }\n"
+      "    if (cube[1][0][1] != 6) { return 2; }\n"
+      "    if (cube[1][1][1] != 8) { return 3; }\n"
+      "    int[][] ragged = [[1], [2, 3, 4], []];\n"
+      "    if (ragged[0][0] != 1) { return 4; }\n"
+      "    if (ragged[1][2] != 4) { return 5; }\n"
+      "    ragged[1][2] = 7;\n"
+      "    if (ragged[1][2] != 7) { return 6; }\n"
+      "    int[] row = ragged[1];\n"
+      "    if (row.len != 3 || row[0] != 2 || row[2] != 7) { return 7; }\n"
+      "    int[] empty = ragged[2];\n"
+      "    if (empty.len != 0) { return 8; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 固定二维数组维度不一致、切片字面量元素类型不匹配均报错。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[2][2] m = [[1, 2], [3]];\n"
+      "    return 0;\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[][] s = [[1, 2], 3];\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: named tuple field access", "[integration][tuple]") {
   REQUIRE(compileAndRun(
       "func sum((int a, int b) p) -> int {\n"

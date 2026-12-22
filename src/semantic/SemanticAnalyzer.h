@@ -309,7 +309,9 @@ private:
 
   // 分析数组初始化表达式
   std::shared_ptr<types::Type>
-  analyzeArrayInitExpr(ast::ArrayInitExpr *arrayInitExpr);
+  analyzeArrayInitExpr(
+      ast::ArrayInitExpr *arrayInitExpr,
+      std::shared_ptr<types::Type> expectedType = nullptr);
 
   // 分析结构体初始化表达式
   std::shared_ptr<types::Type>

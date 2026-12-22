@@ -1351,7 +1351,8 @@ normal_var_path:
   }
 
   // 切片/上下文相关的数组字面量：保留原来的切片视图路径。
-  if (varDecl->initializer) {
+  // 显式切片类型必须走下面的切片初始化分支（支持嵌套切片字面量）。
+  if (!isSliceType && varDecl->initializer) {
     if (dynamic_cast<ast::ArrayInitExpr *>(varDecl->initializer.get())) {
       llvm::Value *initValue =
           generateExpression(std::move(varDecl->initializer));
@@ -1409,6 +1410,15 @@ normal_var_path:
     llvm::StructType *sliceType = getOrCreateSliceType(sliceElementType);
     if (auto *arrayInit =
             dynamic_cast<ast::ArrayInitExpr *>(varDecl->initializer.get())) {
+      // 嵌套切片字面量：int[][] s = [[1, 2], [3, 4]]。
+      if (isSliceStructType(sliceElementType)) {
+        llvm::Value *sliceValue =
+            buildSliceLiteralValue(sliceType, sliceElementType, arrayInit);
+        if (!sliceValue) {
+          return nullptr;
+        }
+        builder()->CreateStore(sliceValue, storage);
+      } else {
       size_t arraySize = arrayInit->elements.size();
       if (arrayInit->isRepeat()) {
         auto *countLiteral =
@@ -1435,6 +1445,7 @@ normal_var_path:
           llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), arraySize),
           1);
       builder()->CreateStore(sliceValue, storage);
+      }
     } else {
       llvm::Value *initValue =
           generateExpression(std::move(varDecl->initializer));
@@ -8153,6 +8164,28 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
       llvm::Value *innerIndex =
           generateExpression(cloneExpression(sub->index.get()));
       llvm::Value *innerPtr = getElementPtr(inner, innerIndex);
+      if (!innerPtr) {
+        return result;
+      }
+      // 外层切片的元素本身也是切片（如 int[][]）：取出内层切片的值，
+      // 用它的数据指针、长度和元素类型继续处理后续下标。
+      if (inner.elementType && isSliceStructType(inner.elementType)) {
+        auto *innerSliceType = llvm::cast<llvm::StructType>(inner.elementType);
+        llvm::Value *innerSliceValue = builder()->CreateLoad(
+            innerSliceType, innerPtr, "nested.slice.value");
+        result.ptr = builder()->CreateExtractValue(
+            innerSliceValue, 0, "nested.slice.ptr");
+        result.length = builder()->CreateExtractValue(
+            innerSliceValue, 1, "nested.slice.len");
+        if (result.length &&
+            result.length->getType() != llvm::Type::getInt64Ty(context())) {
+          result.length = builder()->CreateIntCast(
+              result.length, llvm::Type::getInt64Ty(context()), false,
+              "nested.slice.len64");
+        }
+        result.elementType = getSliceElementType(innerSliceType);
+        return result;
+      }
       result.ptr = innerPtr;
       if (inner.tupleType) {
         auto *constantIndex = llvm::dyn_cast<llvm::ConstantInt>(innerIndex);
@@ -8588,6 +8621,115 @@ void LLVMCodeGenerator::emitArrayLiteralInitialization(
     }
     builder()->CreateStore(elementValue, elementPtr);
   }
+}
+
+// 构造嵌套切片字面量的值（sliceType 为外层切片结构体，sliceElementType 为
+// 其元素 LLVM 类型）。支持任意层数的 [[...], [...], ...] 嵌套字面量。
+llvm::Value *LLVMCodeGenerator::buildSliceLiteralValue(
+    llvm::StructType *sliceType, llvm::Type *sliceElementType,
+    ast::ArrayInitExpr *arrayInitExpr) {
+  if (!sliceType || !sliceElementType || !arrayInitExpr) {
+    return nullptr;
+  }
+
+  bool isRepeat = arrayInitExpr->isRepeat();
+  size_t count = 0;
+  if (isRepeat) {
+    auto *countLiteral =
+        dynamic_cast<ast::Literal *>(arrayInitExpr->repeatCount.get());
+    if (!countLiteral || countLiteral->type != ast::Literal::Type::Integer) {
+      error("Repeat array count must be an integer literal", arrayInitExpr);
+      return nullptr;
+    }
+    count = static_cast<size_t>(std::stoull(countLiteral->value));
+  } else {
+    count = arrayInitExpr->elements.size();
+  }
+
+  llvm::ArrayType *arrayType = llvm::ArrayType::get(sliceElementType, count);
+  llvm::AllocaInst *dataAlloca =
+      createEntryAlloca(arrayType, "slice.literal.data");
+
+  auto buildElement = [&](ast::Expression *elementExpr)
+      -> llvm::Value * {
+    if (!elementExpr) {
+      return nullptr;
+    }
+    if (auto *nestedInit =
+            dynamic_cast<ast::ArrayInitExpr *>(elementExpr);
+        nestedInit && isSliceStructType(sliceElementType)) {
+      auto *innerSliceType = llvm::cast<llvm::StructType>(sliceElementType);
+      llvm::Type *innerElementType = getSliceElementType(innerSliceType);
+      return buildSliceLiteralValue(innerSliceType, innerElementType,
+                                    nestedInit);
+    }
+    llvm::Value *elementValue = generateExpression(
+        std::unique_ptr<ast::Expression>(elementExpr->clone()));
+    if (!elementValue) {
+      return nullptr;
+    }
+    if (elementValue->getType() != sliceElementType) {
+      // 数组字面量表达式可能返回指向切片结构体的 alloca，按值加载。
+      if (elementValue->getType()->isPointerTy() &&
+          isSliceStructType(sliceElementType)) {
+        if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(elementValue);
+            alloca && alloca->getAllocatedType() == sliceElementType) {
+          elementValue =
+              builder()->CreateLoad(sliceElementType, elementValue,
+                                    "slice.elem.load");
+        }
+      }
+    }
+    if (elementValue->getType() != sliceElementType) {
+      elementValue = coerceScalarNumericType(elementValue, sliceElementType,
+                                             *builder(), "slice.elem.cast");
+    }
+    return elementValue;
+  };
+
+  llvm::Value *repeatedValue = nullptr;
+  if (isRepeat) {
+    repeatedValue = buildElement(arrayInitExpr->repeatValue.get());
+    if (!repeatedValue) {
+      return nullptr;
+    }
+  }
+
+  for (size_t i = 0; i < count; ++i) {
+    llvm::Value *elementValue = nullptr;
+    if (isRepeat) {
+      elementValue = repeatedValue;
+    } else {
+      elementValue = buildElement(arrayInitExpr->elements[i].get());
+    }
+    if (!elementValue) {
+      return nullptr;
+    }
+    if (elementValue->getType() != sliceElementType) {
+      error("Nested slice literal element type mismatch", arrayInitExpr);
+      return nullptr;
+    }
+    llvm::Value *elementPtr = builder()->CreateGEP(
+        arrayType, dataAlloca,
+        {llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0),
+         llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()),
+                                static_cast<uint64_t>(i))},
+        "slice.elem.ptr");
+    builder()->CreateStore(elementValue, elementPtr);
+  }
+
+  llvm::Value *dataPtr = builder()->CreateGEP(
+      arrayType, dataAlloca,
+      {llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0),
+       llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0)});
+  llvm::Value *sliceValue = llvm::Constant::getNullValue(sliceType);
+  sliceValue = builder()->CreateInsertValue(sliceValue, dataPtr, 0);
+  sliceValue = builder()->CreateInsertValue(
+      sliceValue,
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()),
+                             static_cast<uint64_t>(count)),
+      1);
+  return sliceValue;
 }
 
 // 生成数组初始化表达式

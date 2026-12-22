@@ -305,6 +305,9 @@ private:
   void emitArrayLiteralInitialization(llvm::ArrayType *arrayType,
                                       llvm::Value *arrayAlloca,
                                       ast::ArrayInitExpr *arrayInitExpr);
+  llvm::Value *buildSliceLiteralValue(llvm::StructType *sliceType,
+                                      llvm::Type *sliceElementType,
+                                      ast::ArrayInitExpr *arrayInitExpr);
   llvm::Value *
   generateStructInitExpr(std::unique_ptr<ast::StructInitExpr> structInitExpr);
   llvm::Value *generateTupleExpr(std::unique_ptr<ast::TupleExpr> tupleExpr);
