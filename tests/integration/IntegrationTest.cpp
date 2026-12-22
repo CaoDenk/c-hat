@@ -1810,6 +1810,41 @@ TEST_CASE("Integration: new expression copy and move construction",
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: temporary assignment selects move/copy operator and destroys temporary",
+          "[integration][assign][move][temporary]") {
+  REQUIRE(compileAndRun(
+      "var closed = 0;\n"
+      "var assignC = 0;\n"
+      "var assignM = 0;\n"
+      "class C {\n"
+      "    public int v;\n"
+      "    public C(int x) { v = x; }\n"
+      "    public operator=(C& other) { assignC = assignC + 1; v = other.v + 10; }\n"
+      "    public operator=(C~ other) { assignM = assignM + 1; v = other.v + 20; other.v = 0; }\n"
+      "    public ~C() { closed = closed + 1; }\n"
+      "}\n"
+      "func make_c(int x) -> C { return C(x); }\n"
+      "class OnlyCopy {\n"
+      "    public int v;\n"
+      "    public OnlyCopy(int x) { v = x; }\n"
+      "    public operator=(OnlyCopy& other) { assignC = assignC + 1; v = other.v + 5; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    {\n"
+      "        C a = C(1);\n"
+      "        a = C(5);\n"
+      "        if (a.v != 25 || assignM != 1) { return 1; }\n"
+      "        a = make_c(7);\n"
+      "        if (a.v != 27 || assignM != 2) { return 2; }\n"
+      "        OnlyCopy b = OnlyCopy(1);\n"
+      "        b = OnlyCopy(4);\n"
+      "        if (b.v != 9 || assignC != 1) { return 3; }\n"
+      "    }\n"
+      "    if (closed != 3) { return 4; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: returning views of local stack storage is rejected",
           "[integration][lifetime]") {
   // 局部数组返回为切片 / 切片区间 / .ptr 指针。

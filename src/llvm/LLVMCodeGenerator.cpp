@@ -5274,7 +5274,61 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
     }
 
     ast::CallExpr *pendingCall = nullptr;
-    if (targetType && targetType->isStructTy()) {
+    llvm::AllocaInst *tempAssignDest = nullptr;
+    llvm::Function *tempAssignFn = nullptr;
+    llvm::Function *tempDtorFn = nullptr;
+    bool tempConstructed = false;
+    if (targetType && targetType->isStructTy() && !leftAssignClassName.empty()) {
+      if (auto *call =
+              dynamic_cast<ast::CallExpr *>(binaryExpr->right.get())) {
+        if (expressionMatchesClass(call, leftAssignClassName)) {
+          auto assignFnIt =
+              functions_.find(leftAssignClassName + "__move_assign");
+          if (assignFnIt == functions_.end()) {
+            assignFnIt = functions_.find(leftAssignClassName + "__copy_assign");
+          }
+          if (assignFnIt != functions_.end()) {
+            tempAssignFn = assignFnIt->second;
+            tempAssignDest =
+                createEntryAlloca(targetType, "temp.assign.dest");
+            auto dtorIt = functions_.find(leftAssignClassName + "_~" +
+                                          leftAssignClassName);
+            if (dtorIt != functions_.end()) {
+              tempDtorFn = dtorIt->second;
+            }
+            // 构造调用可直接构造到临时对象存储；工厂函数返回走 sret 目标。
+            if (emitConstructorInto(call, tempAssignDest, targetType) ||
+                emitSretCallInto(call, tempAssignDest, targetType)) {
+              tempConstructed = true;
+            } else {
+              pendingSretDestinations_[call] = tempAssignDest;
+              pendingCall = call;
+            }
+          }
+        }
+      }
+    }
+    if (tempConstructed) {
+      builder()->CreateCall(tempAssignFn, {lhsPtr, tempAssignDest});
+      if (tempDtorFn) {
+        builder()->CreateCall(tempDtorFn, {tempAssignDest});
+      }
+      if (!leftName.empty() && targetAlloca && leftDtorType) {
+        bool reenabled = false;
+        for (auto &entry : destructorEntries_) {
+          if (entry.storage == targetAlloca && entry.flag) {
+            builder()->CreateStore(llvm::ConstantInt::getTrue(context()),
+                                   entry.flag);
+            reenabled = true;
+          }
+        }
+        if (!reenabled) {
+          registerDestructorForType(targetAlloca, leftDtorType);
+        }
+      }
+      return lhsPtr;
+    }
+    if (!pendingCall && targetType && targetType->isStructTy()) {
       if (auto *call =
               dynamic_cast<ast::CallExpr *>(binaryExpr->right.get())) {
         pendingSretDestinations_[call] = lhsPtr;
@@ -5298,6 +5352,40 @@ llvm::Value *LLVMCodeGenerator::generateBinaryExpr(
         pendingCall && pendingSretDestinations_.count(pendingCall) == 0;
     if (pendingCall) {
       pendingSretDestinations_.erase(pendingCall);
+    }
+    if (tempAssignDest && tempAssignFn) {
+      if (!assignedInPlace) {
+        if (rhs->getType() == targetType) {
+          builder()->CreateStore(rhs, tempAssignDest);
+        } else if (rhs->getType()->isStructTy() &&
+                   tempAssignDest->getAllocatedType() == rhs->getType()) {
+          builder()->CreateStore(rhs, tempAssignDest);
+        } else if (auto *rhsAlloca = llvm::dyn_cast<llvm::AllocaInst>(rhs)) {
+          if (rhsAlloca->getAllocatedType() == targetType) {
+            rhs = builder()->CreateLoad(targetType, rhsAlloca,
+                                        "temp.assign.load");
+            builder()->CreateStore(rhs, tempAssignDest);
+          }
+        }
+      }
+      builder()->CreateCall(tempAssignFn, {lhsPtr, tempAssignDest});
+      if (tempDtorFn) {
+        builder()->CreateCall(tempDtorFn, {tempAssignDest});
+      }
+      if (!leftName.empty() && targetAlloca && leftDtorType) {
+        bool reenabled = false;
+        for (auto &entry : destructorEntries_) {
+          if (entry.storage == targetAlloca && entry.flag) {
+            builder()->CreateStore(
+                llvm::ConstantInt::getTrue(context()), entry.flag);
+            reenabled = true;
+          }
+        }
+        if (!reenabled) {
+          registerDestructorForType(targetAlloca, leftDtorType);
+        }
+      }
+      return lhsPtr;
     }
     if (assignedInPlace) {
       return lhsPtr;
