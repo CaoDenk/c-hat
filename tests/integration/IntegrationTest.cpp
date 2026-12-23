@@ -5860,6 +5860,40 @@ TEST_CASE("Integration: runtime reflection rtti",
       "    Box b = Box();\n"
       "    return b.rtti.field_type_name(\"x\").len;\n"
       "}\n") == -2);
+
+  // 运行期 RTTI 字段布局：offset/size 使用目标 ABI 布局（含注入的 rtti 槽位）。
+  REQUIRE(compileAndRun(
+      "[Reflectable] class Layout {\n"
+      "    public int a;\n"
+      "    public long b;\n"
+      "    public int c;\n"
+      "    public Layout() {}\n"
+      "}\n"
+      "[Reflectable] class Ext : Layout {\n"
+      "    public int d;\n"
+      "    public Ext() : base() {}\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Layout x = Layout();\n"
+      "    if (x.rtti.field_offset(0) != 16 || x.rtti.field_size(0) != 4) { return 1; }\n"
+      "    if (x.rtti.field_offset(1) != 24 || x.rtti.field_size(1) != 8) { return 2; }\n"
+      "    if (x.rtti.field_offset(2) != 32 || x.rtti.field_size(2) != 4) { return 3; }\n"
+      "    if (x.rtti.field_offset(3) != 0 || x.rtti.field_size(3) != 0) { return 4; }\n"
+      "    Ext e = Ext();\n"
+      "    if (e.rtti.field_offset(3) != 36 || e.rtti.field_size(3) != 4) { return 5; }\n"
+      "    Layout^ p = new Ext();\n"
+      "    if (p->rtti.field_offset(3) != 36 || p->rtti.field_size(2) != 4) { return 6; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "[Reflectable] class Box {\n"
+      "    public int x;\n"
+      "    public Box() {}\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box b = Box();\n"
+      "    return b.rtti.field_offset(\"x\");\n"
+      "}\n") == -2);
 }
 
 TEST_CASE("Integration: method receiver lvalue mutation",

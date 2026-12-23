@@ -74,6 +74,24 @@ LLVMIRGenerator::LLVMIRGenerator(const std::string &moduleName)
   llvm::InitializeNativeTargetAsmPrinter();
   llvm::InitializeNativeTargetAsmParser();
 
+  // 统一在 codegen 之前设置目标 DataLayout/Triple，保证 sizeof、@T.size/align
+  // 与运行期 RTTI 字段 offset 使用真实目标 ABI 布局（而不是空 DataLayout
+  // 的默认 4 字节 i64 对齐）。
+  {
+    std::string targetError;
+    std::string targetTriple = llvm::sys::getDefaultTargetTriple();
+    if (auto *target =
+            llvm::TargetRegistry::lookupTarget(targetTriple, targetError)) {
+      llvm::TargetOptions opt;
+      auto targetMachine = target->createTargetMachine(
+          targetTriple, "generic", "", opt, std::optional<llvm::Reloc::Model>());
+      if (targetMachine) {
+        module->setDataLayout(targetMachine->createDataLayout());
+        module->setTargetTriple(targetTriple);
+      }
+    }
+  }
+
   // 创建 JIT
   jit = std::make_unique<JITState>();
   addExternalSymbol(

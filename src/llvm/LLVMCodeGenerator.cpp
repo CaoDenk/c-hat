@@ -3011,7 +3011,21 @@ llvm::Value *LLVMCodeGenerator::generateClassDecl(
           typeIt != fieldTypeNames.end()) {
         typeName = typeIt->second;
       }
-      meta.fields.push_back({fieldName, std::move(typeName)});
+      long long fieldOffset = 0;
+      long long fieldSize = 0;
+      if (classType->getNumElements() > entry.first) {
+        const auto &layout =
+            module()->getDataLayout().getStructLayout(classType);
+        fieldOffset =
+            static_cast<long long>(layout->getElementOffset(entry.first));
+        fieldSize = static_cast<long long>(
+            module()
+                ->getDataLayout()
+                .getTypeAllocSize(classType->getElementType(entry.first))
+                .getFixedValue());
+      }
+      meta.fields.push_back(
+          {fieldName, std::move(typeName), fieldOffset, fieldSize});
     }
     for (const auto &methodName : methodNames) {
       long long paramCount = 0;
@@ -7006,10 +7020,12 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
     bool isRttiIndexStringQuery = rttiMember == "field_name" ||
                                   rttiMember == "method_name" ||
                                   rttiMember == "field_type_name";
+    bool isRttiFieldMetricQuery =
+        rttiMember == "field_offset" || rttiMember == "field_size";
     bool isRttiParamCountQuery = rttiMember == "method_param_count";
     if (!dynamic_cast<ast::ReflectionExpr *>(member->object.get()) &&
         (isRttiCountQuery || isRttiNameLookup || isRttiIndexStringQuery ||
-         isRttiParamCountQuery)) {
+         isRttiFieldMetricQuery || isRttiParamCountQuery)) {
       auto ownerType = semanticModel_
                            ? getExpressionSemanticType(member->object.get())
                            : nullptr;
@@ -7032,6 +7048,8 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
         bool fieldsQuery = rttiMember == "field_count" ||
                            rttiMember == "field_name" ||
                            rttiMember == "field_type_name" ||
+                           rttiMember == "field_offset" ||
+                           rttiMember == "field_size" ||
                            rttiMember == "has_field" ||
                            rttiMember == "find_field";
         bool wantsArgs = !isRttiCountQuery;
@@ -7069,6 +7087,10 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
                 "rtti.has");
           }
           return index;
+        }
+        if (isRttiFieldMetricQuery) {
+          return emitRttiFieldMetricAtForView(
+              view, rttiMember == "field_size", arg);
         }
         if (isRttiParamCountQuery) {
           return emitRttiMethodParamCountAtForView(view, arg);
@@ -10339,6 +10361,55 @@ llvm::Value *LLVMCodeGenerator::emitRttiNameAtForView(llvm::Value *view,
 llvm::Value *LLVMCodeGenerator::emitRttiFieldTypeAtForView(llvm::Value *view,
                                                            llvm::Value *index) {
   return emitRttiStringAtForView(view, 2, index);
+}
+
+llvm::Value *LLVMCodeGenerator::emitRttiFieldMetricAtForView(
+    llvm::Value *view, bool wantSize, llvm::Value *index) {
+  if (!index || !index->getType()->isIntegerTy()) {
+    error("RTTI field metric query index must be an integer");
+    return nullptr;
+  }
+  view = normalizeRttiView(view);
+  if (!view) {
+    return nullptr;
+  }
+  llvm::Type *i64Ty = llvm::Type::getInt64Ty(context());
+  if (index->getType()->getIntegerBitWidth() < 64) {
+    index = builder()->CreateSExt(index, i64Ty, "rtti.index");
+  } else if (index->getType()->getIntegerBitWidth() > 64) {
+    index = builder()->CreateTrunc(index, i64Ty, "rtti.index");
+  }
+  llvm::Value *namePtr = builder()->CreateExtractValue(view, {0});
+  llvm::Value *nameLen = builder()->CreateExtractValue(view, {1});
+  auto *streq = getOrCreateRttiStringEquals();
+  llvm::Value *result = llvm::ConstantInt::get(i64Ty, 0);
+  llvm::Value *zero =
+      llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0);
+  for (const auto &typeName : rttiTypeOrder_) {
+    auto metaIt = rttiTypeMetas_.find(typeName);
+    if (metaIt == rttiTypeMetas_.end()) {
+      continue;
+    }
+    llvm::GlobalVariable *typeGlobal = getOrCreateRttiNameGlobal(typeName);
+    llvm::Value *typePtr = builder()->CreateInBoundsGEP(
+        typeGlobal->getValueType(), typeGlobal,
+        llvm::ArrayRef<llvm::Value *>({zero, zero}), "rtti.type.ptr");
+    llvm::Value *typeMatch = builder()->CreateCall(
+        streq, {namePtr, nameLen, typePtr,
+                llvm::ConstantInt::get(i64Ty, typeName.size())});
+    llvm::Value *typeResult = llvm::ConstantInt::get(i64Ty, 0);
+    const auto &fields = metaIt->second.fields;
+    for (int i = static_cast<int>(fields.size()) - 1; i >= 0; --i) {
+      llvm::Value *indexMatch = builder()->CreateICmpEQ(
+          index, llvm::ConstantInt::get(i64Ty, i));
+      long long metric = wantSize ? fields[i].size : fields[i].offset;
+      typeResult = builder()->CreateSelect(
+          indexMatch, llvm::ConstantInt::get(i64Ty, metric), typeResult);
+    }
+    result = builder()->CreateSelect(typeMatch, typeResult, result,
+                                     "rtti.field.metric");
+  }
+  return result;
 }
 
 llvm::Value *

@@ -340,6 +340,9 @@ private:
                                      llvm::Value *index);
   llvm::Value *emitRttiFieldTypeAtForView(llvm::Value *view,
                                           llvm::Value *index);
+  llvm::Value *emitRttiFieldMetricAtForView(llvm::Value *view,
+                                            bool wantSize,
+                                            llvm::Value *index);
   llvm::Value *emitRttiMethodParamCountAtForView(llvm::Value *view,
                                                  llvm::Value *index);
   llvm::Value *emitRttiFindNameForView(llvm::Value *view, bool fields,
@@ -481,6 +484,8 @@ private:
   struct RttiFieldMeta {
     std::string name;
     std::string typeName;
+    long long offset = 0;
+    long long size = 0;
   };
   struct RttiMethodMeta {
     std::string name;

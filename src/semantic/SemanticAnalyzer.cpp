@@ -9872,6 +9872,8 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
         memberExpr->member == "field_name" ||
         memberExpr->member == "method_name" ||
         memberExpr->member == "field_type_name" ||
+        memberExpr->member == "field_offset" ||
+        memberExpr->member == "field_size" ||
         memberExpr->member == "method_param_count" ||
         memberExpr->member == "has_field" ||
         memberExpr->member == "has_method" ||
@@ -9902,7 +9904,9 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
         bool isIndexStringQuery = memberName == "field_name" ||
                                   memberName == "method_name" ||
                                   memberName == "field_type_name";
-        bool isParamCountQuery = memberName == "method_param_count";
+        bool isLongIndexQuery = memberName == "method_param_count" ||
+                                memberName == "field_offset" ||
+                                memberName == "field_size";
         if (isNameLookup) {
           if (argTypes.size() != 1) {
             error(memberName + " expects exactly one name argument",
@@ -9923,7 +9927,7 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
           model_.setExpressionType(callExpr, resultType);
           return resultType;
         }
-        if (isIndexStringQuery || isParamCountQuery) {
+        if (isIndexStringQuery || isLongIndexQuery) {
           if (argTypes.size() != 1) {
             error(memberName + " expects exactly one index argument",
                   *callExpr);
@@ -9937,7 +9941,7 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
             return nullptr;
           }
           auto resultType =
-              isParamCountQuery
+              isLongIndexQuery
                   ? types::TypeFactory::getPrimitiveType(
                         types::PrimitiveType::Kind::Long)
                   : types::TypeFactory::getLiteralViewType();
