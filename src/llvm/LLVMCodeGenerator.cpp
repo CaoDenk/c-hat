@@ -7514,12 +7514,6 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
             callExpr.get());
       return nullptr;
     }
-    if (returnType->isStructTy() || returnType->isArrayTy()) {
-      error("Indirect function pointer call with aggregate return type is not "
-            "supported yet",
-            callExpr.get());
-      return nullptr;
-    }
     std::vector<llvm::Type *> paramTypes;
     for (const auto &paramType : fnType->getParameterTypes()) {
       llvm::Type *lowered = lowerSemanticType(paramType);
@@ -10068,10 +10062,24 @@ LLVMCodeGenerator::getOrCreateFunctionPointerThunk(llvm::Function *target) {
   llvm::Type *ptrTy = llvm::PointerType::getUnqual(context());
   std::vector<llvm::Type *> thunkParams;
   thunkParams.push_back(ptrTy);
-  for (unsigned i = 0; i < target->getFunctionType()->getNumParams(); ++i) {
+  llvm::Type *retTy = target->getReturnType();
+  llvm::Type *sretValueTy = nullptr;
+  unsigned firstTargetParam = 0;
+  std::string targetName = target->getName().str();
+  if (sretFunctions_.count(targetName) > 0) {
+    auto sretIt = sretReturnTypes_.find(targetName);
+    if (sretIt != sretReturnTypes_.end()) {
+      // 具名 sret 函数 ABI 为 void(sret*, args...)；闭包 thunk 改为按值返回
+      // 聚合值，与 lambda 的闭包 ABI 保持一致。
+      sretValueTy = sretIt->second;
+      retTy = sretValueTy;
+      firstTargetParam = 1;
+    }
+  }
+  for (unsigned i = firstTargetParam;
+       i < target->getFunctionType()->getNumParams(); ++i) {
     thunkParams.push_back(target->getFunctionType()->getParamType(i));
   }
-  llvm::Type *retTy = target->getReturnType();
   llvm::FunctionType *thunkTy =
       llvm::FunctionType::get(retTy, thunkParams, false);
   static int thunkCounter = 0;
@@ -10087,6 +10095,12 @@ LLVMCodeGenerator::getOrCreateFunctionPointerThunk(llvm::Function *target) {
       llvm::BasicBlock::Create(context(), "entry", thunk);
   builder()->SetInsertPoint(entry);
   std::vector<llvm::Value *> callArgs;
+  llvm::AllocaInst *thunkSretSlot = nullptr;
+  if (sretValueTy) {
+    thunkSretSlot =
+        builder()->CreateAlloca(sretValueTy, nullptr, "thunk.sret");
+    callArgs.push_back(thunkSretSlot);
+  }
   auto argIt = thunk->arg_begin();
   if (argIt != thunk->arg_end()) {
     ++argIt; // skip hidden env
@@ -10095,7 +10109,11 @@ LLVMCodeGenerator::getOrCreateFunctionPointerThunk(llvm::Function *target) {
     callArgs.push_back(&*argIt);
   }
   llvm::CallInst *call = builder()->CreateCall(target, callArgs);
-  if (retTy->isVoidTy()) {
+  if (thunkSretSlot) {
+    llvm::Value *loaded = builder()->CreateLoad(
+        sretValueTy, thunkSretSlot, "thunk.sret.load");
+    builder()->CreateRet(loaded);
+  } else if (retTy->isVoidTy()) {
     builder()->CreateRetVoid();
   } else {
     builder()->CreateRet(call);

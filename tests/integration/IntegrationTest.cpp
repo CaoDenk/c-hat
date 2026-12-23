@@ -6180,6 +6180,44 @@ TEST_CASE("Integration: non-capturing lambdas and function pointers",
       "}\n") == -2);
 }
 
+TEST_CASE("Integration: function pointers and lambdas returning aggregates",
+          "[integration][lambda][function-pointer]") {
+  REQUIRE(compileAndRun(
+      "struct Pair { int a; int b; }\n"
+      "func make_pair(int x) -> Pair { return Pair(x, 2); }\n"
+      "func apply(func(int) -> Pair f, int x) -> int {\n"
+      "    Pair p = f(x);\n"
+      "    return p.a + p.b;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    var named = ^make_pair;\n"
+      "    Pair p = named(40);\n"
+      "    if (p.a + p.b != 42) { return 1; }\n"
+      "    var lam = [](int x) => Pair(x, 2);\n"
+      "    Pair q = lam(40);\n"
+      "    if (q.a + q.b != 42) { return 2; }\n"
+      "    int k = 2;\n"
+      "    var cap = [k](int x) => Pair(x, k);\n"
+      "    if (apply(cap, 40) != 42) { return 3; }\n"
+      "    if (apply(named, 40) != 42) { return 4; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "class Box {\n"
+      "    public int v;\n"
+      "    public Box(int x) { v = x; }\n"
+      "}\n"
+      "func make_box(int x) -> Box { return Box(x); }\n"
+      "func main() -> int {\n"
+      "    func(int) -> Box f = ^make_box;\n"
+      "    Box b = f(42);\n"
+      "    var l = [](int x) => Box(x);\n"
+      "    Box c = l(42);\n"
+      "    return b.v + c.v - 42;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: capturing runtime lambdas",
           "[integration][lambda][capture]") {
   // [x] 按值快照：创建后修改外层变量不影响 lambda 内的副本。
