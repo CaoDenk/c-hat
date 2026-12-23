@@ -3099,7 +3099,244 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
     return std::nullopt;
   };
 
+  struct PackLambdaBody {
+    std::vector<std::string> params;
+    const ast::Expression *body = nullptr;
+  };
+
+  auto extractPackLambda = [&](ast::Expression *arg, size_t expectedParams,
+                               const std::string &method,
+                               PackLambdaBody &out) -> bool {
+    auto *lambda = dynamic_cast<ast::LambdaExpr *>(arg);
+    if (!lambda) {
+      error("Variadic pack " + method + " expects a lambda argument", *arg);
+      return false;
+    }
+    if (lambda->params.size() != expectedParams) {
+      error("Variadic pack " + method + " lambda expects " +
+                std::to_string(expectedParams) + " parameter(s), got " +
+                std::to_string(lambda->params.size()),
+            *lambda);
+      return false;
+    }
+    for (auto &paramNode : lambda->params) {
+      auto *param = dynamic_cast<ast::Parameter *>(paramNode.get());
+      if (!param || param->name.empty()) {
+        error("Variadic pack " + method + " lambda has an invalid parameter",
+              *lambda);
+        return false;
+      }
+      out.params.push_back(param->name);
+    }
+    const ast::Expression *bodyExpr = nullptr;
+    if (auto *exprStmt = dynamic_cast<ast::ExprStmt *>(lambda->body.get())) {
+      bodyExpr = exprStmt->expr.get();
+    } else if (auto *retStmt =
+                   dynamic_cast<ast::ReturnStmt *>(lambda->body.get())) {
+      bodyExpr = retStmt->expr.get();
+    } else if (auto *compound =
+                   dynamic_cast<ast::CompoundStmt *>(lambda->body.get())) {
+      if (compound->statements.size() == 1) {
+        if (auto *stmt = dynamic_cast<ast::Statement *>(
+                compound->statements[0].get())) {
+          if (auto *ret = dynamic_cast<ast::ReturnStmt *>(stmt)) {
+            bodyExpr = ret->expr.get();
+          } else if (auto *stmtExpr =
+                         dynamic_cast<ast::ExprStmt *>(stmt)) {
+            bodyExpr = stmtExpr->expr.get();
+          }
+        }
+      }
+    }
+    if (!bodyExpr) {
+      error("Variadic pack " + method +
+                " lambda body must be a single expression or return statement",
+            *lambda);
+      return false;
+    }
+    out.body = bodyExpr;
+    return true;
+  };
+
+  using PackSubstMap =
+      std::unordered_map<std::string, const ast::Expression *>;
+  std::function<bool(std::unique_ptr<ast::Expression> &,
+                     const PackSubstMap &)>
+      substitutePackLambdaParams;
+  substitutePackLambdaParams =
+      [&](std::unique_ptr<ast::Expression> &expr,
+          const PackSubstMap &subs) -> bool {
+    if (!expr) {
+      return true;
+    }
+    if (auto *id = dynamic_cast<ast::Identifier *>(expr.get())) {
+      auto it = subs.find(id->name);
+      if (it != subs.end() && it->second) {
+        auto replacement = ast::cloneExprWithSubst(it->second, {});
+        if (!replacement) {
+          error("Failed to clone variadic pack lambda argument", *id);
+          return false;
+        }
+        expr = std::move(replacement);
+      }
+      return true;
+    }
+    if (auto *binary = dynamic_cast<ast::BinaryExpr *>(expr.get())) {
+      return substitutePackLambdaParams(binary->left, subs) &&
+             substitutePackLambdaParams(binary->right, subs);
+    }
+    if (auto *unary = dynamic_cast<ast::UnaryExpr *>(expr.get())) {
+      return substitutePackLambdaParams(unary->expr, subs);
+    }
+    if (auto *call = dynamic_cast<ast::CallExpr *>(expr.get())) {
+      if (!substitutePackLambdaParams(call->callee, subs)) {
+        return false;
+      }
+      for (auto &arg : call->args) {
+        if (!substitutePackLambdaParams(arg, subs)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *member = dynamic_cast<ast::MemberExpr *>(expr.get())) {
+      return substitutePackLambdaParams(member->object, subs);
+    }
+    if (auto *subscript = dynamic_cast<ast::SubscriptExpr *>(expr.get())) {
+      return substitutePackLambdaParams(subscript->object, subs) &&
+             substitutePackLambdaParams(subscript->index, subs);
+    }
+    if (auto *cast = dynamic_cast<ast::CastExpr *>(expr.get())) {
+      return substitutePackLambdaParams(cast->expr, subs);
+    }
+    if (auto *cond = dynamic_cast<ast::ConditionalExpr *>(expr.get())) {
+      return substitutePackLambdaParams(cond->condition, subs) &&
+             substitutePackLambdaParams(cond->thenExpr, subs) &&
+             substitutePackLambdaParams(cond->elseExpr, subs);
+    }
+    if (auto *tuple = dynamic_cast<ast::TupleExpr *>(expr.get())) {
+      for (auto &element : tuple->elements) {
+        if (!substitutePackLambdaParams(element, subs)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *arrayInit = dynamic_cast<ast::ArrayInitExpr *>(expr.get())) {
+      if (arrayInit->isRepeat()) {
+        return substitutePackLambdaParams(arrayInit->repeatValue, subs) &&
+               substitutePackLambdaParams(arrayInit->repeatCount, subs);
+      }
+      for (auto &element : arrayInit->elements) {
+        if (!substitutePackLambdaParams(element, subs)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *structInit = dynamic_cast<ast::StructInitExpr *>(expr.get())) {
+      for (auto &field : structInit->fields) {
+        if (!substitutePackLambdaParams(field.second, subs)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (auto *newExpr = dynamic_cast<ast::NewExpr *>(expr.get())) {
+      for (auto &arg : newExpr->args) {
+        if (!substitutePackLambdaParams(arg, subs)) {
+          return false;
+        }
+      }
+      for (auto &group : newExpr->elementArgs) {
+        for (auto &arg : group) {
+          if (!substitutePackLambdaParams(arg, subs)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    if (auto *deleteExpr = dynamic_cast<ast::DeleteExpr *>(expr.get())) {
+      return substitutePackLambdaParams(deleteExpr->expr, subs);
+    }
+    return true;
+  };
+
   std::function<bool(std::unique_ptr<ast::Expression> &)> rewriteExpr;
+  std::function<bool(const ast::Expression *)> isPackPipelineExpr;
+  std::function<bool(ast::Expression *,
+                     std::vector<std::unique_ptr<ast::Expression>> &)>
+      expandPackPipeline;
+
+  isPackPipelineExpr = [&](const ast::Expression *expr) -> bool {
+    if (auto *id = dynamic_cast<const ast::Identifier *>(expr)) {
+      return id->name == packName;
+    }
+    if (auto *call = dynamic_cast<const ast::CallExpr *>(expr)) {
+      auto *member = dynamic_cast<const ast::MemberExpr *>(call->callee.get());
+      return member && member->member == "map" && call->args.size() == 1 &&
+             isPackPipelineExpr(member->object.get());
+    }
+    return false;
+  };
+
+  auto cloneAndRewriteLambdaBody =
+      [&](const PackLambdaBody &lambda, const PackSubstMap &subs,
+          std::unique_ptr<ast::Expression> &out) -> bool {
+    out = ast::cloneExprWithSubst(lambda.body, {});
+    if (!out) {
+      error("Failed to clone variadic pack lambda body", *lambda.body);
+      return false;
+    }
+    if (!substitutePackLambdaParams(out, subs)) {
+      return false;
+    }
+    return rewriteExpr(out);
+  };
+
+  expandPackPipeline =
+      [&](ast::Expression *receiver,
+          std::vector<std::unique_ptr<ast::Expression>> &out) -> bool {
+    if (auto *id = dynamic_cast<ast::Identifier *>(receiver)) {
+      if (id->name == packName) {
+        for (const auto &valueName : packValueNames) {
+          out.push_back(std::make_unique<ast::Identifier>(valueName));
+        }
+        return true;
+      }
+    }
+    if (auto *call = dynamic_cast<ast::CallExpr *>(receiver)) {
+      auto *member = dynamic_cast<ast::MemberExpr *>(call->callee.get());
+      if (member && member->member == "map") {
+        if (call->args.size() != 1) {
+          error("Variadic pack map expects one lambda argument", *call);
+          return false;
+        }
+        PackLambdaBody lambda;
+        if (!extractPackLambda(call->args[0].get(), 1, "map", lambda)) {
+          return false;
+        }
+        std::vector<std::unique_ptr<ast::Expression>> source;
+        if (!expandPackPipeline(member->object.get(), source)) {
+          return false;
+        }
+        for (auto &item : source) {
+          PackSubstMap subs;
+          subs[lambda.params[0]] = item.get();
+          std::unique_ptr<ast::Expression> mapped;
+          if (!cloneAndRewriteLambdaBody(lambda, subs, mapped)) {
+            return false;
+          }
+          out.push_back(std::move(mapped));
+        }
+        return true;
+      }
+    }
+    error("Unsupported variadic pack pipeline receiver", *receiver);
+    return false;
+  };
+
   std::function<bool(ast::Statement *)> rewriteStmt;
 
   rewriteExpr = [&](std::unique_ptr<ast::Expression> &expr) -> bool {
@@ -3237,6 +3474,101 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
       return true;
     }
     if (auto *call = dynamic_cast<ast::CallExpr *>(expr.get())) {
+      if (auto *member =
+              dynamic_cast<ast::MemberExpr *>(call->callee.get())) {
+        if ((member->member == "map" || member->member == "reduce") &&
+            isPackPipelineExpr(member->object.get())) {
+          if (member->member == "map") {
+            if (call->args.size() != 1) {
+              error("Variadic pack map expects one lambda argument", *call);
+              return false;
+            }
+            PackLambdaBody lambda;
+            if (!extractPackLambda(call->args[0].get(), 1, "map", lambda)) {
+              return false;
+            }
+            std::vector<std::unique_ptr<ast::Expression>> items;
+            if (!expandPackPipeline(member->object.get(), items)) {
+              return false;
+            }
+            if (items.empty()) {
+              error("Cannot map over empty variadic pack '" + packName + "'",
+                    *call);
+              return false;
+            }
+            std::vector<std::unique_ptr<ast::Expression>> mappedItems;
+            for (auto &item : items) {
+              PackSubstMap subs;
+              subs[lambda.params[0]] = item.get();
+              std::unique_ptr<ast::Expression> mapped;
+              if (!cloneAndRewriteLambdaBody(lambda, subs, mapped)) {
+                return false;
+              }
+              mappedItems.push_back(std::move(mapped));
+            }
+            if (mappedItems.size() == 1) {
+              expr = std::move(mappedItems[0]);
+              return true;
+            }
+            expr = std::make_unique<ast::TupleExpr>(std::move(mappedItems));
+            return true;
+          }
+          if (call->args.empty() || call->args.size() > 2) {
+            error("Variadic pack reduce expects a lambda or an initial value "
+                  "and a lambda",
+                  *call);
+            return false;
+          }
+          bool hasInit = call->args.size() == 2;
+          PackLambdaBody lambda;
+          if (!extractPackLambda(hasInit ? call->args[1].get()
+                                         : call->args[0].get(),
+                                 2, "reduce", lambda)) {
+            return false;
+          }
+          std::unique_ptr<ast::Expression> initExpr;
+          if (hasInit) {
+            if (!rewriteExpr(call->args[0])) {
+              return false;
+            }
+            initExpr = std::move(call->args[0]);
+          }
+          std::vector<std::unique_ptr<ast::Expression>> items;
+          if (!expandPackPipeline(member->object.get(), items)) {
+            return false;
+          }
+          if (items.empty()) {
+            if (!hasInit) {
+              error("Cannot reduce empty variadic pack '" + packName +
+                        "' without an initial value",
+                    *call);
+              return false;
+            }
+            expr = std::move(initExpr);
+            return true;
+          }
+          std::unique_ptr<ast::Expression> acc;
+          size_t startIndex = 0;
+          if (hasInit) {
+            acc = std::move(initExpr);
+          } else {
+            acc = std::move(items[0]);
+            startIndex = 1;
+          }
+          for (size_t i = startIndex; i < items.size(); ++i) {
+            PackSubstMap subs;
+            subs[lambda.params[0]] = acc.get();
+            subs[lambda.params[1]] = items[i].get();
+            std::unique_ptr<ast::Expression> next;
+            if (!cloneAndRewriteLambdaBody(lambda, subs, next)) {
+              return false;
+            }
+            acc = std::move(next);
+          }
+          expr = std::move(acc);
+          return true;
+        }
+      }
       if (!rewriteExpr(call->callee)) {
         return false;
       }

@@ -308,6 +308,20 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
     return std::make_unique<TypeofExpr>(
         cloneExprImpl(typeofExpr->expr.get(), subst));
   }
+  if (auto *lambda = dynamic_cast<const LambdaExpr *>(expr)) {
+    std::vector<std::unique_ptr<Parameter>> params;
+    for (const auto &param : lambda->params) {
+      if (auto *paramNode = dynamic_cast<const Parameter *>(param.get())) {
+        params.push_back(cloneParameter(paramNode, subst));
+      }
+    }
+    std::unique_ptr<Statement> body;
+    if (lambda->body) {
+      body = cloneStmtImpl(lambda->body.get(), subst);
+    }
+    return std::make_unique<LambdaExpr>(std::move(params), std::move(body),
+                                        lambda->captures);
+  }
   if (dynamic_cast<const SelfExpr *>(expr)) {
     return std::make_unique<SelfExpr>();
   }

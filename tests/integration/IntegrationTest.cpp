@@ -5773,6 +5773,72 @@ TEST_CASE("Integration: variadic pack as tuple value",
       "func main() -> int { return bad(); }\n") == -2);
 }
 
+TEST_CASE("Integration: variadic pack map and reduce",
+          "[integration][generics][pack][map][reduce]") {
+  REQUIRE(compileAndRun(
+      "func sum(int... xs) -> int {\n"
+      "    return xs.reduce((a, b) => a + b);\n"
+      "}\n"
+      "func sum_init(int... xs) -> int {\n"
+      "    return xs.reduce(100, (a, b) => a + b);\n"
+      "}\n"
+      "func doubled_sum(int... xs) -> int {\n"
+      "    return xs.map(x => x * 2).reduce((a, b) => a + b);\n"
+      "}\n"
+      "func chained(int... xs) -> int {\n"
+      "    return xs.map(x => x + 1).map(y => y * y).reduce((a, b) => a + b);\n"
+      "}\n"
+      "func block_reduce(int... xs) -> int {\n"
+      "    return xs.reduce((a, b) => { return a + b; });\n"
+      "}\n"
+      "func mapped_triple(int... xs) -> (int, int, int) {\n"
+      "    return xs.map(x => x * x);\n"
+      "}\n"
+      "func single_map(int... xs) -> int {\n"
+      "    return xs.map(x => x + 5);\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (sum(1, 2, 3, 4) != 10) { return 1; }\n"
+      "    if (sum(7) != 7) { return 2; }\n"
+      "    if (sum_init() != 100) { return 3; }\n"
+      "    if (sum_init(1, 2) != 103) { return 4; }\n"
+      "    if (doubled_sum(1, 2, 3) != 12) { return 5; }\n"
+      "    if (chained(1, 2, 3) != 29) { return 6; }\n"
+      "    if (block_reduce(4, 5, 6) != 15) { return 7; }\n"
+      "    if (single_map(7) != 12) { return 8; }\n"
+      "    var (a, b, c) = mapped_triple(2, 3, 4);\n"
+      "    if (a * 100 + b * 10 + c != 506) { return 9; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // lambda 参数个数、空 pack map 以及无初始化值的空 pack reduce 均报语义错误。
+  REQUIRE(compileAndRun(
+      "func bad(int... xs) -> int {\n"
+      "    return xs.map((a, b) => a + b);\n"
+      "}\n"
+      "func main() -> int { return bad(1, 2); }\n") == -2);
+  REQUIRE(compileAndRun(
+      "func bad(int... xs) -> int {\n"
+      "    return xs.reduce(x => x);\n"
+      "}\n"
+      "func main() -> int { return bad(1, 2); }\n") == -2);
+  REQUIRE(compileAndRun(
+      "func bad(int... xs) -> int {\n"
+      "    return xs.map(x => x + 1);\n"
+      "}\n"
+      "func main() -> int { return bad(); }\n") == -2);
+  REQUIRE(compileAndRun(
+      "func bad(int... xs) -> int {\n"
+      "    return xs.reduce((a, b) => a + b);\n"
+      "}\n"
+      "func main() -> int { return bad(); }\n") == -2);
+  REQUIRE(compileAndRun(
+      "func bad(int... xs) -> int {\n"
+      "    return xs.map(1);\n"
+      "}\n"
+      "func main() -> int { return bad(1, 2); }\n") == -2);
+}
+
 TEST_CASE("Integration: variadic pack fold and expansion",
           "[integration][generics][fold][expansion]") {
   REQUIRE(compileAndRun(

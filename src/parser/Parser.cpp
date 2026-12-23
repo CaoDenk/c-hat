@@ -3314,7 +3314,7 @@ Parser::parseLambdaExprWithCaptures(std::vector<ast::Capture> captures) {
   if (match(lexer::TokenType::FatArrow)) {
     auto expr = parseExpression();
     body = std::make_unique<ast::ExprStmt>(std::move(expr));
-  } else if (match(lexer::TokenType::LBrace)) {
+  } else if (check(lexer::TokenType::LBrace)) {
     body = parseCompoundStmt();
   } else {
     error("Expected '=>' or '{' after lambda parameters");
@@ -3430,6 +3430,38 @@ std::unique_ptr<ast::Expression> Parser::parseTupleOrGrouping() {
 
   expect(lexer::TokenType::RParen, "Expected ')' after tuple elements");
 
+  // 支持无捕获的多参数 lambda：(a, b) => expr / (a, b) => { ... }
+  // 仅在括号内全部是简单标识符且紧跟 => 时才归约为 lambda，避免影响元组/分组。
+  if (check(lexer::TokenType::FatArrow) && elements.size() >= 1) {
+    bool allIdentifiers = true;
+    for (const auto &element : elements) {
+      if (!dynamic_cast<ast::Identifier *>(element.get())) {
+        allIdentifiers = false;
+        break;
+      }
+    }
+    if (allIdentifiers) {
+      advance(); // 消费 =>
+      std::vector<std::unique_ptr<ast::Parameter>> params;
+      for (auto &element : elements) {
+        auto *id = static_cast<ast::Identifier *>(element.get());
+        params.push_back(std::make_unique<ast::Parameter>(id->name, nullptr));
+      }
+      std::unique_ptr<ast::Statement> body;
+      if (check(lexer::TokenType::LBrace)) {
+        body = parseCompoundStmt();
+      } else {
+        auto bodyExpr = parseExpression();
+        if (!bodyExpr) {
+          return nullptr;
+        }
+        body = std::make_unique<ast::ExprStmt>(std::move(bodyExpr));
+      }
+      return std::make_unique<ast::LambdaExpr>(std::move(params),
+                                               std::move(body));
+    }
+  }
+
   if (elements.size() == 0) {
     error("Empty tuple is not allowed");
     return nullptr;
@@ -3457,7 +3489,7 @@ std::unique_ptr<ast::Expression> Parser::parseLambdaExpr() {
   if (match(lexer::TokenType::FatArrow)) {
     auto expr = parseExpression();
     body = std::make_unique<ast::ExprStmt>(std::move(expr));
-  } else if (match(lexer::TokenType::LBrace)) {
+  } else if (check(lexer::TokenType::LBrace)) {
     body = parseCompoundStmt();
   } else {
     error("Expected '=>' or '{' after lambda parameters");
