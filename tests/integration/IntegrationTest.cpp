@@ -6260,13 +6260,40 @@ TEST_CASE("Integration: capturing runtime lambdas",
       "    return apply(f, 1);\n"
       "}\n") == 42);
 
-  // 移动捕获和捕获非变量仍被语义拒绝。
+  // [=x] 移动捕获：源变量进入 moved 状态，闭包内可修改自己的副本并可逃逸。
+  REQUIRE(compileAndRun(
+      "func make_mover(int x) -> func(int) -> int {\n"
+      "    var f = [=x](int y) { x = x + y; return x; };\n"
+      "    return f;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    var g = make_mover(37);\n"
+      "    return g(5) + 0;\n"
+      "}\n") == 42);
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
       "    int x = 40;\n"
       "    var f = [=x](int y) => x + y;\n"
+      "    return x;\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    let x = 40;\n"
+      "    var f = [=x](int y) => x + y;\n"
       "    return f(2);\n"
       "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "class Res {\n"
+      "    public int v;\n"
+      "    public Res(int x) { v = x; }\n"
+      "    public ~Res() {}\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Res r = Res(1);\n"
+      "    var f = [=r](int y) => y;\n"
+      "    return f(2);\n"
+      "}\n") == -2);
+  // 捕获非变量仍被语义拒绝。
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
       "    var f = [nope](int y) => y;\n"

@@ -10837,19 +10837,42 @@ SemanticAnalyzer::analyzeLambdaExpr(ast::LambdaExpr *lambdaExpr) {
   std::vector<std::pair<std::string, std::shared_ptr<types::Type>>> captureDecls;
   bool ok = true;
   for (auto &capture : lambdaExpr->captures) {
-    if (capture.isMove) {
-      error("Move capture is not supported in runtime lambdas: [" +
-                capture.name + "]",
-            *lambdaExpr);
-      ok = false;
-      break;
-    }
     auto symbol = symbolTable.lookupSymbol(capture.name);
     auto varSymbol = std::dynamic_pointer_cast<VariableSymbol>(symbol);
     if (!varSymbol || !varSymbol->getType()) {
       error("Lambda capture is not a variable: " + capture.name, *lambdaExpr);
       ok = false;
       break;
+    }
+    auto rawCapturedType = varSymbol->getType();
+    if (capture.isMove) {
+      if (capture.byRef) {
+        error("Lambda move capture cannot be by reference: [" + capture.name +
+                  "]",
+              *lambdaExpr);
+        ok = false;
+        break;
+      }
+      if (varSymbol->isConst() || varSymbol->isImmutableBinding()) {
+        error("Cannot move from immutable variable in lambda capture: " +
+                  capture.name,
+              *lambdaExpr);
+        ok = false;
+        break;
+      }
+      if (rawCapturedType && rawCapturedType->isReference()) {
+        error("Cannot move from a reference variable in lambda capture: " +
+                  capture.name,
+              *lambdaExpr);
+        ok = false;
+        break;
+      }
+      if (varSymbol->isMoved()) {
+        error("Variable already moved in lambda capture: " + capture.name,
+              *lambdaExpr);
+        ok = false;
+        break;
+      }
     }
     auto capturedType = varSymbol->getType();
     for (int depth = 0; capturedType && depth < 4; ++depth) {
@@ -10867,6 +10890,27 @@ SemanticAnalyzer::analyzeLambdaExpr(ast::LambdaExpr *lambdaExpr) {
       error("Invalid lambda capture type: " + capture.name, *lambdaExpr);
       ok = false;
       break;
+    }
+    if (capture.isMove) {
+      if (capturedType->isReadonly()) {
+        error("Cannot move from readonly value in lambda capture: " +
+                  capture.name,
+              *lambdaExpr);
+        ok = false;
+        break;
+      }
+      if (auto classType =
+              std::dynamic_pointer_cast<types::ClassType>(capturedType)) {
+        if (classType->hasDestructor()) {
+          error("Move capture of a destructible class is not supported yet: " +
+                    capture.name,
+                *lambdaExpr);
+          ok = false;
+          break;
+        }
+      }
+      // 所有权转移到闭包环境：源变量进入 moved 状态，禁止后续使用/再次移动。
+      varSymbol->setMoved(true);
     }
     capture.resolvedType = capturedType;
     captureDecls.emplace_back(capture.name, capturedType);

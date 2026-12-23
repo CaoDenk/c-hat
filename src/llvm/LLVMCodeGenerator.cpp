@@ -10599,6 +10599,24 @@ llvm::Value *LLVMCodeGenerator::generateLambdaExpr(
       }
       llvm::Type *capTy = envFieldTypes[i];
       llvm::Value *capturedValue = nullptr;
+      if (capture.isMove) {
+        auto valueIt = namedValues_.find(capture.name);
+        if (valueIt == namedValues_.end() ||
+            !llvm::isa<llvm::AllocaInst>(valueIt->second)) {
+          error("Move capture operand is not a local variable: " +
+                    capture.name,
+                lambdaExpr.get());
+          return nullptr;
+        }
+        llvm::Value *storage = valueIt->second;
+        // 所有权转移到闭包环境：关闭源变量的自动析构标志。
+        for (auto &entry : destructorEntries_) {
+          if (entry.storage == storage && entry.flag) {
+            builder()->CreateStore(llvm::ConstantInt::getFalse(context()),
+                                   entry.flag);
+          }
+        }
+      }
       if (referenceValues_.count(capture.name)) {
         llvm::Value *ptr = getReferencePointer(capture.name);
         capturedValue = builder()->CreateLoad(capTy, ptr,
