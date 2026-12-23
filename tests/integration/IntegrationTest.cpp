@@ -732,6 +732,32 @@ TEST_CASE("Integration: reflection tuple map and reduce pipelines",
       "    return 42;\n"
       "}\n") == 42);
 
+  // map 链式组合与 map -> reduce 链式折叠。
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "class Box {\n"
+      "    int v;\n"
+      "    Box(int x) { v = x; }\n"
+      "    func value() -> int { return v; }\n"
+      "    func add(int d) -> int { return v + d; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    (int, int) a = @Point.fields.map(f => f.index).map(x => x * 10 + 1);\n"
+      "    if (a[0] != 1 || a[1] != 11) { return 1; }\n"
+      "    int s = @Point.fields.map(f => f.index + 1).reduce(0, (acc, x) => acc + x * x);\n"
+      "    if (s != 5) { return 2; }\n"
+      "    int t = @Point.fields.map(f => f.index).map(x => x + 3).reduce(10, (acc, x) => acc + x);\n"
+      "    if (t != 17) { return 3; }\n"
+      "    int m = @Box.methods.map(m => m.param_count).reduce(0, (acc, c) => acc + c);\n"
+      "    if (m != 2) { return 4; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "func main() -> int {\n"
+      "    return @Point.fields.map(f => f.index).reduce(0, x => x);\n"
+      "}\n") == -2);
+
   // 空反射元组：带初始值的 reduce 返回初始值；map 无元素可映射报错。
   REQUIRE(compileAndRun(
       "struct Empty { }\n"
