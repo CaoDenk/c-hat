@@ -5093,6 +5093,9 @@ SemanticAnalyzer::analyzeReturnStmt(ast::ReturnStmt *returnStmt) {
               *returnStmt);
       }
     }
+    if (activeLambdaReturnTypes_) {
+      activeLambdaReturnTypes_->push_back(returnType);
+    }
     return returnType;
   }
   for (const auto &outName : currentOutParams_) {
@@ -5102,7 +5105,12 @@ SemanticAnalyzer::analyzeReturnStmt(ast::ReturnStmt *returnStmt) {
             *returnStmt);
     }
   }
-  return types::TypeFactory::getPrimitiveType(types::PrimitiveType::Kind::Void);
+  auto voidType = types::TypeFactory::getPrimitiveType(
+      types::PrimitiveType::Kind::Void);
+  if (activeLambdaReturnTypes_) {
+    activeLambdaReturnTypes_->push_back(voidType);
+  }
+  return voidType;
 }
 
 std::shared_ptr<types::Type>
@@ -7960,6 +7968,28 @@ SemanticAnalyzer::analyzeUnaryExpr(ast::UnaryExpr *unaryExpr) {
     if (!operandType) {
       return nullptr;
     }
+    // `^func` 取函数地址：语义期把函数名解析为具体 mangled 符号，
+    // 供 codegen 直接拿到 llvm::Function*（与直接调用使用同一套重载结果）。
+    if (auto *ident =
+            dynamic_cast<ast::Identifier *>(unaryExpr->expr.get())) {
+      auto functionSymbols = symbolTable.lookupFunctionSymbols(ident->name);
+      if (!functionSymbols.empty()) {
+        if (functionSymbols.size() > 1) {
+          error("Cannot take address of overloaded function without a "
+                "target function pointer type: " + ident->name,
+                *unaryExpr);
+          return nullptr;
+        }
+        auto selectedFunc = functionSymbols.front();
+        if (selectedFunc && !selectedFunc->isExternFunction()) {
+          const std::string &baseName = selectedFunc->getLinkName().empty()
+                                            ? ident->name
+                                            : selectedFunc->getLinkName();
+          ident->name = getMangledFuncName(
+              baseName, selectedFunc->getType()->getParameterTypes());
+        }
+      }
+    }
     // 检查操作数是否是 const 变量
     bool isConstVar = false;
     if (auto *ident = dynamic_cast<ast::Identifier *>(unaryExpr->expr.get())) {
@@ -9492,6 +9522,59 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
       }
     }
 
+    // 局部/字段函数指针变量调用：var op = ^add; op(1, 2);
+    // 变量类型可为 FunctionType 或 PointerType(Reference/Readonly(FunctionType))。
+    if (auto symbol = symbolTable.lookupSymbol(identifier->name)) {
+      if (auto varSymbol =
+              std::dynamic_pointer_cast<VariableSymbol>(symbol)) {
+        auto callableType = varSymbol->getType();
+        for (int depth = 0; callableType && depth < 4; ++depth) {
+          if (std::dynamic_pointer_cast<types::FunctionType>(callableType)) {
+            break;
+          }
+          if (auto ro =
+                  std::dynamic_pointer_cast<types::ReadonlyType>(callableType)) {
+            callableType = ro->getBaseType();
+          } else if (auto ref =
+                         std::dynamic_pointer_cast<types::ReferenceType>(
+                             callableType)) {
+            callableType = ref->getBaseType();
+          } else if (auto ptr =
+                         std::dynamic_pointer_cast<types::PointerType>(
+                             callableType)) {
+            callableType = ptr->getPointeeType();
+          } else {
+            callableType = nullptr;
+          }
+        }
+        if (auto fnType =
+                std::dynamic_pointer_cast<types::FunctionType>(callableType)) {
+          const auto &paramTypes = fnType->getParameterTypes();
+          if (paramTypes.size() != argTypes.size()) {
+            error("Function pointer call expects " +
+                      std::to_string(paramTypes.size()) +
+                      " argument(s), got " + std::to_string(argTypes.size()),
+                  *callExpr);
+            return nullptr;
+          }
+          for (size_t i = 0; i < paramTypes.size(); ++i) {
+            if (!isTypeCompatible(paramTypes[i], argTypes[i]) &&
+                !isTypeCompatible(argTypes[i], paramTypes[i])) {
+              error("Argument type mismatch in function pointer call",
+                    *callExpr->args[i]);
+              return nullptr;
+            }
+          }
+          callExpr->indirectFunctionPointerCall = true;
+          model_.setExpressionType(callExpr->callee.get(),
+                                    varSymbol->getType());
+          auto returnType = fnType->getReturnType();
+          model_.setExpressionType(callExpr, returnType);
+          return returnType;
+        }
+      }
+    }
+
     // 从符号表中查找所有同名函数
     auto functionSymbols = symbolTable.lookupFunctionSymbols(identifier->name);
     if (functionSymbols.empty() && !currentModulePrefix_.empty() &&
@@ -10654,21 +10737,112 @@ SemanticAnalyzer::analyzeFoldExpr(ast::FoldExpr *foldExpr) {
 }
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeLambdaExpr(ast::LambdaExpr *lambdaExpr) {
+  if (!lambdaExpr->captures.empty()) {
+    error("Capturing lambdas are not supported; use an inline lambda in "
+          "pack/reflection pipelines or pass captured values explicitly",
+          *lambdaExpr);
+    return nullptr;
+  }
+
   std::vector<std::shared_ptr<types::Type>> paramTypes;
+  std::vector<std::string> paramNames;
+  bool ok = true;
   for (auto &param : lambdaExpr->params) {
-    if (auto *paramNode = dynamic_cast<ast::Parameter *>(param.get())) {
-      if (paramNode->type) {
-        if (auto *typeNode = dynamic_cast<ast::Type *>(paramNode->type.get())) {
-          auto paramType = analyzeType(typeNode);
-          if (paramType) {
-            paramTypes.push_back(paramType);
-          }
-        }
+    auto *paramNode = dynamic_cast<ast::Parameter *>(param.get());
+    if (!paramNode || paramNode->name.empty()) {
+      error("Lambda has an invalid parameter", *lambdaExpr);
+      ok = false;
+      break;
+    }
+    if (!paramNode->type) {
+      error("Lambda parameter requires an explicit type: " + paramNode->name,
+            *lambdaExpr);
+      ok = false;
+      break;
+    }
+    auto *typeNode = dynamic_cast<ast::Type *>(paramNode->type.get());
+    auto paramType = typeNode ? analyzeType(typeNode) : nullptr;
+    if (!paramType) {
+      error("Invalid lambda parameter type: " + paramNode->name, *lambdaExpr);
+      ok = false;
+      break;
+    }
+    paramNames.push_back(paramNode->name);
+    paramTypes.push_back(paramType);
+  }
+  if (!ok) {
+    return nullptr;
+  }
+
+  symbolTable.enterScope();
+  for (size_t i = 0; i < paramNames.size(); ++i) {
+    symbolTable.addSymbol(
+        std::make_shared<VariableSymbol>(paramNames[i], paramTypes[i]));
+  }
+
+  auto previousReturnType = currentFunctionReturnType_;
+  auto previousOutParams = currentOutParams_;
+  auto *previousLambdaSink = activeLambdaReturnTypes_;
+  currentFunctionReturnType_ = nullptr;
+  currentOutParams_.clear();
+  std::vector<std::shared_ptr<types::Type>> returnTypes;
+  activeLambdaReturnTypes_ = &returnTypes;
+
+  if (auto *exprStmt =
+          dynamic_cast<ast::ExprStmt *>(lambdaExpr->body.get())) {
+    if (exprStmt->expr) {
+      auto bodyType = analyzeExpression(exprStmt->expr.get());
+      if (!bodyType) {
+        ok = false;
+      } else {
+        returnTypes.push_back(bodyType);
+      }
+    }
+  } else if (lambdaExpr->body) {
+    analyzeStatement(lambdaExpr->body.get());
+  }
+
+  auto returnType = types::TypeFactory::getPrimitiveType(
+      types::PrimitiveType::Kind::Void);
+  if (ok) {
+    bool hasConcreteReturn = false;
+    for (const auto &candidate : returnTypes) {
+      if (!candidate) {
+        continue;
+      }
+      auto normalized = candidate;
+      while (normalized && normalized->isReadonly()) {
+        normalized = normalized->getBaseType();
+      }
+      bool isVoid =
+          normalized && normalized->isPrimitive() &&
+          std::dynamic_pointer_cast<types::PrimitiveType>(normalized)
+                  ->getKind() == types::PrimitiveType::Kind::Void;
+      if (isVoid) {
+        continue;
+      }
+      if (!hasConcreteReturn) {
+        returnType = normalized;
+        hasConcreteReturn = true;
+      } else if (!isTypeCompatible(returnType, normalized) &&
+                 !isTypeCompatible(normalized, returnType)) {
+        error("Lambda return type mismatch: " + returnType->toString() +
+                  " vs " + normalized->toString(),
+              *lambdaExpr);
+        ok = false;
+        break;
       }
     }
   }
 
-  auto returnType = types::TypeFactory::getPrimitiveType(types::PrimitiveType::Kind::Void);
+  activeLambdaReturnTypes_ = previousLambdaSink;
+  currentOutParams_ = std::move(previousOutParams);
+  currentFunctionReturnType_ = previousReturnType;
+  symbolTable.exitScope();
+
+  if (!ok) {
+    return nullptr;
+  }
   return std::make_shared<types::FunctionType>(returnType, paramTypes);
 }
 std::shared_ptr<types::Type>
@@ -11904,6 +12078,51 @@ bool SemanticAnalyzer::isTypeCompatible(
         std::dynamic_pointer_cast<types::NullableType>(expected);
     if (expectedNullable && expectedNullable->getBaseType()) {
       return isTypeCompatible(expectedNullable->getBaseType(), actual);
+    }
+  }
+
+  // 函数类型与指向函数的指针在赋值/调用上下文中等价：
+  // `func(int)->int` 与 `^add`（PointerType(FunctionType)）都可作为函数指针值。
+  auto unwrapFunctionType = [](std::shared_ptr<types::Type> type)
+      -> std::shared_ptr<types::FunctionType> {
+    for (int depth = 0; type && depth < 4; ++depth) {
+      if (auto fn = std::dynamic_pointer_cast<types::FunctionType>(type)) {
+        return fn;
+      }
+      if (auto ro = std::dynamic_pointer_cast<types::ReadonlyType>(type)) {
+        type = ro->getBaseType();
+      } else if (auto ref =
+                     std::dynamic_pointer_cast<types::ReferenceType>(type)) {
+        type = ref->getBaseType();
+      } else if (auto ptr = std::dynamic_pointer_cast<types::PointerType>(type)) {
+        type = ptr->getPointeeType();
+      } else {
+        break;
+      }
+    }
+    return nullptr;
+  };
+  if (auto expectedFn = unwrapFunctionType(expected)) {
+    if (auto actualFn = unwrapFunctionType(actual)) {
+      if (expectedFn->getParameterTypes().size() !=
+          actualFn->getParameterTypes().size()) {
+        return false;
+      }
+      if (!isTypeCompatible(expectedFn->getReturnType(),
+                            actualFn->getReturnType()) &&
+          !isTypeCompatible(actualFn->getReturnType(),
+                            expectedFn->getReturnType())) {
+        return false;
+      }
+      for (size_t i = 0; i < expectedFn->getParameterTypes().size(); ++i) {
+        const auto &expectedParam = expectedFn->getParameterTypes()[i];
+        const auto &actualParam = actualFn->getParameterTypes()[i];
+        if (!isTypeCompatible(expectedParam, actualParam) &&
+            !isTypeCompatible(actualParam, expectedParam)) {
+          return false;
+        }
+      }
+      return true;
     }
   }
 

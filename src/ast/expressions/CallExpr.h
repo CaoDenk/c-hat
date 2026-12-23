@@ -28,6 +28,7 @@ public:
     cloned->interpolationHandlerType = interpolationHandlerType;
     cloned->interpolationResultType = interpolationResultType;
     cloned->interpolationAppendMethods = interpolationAppendMethods;
+    cloned->indirectFunctionPointerCall = indirectFunctionPointerCall;
     if (reflectionReplacement) {
       cloned->reflectionReplacement = reflectionReplacement->clone();
     }
@@ -48,6 +49,8 @@ public:
   std::vector<std::string> interpolationAppendMethods;
   // 语义期展开的反射元组 pipeline（@T.fields.map / reduce）结果表达式。
   std::unique_ptr<Expression> reflectionReplacement;
+  // callee 是局部/字段中的函数指针变量（而非静态函数符号），codegen 生成间接调用。
+  bool indirectFunctionPointerCall = false;
 };
 
 } // namespace ast

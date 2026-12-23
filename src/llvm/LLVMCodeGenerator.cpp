@@ -6256,6 +6256,27 @@ LLVMCodeGenerator::generateUnaryExpr(std::unique_ptr<ast::UnaryExpr> unaryExpr,
     break;
   }
 
+  // `^func` 取函数地址：函数符号不在本地变量表中，直接返回函数指针。
+  if (unaryExpr->op == ast::UnaryExpr::Op::AddressOf) {
+    if (auto *ident =
+            dynamic_cast<ast::Identifier *>(unaryExpr->expr.get())) {
+      llvm::Function *fn = nullptr;
+      auto fnIt = functions_.find(ident->name);
+      if (fnIt != functions_.end()) {
+        fn = fnIt->second;
+      } else if (auto *modFn = module()->getFunction(ident->name)) {
+        fn = modFn;
+      }
+      if (fn) {
+        llvm::Type *ptrTy = llvm::PointerType::getUnqual(context());
+        if (fn->getType() == ptrTy) {
+          return fn;
+        }
+        return builder()->CreatePointerCast(fn, ptrTy, ident->name + ".fptr");
+      }
+    }
+  }
+
   ast::Expression *operandExpr = unaryExpr->expr.get();
   llvm::Value *operand = generateExpression(std::move(unaryExpr->expr));
   if (!operand) {
@@ -7291,6 +7312,94 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
       }
     }
     args.push_back(generateExpression(std::move(arg)));
+  }
+
+  // 间接函数指针调用：callee 是变量中保存的函数指针。
+  if (callExpr->indirectFunctionPointerCall) {
+    std::shared_ptr<types::Type> calleeType;
+    if (semanticModel_) {
+      calleeType = getExpressionSemanticType(callExpr->callee.get());
+    }
+    for (int depth = 0; calleeType && depth < 4; ++depth) {
+      if (std::dynamic_pointer_cast<types::FunctionType>(calleeType)) {
+        break;
+      }
+      if (auto ro = std::dynamic_pointer_cast<types::ReadonlyType>(calleeType)) {
+        calleeType = ro->getBaseType();
+      } else if (auto ref =
+                     std::dynamic_pointer_cast<types::ReferenceType>(calleeType)) {
+        calleeType = ref->getBaseType();
+      } else if (auto ptr =
+                     std::dynamic_pointer_cast<types::PointerType>(calleeType)) {
+        calleeType = ptr->getPointeeType();
+      } else {
+        calleeType = nullptr;
+      }
+    }
+    auto fnType =
+        std::dynamic_pointer_cast<types::FunctionType>(calleeType);
+    if (!fnType) {
+      error("Missing function type for indirect function pointer call",
+            callExpr.get());
+      return nullptr;
+    }
+    llvm::Type *returnType = lowerSemanticType(fnType->getReturnType());
+    if (!returnType) {
+      error("Unsupported indirect call return type: " +
+                fnType->getReturnType()->toString(),
+            callExpr.get());
+      return nullptr;
+    }
+    if (returnType->isStructTy() || returnType->isArrayTy()) {
+      error("Indirect function pointer call with aggregate return type is not "
+            "supported yet",
+            callExpr.get());
+      return nullptr;
+    }
+    std::vector<llvm::Type *> paramTypes;
+    for (const auto &paramType : fnType->getParameterTypes()) {
+      llvm::Type *lowered = lowerSemanticType(paramType);
+      if (!lowered) {
+        error("Unsupported indirect call parameter type: " +
+                  paramType->toString(),
+              callExpr.get());
+        return nullptr;
+      }
+      paramTypes.push_back(lowered);
+    }
+    if (args.size() != paramTypes.size()) {
+      error("Indirect function pointer call argument count mismatch",
+            callExpr.get());
+      return nullptr;
+    }
+    llvm::Value *calleeValue =
+        generateExpression(std::move(callExpr->callee));
+    if (!calleeValue) {
+      error("Failed to generate function pointer callee", callExpr.get());
+      return nullptr;
+    }
+    if (calleeValue->getType()->isPointerTy() == false) {
+      error("Function pointer callee is not a pointer value", callExpr.get());
+      return nullptr;
+    }
+    for (size_t i = 0; i < args.size(); ++i) {
+      if (args[i]->getType() == paramTypes[i]) {
+        continue;
+      }
+      bool argScalar = args[i]->getType()->isIntegerTy() ||
+                       args[i]->getType()->isFloatingPointTy();
+      bool paramScalar = paramTypes[i]->isIntegerTy() ||
+                         paramTypes[i]->isFloatingPointTy();
+      if (argScalar && paramScalar) {
+        args[i] = coerceScalarNumericType(args[i], paramTypes[i], *builder(),
+                                          "fptr.arg.cast");
+      }
+    }
+    auto *llvmFnType = llvm::FunctionType::get(returnType, paramTypes, false);
+    if (returnType->isVoidTy()) {
+      return builder()->CreateCall(llvmFnType, calleeValue, args);
+    }
+    return builder()->CreateCall(llvmFnType, calleeValue, args, "fptr.call");
   }
 
   // 结构体值构造：Point(...) / Point<int>(...)
@@ -9760,36 +9869,99 @@ llvm::Value *LLVMCodeGenerator::generateLambdaExpr(
   static int lambdaCounter = 0;
   std::string funcName = "__lambda_" + std::to_string(lambdaCounter++);
 
-  std::vector<llvm::Type *> paramTypes;
-  for (auto &paramNode : lambdaExpr->params) {
-    if (auto *param = dynamic_cast<ast::Parameter *>(paramNode.get())) {
-      if (param->type) {
-        llvm::Type *pt = generateType(param->type.get());
-        if (pt) {
-          paramTypes.push_back(pt);
+  std::shared_ptr<types::FunctionType> fnSemanticType;
+  if (semanticModel_) {
+    if (auto exprType = getExpressionSemanticType(lambdaExpr.get())) {
+      for (int depth = 0; exprType && depth < 4; ++depth) {
+        if (auto fn = std::dynamic_pointer_cast<types::FunctionType>(exprType)) {
+          fnSemanticType = fn;
+          break;
+        }
+        if (auto ro = std::dynamic_pointer_cast<types::ReadonlyType>(exprType)) {
+          exprType = ro->getBaseType();
+        } else if (auto ref =
+                       std::dynamic_pointer_cast<types::ReferenceType>(exprType)) {
+          exprType = ref->getBaseType();
+        } else if (auto ptr =
+                       std::dynamic_pointer_cast<types::PointerType>(exprType)) {
+          exprType = ptr->getPointeeType();
+        } else {
+          break;
         }
       }
     }
   }
-  if (paramTypes.empty()) {
-    paramTypes.push_back(llvm::Type::getInt32Ty(context()));
+
+  std::vector<llvm::Type *> paramTypes;
+  if (fnSemanticType) {
+    for (const auto &paramType : fnSemanticType->getParameterTypes()) {
+      llvm::Type *lowered = lowerSemanticType(paramType);
+      if (!lowered) {
+        error("Unsupported lambda parameter type: " + paramType->toString(),
+              lambdaExpr.get());
+        return nullptr;
+      }
+      paramTypes.push_back(lowered);
+    }
+  } else {
+    for (auto &paramNode : lambdaExpr->params) {
+      if (auto *param = dynamic_cast<ast::Parameter *>(paramNode.get())) {
+        if (param->type) {
+          llvm::Type *pt = generateType(param->type.get());
+          if (pt) {
+            paramTypes.push_back(pt);
+          }
+        }
+      }
+    }
   }
 
-  llvm::FunctionType *funcType = llvm::FunctionType::get(
-      llvm::Type::getInt32Ty(context()), paramTypes, false);
+  llvm::Type *returnType = nullptr;
+  if (fnSemanticType) {
+    returnType = lowerSemanticType(fnSemanticType->getReturnType());
+  }
+  if (!returnType) {
+    returnType = llvm::Type::getInt32Ty(context());
+  }
+
+  llvm::FunctionType *funcType =
+      llvm::FunctionType::get(returnType, paramTypes, false);
   llvm::Function *func = llvm::Function::Create(
       funcType, llvm::Function::InternalLinkage, funcName, module());
+
+  // 生成 lambda 函数体前保存外层函数生成状态；lambda 是独立函数，不能被
+  // 外层局部变量表/析构表污染，也不能把指令继续插到 lambda 的 BasicBlock 中。
+  auto *savedBlock = builder()->GetInsertBlock();
+  auto savedNamedValues = namedValues_;
+  auto savedReferenceValues = referenceValues_;
+  auto savedDestructorEntries = destructorEntries_;
+  auto savedExceptionHandlers = exceptionHandlerStack_;
+  auto *savedReturnSlot = returnSlot_;
+  auto *savedReturnCleanupBB = returnCleanupBB_;
+  auto *savedReturnExitBB = returnExitBB_;
+  bool savedReturnCleanupNeeded = returnCleanupNeeded_;
+  auto *savedReturnCleanupOwner = returnCleanupOwner_;
+  auto *savedSretPtr = currentSretPtr_;
+  auto *savedSretType = currentSretType_;
+  auto prevFunction = currentFunction_;
+  currentFunction_ = func;
 
   llvm::BasicBlock *entryBB =
       llvm::BasicBlock::Create(context(), "entry", func);
   builder()->SetInsertPoint(entryBB);
 
-  auto prevFunction = currentFunction_;
-  currentFunction_ = func;
-
   namedValues_.clear();
   referenceValues_.clear();
-  
+  destructorEntries_.clear();
+  exceptionHandlerStack_.clear();
+  returnSlot_ = nullptr;
+  returnCleanupBB_ = nullptr;
+  returnExitBB_ = nullptr;
+  returnCleanupNeeded_ = false;
+  returnCleanupOwner_ = nullptr;
+  currentSretPtr_ = nullptr;
+  currentSretType_ = nullptr;
+
   size_t paramIndex = 0;
   for (auto argIt = func->args().begin();
        argIt != func->args().end() && paramIndex < lambdaExpr->params.size();
@@ -9805,38 +9977,91 @@ llvm::Value *LLVMCodeGenerator::generateLambdaExpr(
     }
   }
 
-  if (auto *stmt = lambdaExpr->body.get()) {
-    ast::Expression *bodyExpr = nullptr;
-    if (auto *exprStmt = dynamic_cast<ast::ExprStmt *>(stmt)) {
-      bodyExpr = exprStmt->expr.get();
+  auto restoreOuterState = [&]() {
+    currentFunction_ = prevFunction;
+    namedValues_ = std::move(savedNamedValues);
+    referenceValues_ = std::move(savedReferenceValues);
+    destructorEntries_ = std::move(savedDestructorEntries);
+    exceptionHandlerStack_ = std::move(savedExceptionHandlers);
+    returnSlot_ = savedReturnSlot;
+    returnCleanupBB_ = savedReturnCleanupBB;
+    returnExitBB_ = savedReturnExitBB;
+    returnCleanupNeeded_ = savedReturnCleanupNeeded;
+    returnCleanupOwner_ = savedReturnCleanupOwner;
+    currentSretPtr_ = savedSretPtr;
+    currentSretType_ = savedSretType;
+    if (savedBlock) {
+      builder()->SetInsertPoint(savedBlock);
     }
+  };
 
-    if (bodyExpr) {
-      llvm::Value *retVal =
-          generateExpression(cloneExpression(bodyExpr));
-      if (retVal) {
-        builder()->CreateRet(retVal);
+  auto emitDefaultReturn = [&]() {
+    if (returnType->isVoidTy()) {
+      builder()->CreateRetVoid();
+    } else if (returnType->isIntegerTy() || returnType->isFloatingPointTy() ||
+               returnType->isPointerTy()) {
+      builder()->CreateRet(llvm::Constant::getNullValue(returnType));
+    } else {
+      builder()->CreateRet(llvm::UndefValue::get(returnType));
+    }
+  };
+
+  if (auto *stmt = lambdaExpr->body.get()) {
+    if (auto *exprStmt = dynamic_cast<ast::ExprStmt *>(stmt)) {
+      llvm::Value *retVal = nullptr;
+      if (exprStmt->expr) {
+        retVal = generateExpression(cloneExpression(exprStmt->expr.get()));
+      }
+      if (!retVal) {
+        error("Failed to generate lambda expression body", lambdaExpr.get());
+        restoreOuterState();
+        return nullptr;
+      }
+      if (returnType->isVoidTy()) {
+        builder()->CreateRetVoid();
       } else {
-        builder()->CreateRet(llvm::ConstantInt::get(
-            llvm::Type::getInt32Ty(context()), 0));
+        if (retVal->getType() != returnType) {
+          bool retScalar = retVal->getType()->isIntegerTy() ||
+                           retVal->getType()->isFloatingPointTy();
+          bool expectScalar = returnType->isIntegerTy() ||
+                              returnType->isFloatingPointTy();
+          if (retScalar && expectScalar) {
+            retVal = coerceScalarNumericType(retVal, returnType, *builder(),
+                                             "lambda.ret.cast");
+          }
+        }
+        if (retVal->getType() != returnType) {
+          error("Lambda return value type mismatch", lambdaExpr.get());
+          restoreOuterState();
+          return nullptr;
+        }
+        builder()->CreateRet(retVal);
       }
     } else {
       generateStatement(std::unique_ptr<ast::Statement>(
           static_cast<ast::Statement *>(lambdaExpr->body.release())));
-      if (!func->empty()) {
-        llvm::BasicBlock *lastBlock = &func->back();
-        if (!lastBlock->getTerminator()) {
-          builder()->SetInsertPoint(lastBlock);
-          builder()->CreateRet(llvm::ConstantInt::get(
-              llvm::Type::getInt32Ty(context()), 0));
+      for (auto &block : *func) {
+        if (!block.getTerminator()) {
+          builder()->SetInsertPoint(&block);
+          emitDefaultReturn();
         }
       }
     }
+  } else {
+    emitDefaultReturn();
   }
 
-  currentFunction_ = prevFunction;
-  return builder()->CreatePointerCast(func, llvm::PointerType::getUnqual(context()),
-                                      funcName + "_ptr");
+  restoreOuterState();
+
+  llvm::Type *ptrTy = llvm::PointerType::getUnqual(context());
+  if (func->getType() == ptrTy) {
+    return func;
+  }
+  // 恢复外层插入点后再创建 cast；若外层块为空则退回常量表达式 cast。
+  if (savedBlock) {
+    return builder()->CreatePointerCast(func, ptrTy, funcName + "_ptr");
+  }
+  return llvm::ConstantExpr::getPointerCast(func, ptrTy);
 }
 
 // 生成反射表达式

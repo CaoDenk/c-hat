@@ -497,6 +497,9 @@ private:
 
   // 当前函数的返回类型
   std::shared_ptr<types::Type> currentFunctionReturnType_;
+  // 语义分析普通 lambda 函数体时收集 return 语句类型，用于推导返回类型。
+  std::vector<std::shared_ptr<types::Type>> *activeLambdaReturnTypes_ =
+      nullptr;
 
   // 当前类名
   std::string currentClassName_;

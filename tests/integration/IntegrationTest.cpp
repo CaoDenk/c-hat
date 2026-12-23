@@ -6059,6 +6059,69 @@ TEST_CASE("Integration: variadic pack inline lambda captures",
       "func main() -> int { return bad(1, 2); }\n") == -2);
 }
 
+TEST_CASE("Integration: non-capturing lambdas and function pointers",
+          "[integration][lambda][function-pointer]") {
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var add = [](int a, int b) => a + b;\n"
+      "    return add(20, 22);\n"
+      "}\n") == 42);
+
+  // 块体 lambda 的控制流返回 + 外层局部变量在 lambda codegen 后仍然有效。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int seed = 40;\n"
+      "    var f = [](int a) { if (a > 0) { return a + 2; } return 0; };\n"
+      "    var r = f(seed);\n"
+      "    return r + seed - 40;\n"
+      "}\n") == 42);
+
+  // void lambda 体含局部变量，调用后外层继续执行。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int outv = 0;\n"
+      "    var noop = [](int v) { int tmp = v + 1; };\n"
+      "    noop(10);\n"
+      "    outv = 42;\n"
+      "    return outv;\n"
+      "}\n") == 42);
+
+  // lambda 作为高阶函数的函数指针实参。
+  REQUIRE(compileAndRun(
+      "func apply(func(int) -> int f, int x) -> int { return f(x); }\n"
+      "func main() -> int {\n"
+      "    var inc = [](int v) { return v + 1; };\n"
+      "    return apply(inc, 41);\n"
+      "}\n") == 42);
+
+  // 具名函数取地址与显式函数指针类型变量。
+  REQUIRE(compileAndRun(
+      "func add(int a, int b) -> int { return a + b; }\n"
+      "func main() -> int {\n"
+      "    func(int, int) -> int op = ^add;\n"
+      "    var op2 = ^add;\n"
+      "    return op(20, 21) + op2(1, 1) - 1;\n"
+      "}\n") == 42);
+
+  // 捕获 lambda、参数类型缺失和函数指针实参个数错误均被语义拒绝。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int x = 40;\n"
+      "    var f = [x](int y) => x + y;\n"
+      "    return f(2);\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var f = [](a) => a + 1;\n"
+      "    return f(1);\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var f = [](int a, int b) => a + b;\n"
+      "    return f(1);\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: variadic pack fold and expansion",
           "[integration][generics][fold][expansion]") {
   REQUIRE(compileAndRun(
