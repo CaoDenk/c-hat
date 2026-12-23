@@ -6816,6 +6816,9 @@ llvm::Function *getOrCreateInterpAppendIntFn(llvm::Module &M,
 // 生成调用表达式
 llvm::Value *
 LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
+  if (callExpr->reflectionReplacement) {
+    return generateExpression(std::move(callExpr->reflectionReplacement));
+  }
   if (auto *ident = dynamic_cast<ast::Identifier *>(callExpr->callee.get());
       ident && ident->name == "__c_hat_interp") {
     return generateInterpolationExpr(callExpr.get());

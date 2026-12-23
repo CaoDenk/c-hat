@@ -169,6 +169,10 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
     cloned->interpolationHandlerType = call->interpolationHandlerType;
     cloned->interpolationResultType = call->interpolationResultType;
     cloned->interpolationAppendMethods = call->interpolationAppendMethods;
+    if (call->reflectionReplacement) {
+      cloned->reflectionReplacement =
+          cloneExprImpl(call->reflectionReplacement.get(), subst);
+    }
     return cloned;
   }
   if (auto *member = dynamic_cast<const MemberExpr *>(expr)) {

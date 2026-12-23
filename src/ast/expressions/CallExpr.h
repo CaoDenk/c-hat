@@ -28,6 +28,9 @@ public:
     cloned->interpolationHandlerType = interpolationHandlerType;
     cloned->interpolationResultType = interpolationResultType;
     cloned->interpolationAppendMethods = interpolationAppendMethods;
+    if (reflectionReplacement) {
+      cloned->reflectionReplacement = reflectionReplacement->clone();
+    }
     return cloned;
   }
 
@@ -43,6 +46,8 @@ public:
   std::string interpolationResultType;
   // 与 args 对齐：每个 hole 参数选用的 Handler append 方法名（空表示 chunk）。
   std::vector<std::string> interpolationAppendMethods;
+  // 语义期展开的反射元组 pipeline（@T.fields.map / reduce）结果表达式。
+  std::unique_ptr<Expression> reflectionReplacement;
 };
 
 } // namespace ast

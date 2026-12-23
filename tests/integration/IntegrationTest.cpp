@@ -704,6 +704,63 @@ TEST_CASE("Integration: comptime unrolls @T.fields and @T.methods",
       "}\n") == 1124);
 }
 
+TEST_CASE("Integration: reflection tuple map and reduce pipelines",
+          "[integration][reflection][comptime]") {
+  REQUIRE(compileAndRun(
+      "attribute Tag {}\n"
+      "struct Point { [Tag] int x; int y; }\n"
+      "class Box {\n"
+      "    int v;\n"
+      "    Box(int x) { v = x; }\n"
+      "    func value() -> int { return v; }\n"
+      "    func add(int d) -> int { return v + d; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    (int, int) idx = @Point.fields.map(f => f.index + 1);\n"
+      "    if (idx[0] != 1 || idx[1] != 2) { return 1; }\n"
+      "    int total = @Point.fields.reduce(0, (acc, f) => acc + f.index + 1);\n"
+      "    if (total != 3) { return 2; }\n"
+      "    int mtotal = @Box.methods.reduce(10, (acc, m) => acc + m.param_count);\n"
+      "    if (mtotal != 12) { return 3; }\n"
+      "    (int, int, int) mparams = @Box.methods.map(m => m.param_count);\n"
+      "    if (mparams[0] != 1 || mparams[1] != 0 || mparams[2] != 1) { return 4; }\n"
+      "    Point p = Point(4, 5);\n"
+      "    int tidx = @typeof(p).fields.reduce(0, (acc, f) => acc + f.index);\n"
+      "    if (tidx != 1) { return 5; }\n"
+      "    int attrs = @Point.fields.reduce(0, (acc, f) => acc + f.attr_count);\n"
+      "    if (attrs != 1) { return 6; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 空反射元组：带初始值的 reduce 返回初始值；map 无元素可映射报错。
+  REQUIRE(compileAndRun(
+      "struct Empty { }\n"
+      "func main() -> int {\n"
+      "    return @Empty.fields.reduce(7, (acc, f) => acc + f.index);\n"
+      "}\n") == 7);
+  REQUIRE(compileAndRun(
+      "struct Empty { }\n"
+      "func main() -> int { return @Empty.fields.map(f => f.index); }\n") ==
+          -2);
+  // 参数个数错误 / 缺少初始值 / move capture 必须被拒绝。
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "func main() -> int {\n"
+      "    return @Point.fields.reduce(0, f => f.index);\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "func main() -> int { return @Point.fields.reduce(f => f.index); }\n") ==
+          -2);
+  REQUIRE(compileAndRun(
+      "struct Point { int x; int y; }\n"
+      "func main() -> int {\n"
+      "    int x = 1;\n"
+      "    (int, int) t = @Point.fields.map([=x] f => f.index + x);\n"
+      "    return t[0];\n"
+      "}\n") == -2);
+}
+
 TEST_CASE("Integration: generic comptime reflection constants and field type metadata",
           "[integration][reflection][comptime][generic]") {
   REQUIRE(compileAndRun(

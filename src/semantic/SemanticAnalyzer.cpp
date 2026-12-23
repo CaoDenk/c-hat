@@ -5990,6 +5990,213 @@ void rewriteMetaForStmt(ast::ForStmt *forStmt, const std::string &loopVar,
   }
 }
 
+MetaPropertyMap buildReflectionEntryProps(const TypeMetadata &metadata,
+                                          size_t idx, bool isFieldLoop,
+                                          std::string &entryName) {
+  MetaPropertyMap props;
+  props["index"] = {ast::Literal::Type::Integer, std::to_string(idx)};
+  auto escapeLiteral = [](const std::string &text) {
+    std::string out;
+    for (char c : text) {
+      if (c == '\\' || c == '"') {
+        out += '\\';
+      }
+      out += c;
+    }
+    return out;
+  };
+  auto setAttributeProps =
+      [&](const std::vector<std::string> &attrs,
+          const std::vector<AttributeMetadata> &details) {
+        props["attr_count"] = {ast::Literal::Type::Integer,
+                               std::to_string(attrs.size())};
+        std::string joined;
+        for (size_t ai = 0; ai < attrs.size(); ++ai) {
+          if (ai > 0) {
+            joined += ",";
+          }
+          joined += attrs[ai];
+        }
+        props["attrs"] = {ast::Literal::Type::String,
+                          "\"" + escapeLiteral(joined) + "\""};
+        props["__attr_names"] = {ast::Literal::Type::String, joined};
+        for (const auto &detail : details) {
+          bool firstString = false;
+          bool firstInt = false;
+          bool firstBool = false;
+          for (size_t ai = 0; ai < detail.arguments.size(); ++ai) {
+            const auto &arg = detail.arguments[ai];
+            const std::string idxKey = "@" + std::to_string(ai);
+            if (arg.kind == AttributeArgumentKind::String) {
+              const std::string value = "\"" + escapeLiteral(arg.value) + "\"";
+              props["__attr_string:" + detail.name + idxKey] = {
+                  ast::Literal::Type::String, value};
+              if (!arg.name.empty()) {
+                props["__attr_string:" + detail.name + ":" + arg.name] = {
+                    ast::Literal::Type::String, value};
+              }
+              if (!firstString) {
+                props["__attr_string:" + detail.name] = {
+                    ast::Literal::Type::String, value};
+                firstString = true;
+              }
+            } else if (arg.kind == AttributeArgumentKind::Integer ||
+                       arg.kind == AttributeArgumentKind::Boolean) {
+              std::string value = arg.value;
+              if (arg.kind == AttributeArgumentKind::Boolean) {
+                value = (arg.value == "true") ? "1" : "0";
+              }
+              props["__attr_int:" + detail.name + idxKey] = {
+                  ast::Literal::Type::Integer, value};
+              if (!arg.name.empty()) {
+                props["__attr_int:" + detail.name + ":" + arg.name] = {
+                    ast::Literal::Type::Integer, value};
+              }
+              if (!firstInt) {
+                props["__attr_int:" + detail.name] = {
+                    ast::Literal::Type::Integer, value};
+                firstInt = true;
+              }
+            }
+            if (arg.kind == AttributeArgumentKind::Boolean) {
+              std::string value = (arg.value == "true") ? "true" : "false";
+              props["__attr_bool:" + detail.name + idxKey] = {
+                  ast::Literal::Type::Boolean, value};
+              if (!arg.name.empty()) {
+                props["__attr_bool:" + detail.name + ":" + arg.name] = {
+                    ast::Literal::Type::Boolean, value};
+              }
+              if (!firstBool) {
+                props["__attr_bool:" + detail.name] = {
+                    ast::Literal::Type::Boolean, value};
+                firstBool = true;
+              }
+            }
+          }
+        }
+      };
+  if (isFieldLoop) {
+    const auto &field = metadata.fields[idx];
+    entryName = field.name;
+    props["name"] = {ast::Literal::Type::String,
+                     "\"" + escapeLiteral(field.name) + "\""};
+    props["offset"] = {ast::Literal::Type::Integer,
+                       std::to_string(field.offset)};
+    props["is_public"] = {ast::Literal::Type::Boolean,
+                          field.isPublic ? "true" : "false"};
+    props["is_mutable"] = {ast::Literal::Type::Boolean,
+                           field.isMutable ? "true" : "false"};
+    props["type"] = {ast::Literal::Type::String,
+                     "\"" + escapeLiteral(field.typeName) + "\""};
+    if (metadata.isEnum) {
+      props["__enum_type"] = {ast::Literal::Type::String, metadata.name};
+    }
+    setAttributeProps(field.attributes, field.attributeDetails);
+  } else {
+    const auto &method = metadata.methods[idx];
+    entryName = method.name;
+    props["name"] = {ast::Literal::Type::String,
+                     "\"" + escapeLiteral(method.name) + "\""};
+    props["param_count"] = {ast::Literal::Type::Integer,
+                            std::to_string(method.paramCount)};
+    props["is_public"] = {ast::Literal::Type::Boolean,
+                          method.isPublic ? "true" : "false"};
+    props["is_static"] = {ast::Literal::Type::Boolean,
+                          method.isStatic ? "true" : "false"};
+    props["is_virtual"] = {ast::Literal::Type::Boolean,
+                           method.isVirtual ? "true" : "false"};
+    setAttributeProps(method.attributes, method.attributeDetails);
+  }
+  return props;
+}
+
+void substituteExpressionIdentifier(std::unique_ptr<ast::Expression> &expr,
+                                    const std::string &name,
+                                    const ast::Expression *replacement) {
+  if (!expr || !replacement) {
+    return;
+  }
+  if (auto *id = dynamic_cast<ast::Identifier *>(expr.get())) {
+    if (id->name == name) {
+      auto cloned = ast::cloneExprWithSubst(replacement, {});
+      if (cloned) {
+        expr = std::move(cloned);
+      }
+    }
+    return;
+  }
+  if (auto *binary = dynamic_cast<ast::BinaryExpr *>(expr.get())) {
+    substituteExpressionIdentifier(binary->left, name, replacement);
+    substituteExpressionIdentifier(binary->right, name, replacement);
+    return;
+  }
+  if (auto *unary = dynamic_cast<ast::UnaryExpr *>(expr.get())) {
+    substituteExpressionIdentifier(unary->expr, name, replacement);
+    return;
+  }
+  if (auto *call = dynamic_cast<ast::CallExpr *>(expr.get())) {
+    substituteExpressionIdentifier(call->callee, name, replacement);
+    for (auto &arg : call->args) {
+      substituteExpressionIdentifier(arg, name, replacement);
+    }
+    return;
+  }
+  if (auto *member = dynamic_cast<ast::MemberExpr *>(expr.get())) {
+    substituteExpressionIdentifier(member->object, name, replacement);
+    return;
+  }
+  if (auto *subscript = dynamic_cast<ast::SubscriptExpr *>(expr.get())) {
+    substituteExpressionIdentifier(subscript->object, name, replacement);
+    substituteExpressionIdentifier(subscript->index, name, replacement);
+    return;
+  }
+  if (auto *cast = dynamic_cast<ast::CastExpr *>(expr.get())) {
+    substituteExpressionIdentifier(cast->expr, name, replacement);
+    return;
+  }
+  if (auto *cond = dynamic_cast<ast::ConditionalExpr *>(expr.get())) {
+    substituteExpressionIdentifier(cond->condition, name, replacement);
+    substituteExpressionIdentifier(cond->thenExpr, name, replacement);
+    substituteExpressionIdentifier(cond->elseExpr, name, replacement);
+    return;
+  }
+  if (auto *tuple = dynamic_cast<ast::TupleExpr *>(expr.get())) {
+    for (auto &element : tuple->elements) {
+      substituteExpressionIdentifier(element, name, replacement);
+    }
+    return;
+  }
+  if (auto *arrayInit = dynamic_cast<ast::ArrayInitExpr *>(expr.get())) {
+    substituteExpressionIdentifier(arrayInit->repeatValue, name, replacement);
+    substituteExpressionIdentifier(arrayInit->repeatCount, name, replacement);
+    for (auto &element : arrayInit->elements) {
+      substituteExpressionIdentifier(element, name, replacement);
+    }
+    return;
+  }
+  if (auto *structInit = dynamic_cast<ast::StructInitExpr *>(expr.get())) {
+    for (auto &field : structInit->fields) {
+      substituteExpressionIdentifier(field.second, name, replacement);
+    }
+    return;
+  }
+  if (auto *newExpr = dynamic_cast<ast::NewExpr *>(expr.get())) {
+    for (auto &arg : newExpr->args) {
+      substituteExpressionIdentifier(arg, name, replacement);
+    }
+    for (auto &group : newExpr->elementArgs) {
+      for (auto &arg : group) {
+        substituteExpressionIdentifier(arg, name, replacement);
+      }
+    }
+    return;
+  }
+  if (auto *deleteExpr = dynamic_cast<ast::DeleteExpr *>(expr.get())) {
+    substituteExpressionIdentifier(deleteExpr->expr, name, replacement);
+    return;
+  }
+}
+
 std::unique_ptr<ast::Expression> rewriteMetaExpr(
     std::unique_ptr<ast::Expression> expr, const std::string &loopVar,
     const MetaPropertyMap &props, bool isFieldLoop,
@@ -8448,6 +8655,225 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
         }
         callExpr->callee = std::make_unique<ast::Identifier>(targetName);
         return analyzeCallExpr(callExpr);
+      }
+    }
+  }
+
+  // 反射元组 pipeline：@T.fields.map(...) / @T.fields.reduce(init, ...)。
+  // 在语义期把 lambda 中的元字段属性（f.name/f.offset/f.type...）折叠为
+  // 常量并展开为普通表达式（元组或折叠结果）。
+  if (auto *member =
+          dynamic_cast<ast::MemberExpr *>(callExpr->callee.get())) {
+    if (member->member == "map" || member->member == "reduce") {
+      auto *tupleMember =
+          dynamic_cast<ast::MemberExpr *>(member->object.get());
+      if (tupleMember && (tupleMember->member == "fields" ||
+                          tupleMember->member == "methods")) {
+        if (auto *refl = dynamic_cast<ast::ReflectionExpr *>(
+                tupleMember->object.get())) {
+          std::string typeName;
+          if (refl->kind == ast::ReflectionExpr::TargetKind::Type) {
+            if (auto *named =
+                    dynamic_cast<ast::NamedType *>(refl->type.get())) {
+              typeName = named->name;
+            }
+          } else if (refl->kind == ast::ReflectionExpr::TargetKind::Typeof &&
+                     refl->expression) {
+            auto reflectedType = analyzeExpression(refl->expression.get());
+            while (reflectedType) {
+              if (auto ro = std::dynamic_pointer_cast<types::ReadonlyType>(
+                      reflectedType)) {
+                reflectedType = ro->getBaseType();
+              } else if (auto ref =
+                             std::dynamic_pointer_cast<types::ReferenceType>(
+                                 reflectedType)) {
+                reflectedType = ref->getBaseType();
+              } else if (auto ptr =
+                             std::dynamic_pointer_cast<types::PointerType>(
+                                 reflectedType)) {
+                reflectedType = ptr->getPointeeType();
+              } else {
+                break;
+              }
+            }
+            if (auto classType =
+                    std::dynamic_pointer_cast<types::ClassType>(
+                        reflectedType)) {
+              typeName = classType->getName();
+            }
+          }
+          const TypeMetadata *metadata =
+              typeName.empty()
+                  ? nullptr
+                  : MetadataRegistry::instance().getType(typeName);
+          if (!metadata) {
+            error("Unknown type in reflection tuple: " +
+                      (typeName.empty() ? std::string("<non-named>")
+                                        : typeName),
+                  *callExpr);
+            return nullptr;
+          }
+          const bool isFieldLoop = tupleMember->member == "fields";
+          const size_t entryCount =
+              isFieldLoop ? metadata->fields.size()
+                          : metadata->methods.size();
+          if (entryCount > 4096) {
+            error("Reflection tuple pipeline exceeds maximum unroll "
+                  "iterations (4096)",
+                  *callExpr);
+            return nullptr;
+          }
+          auto extractLambda = [&](ast::Expression *arg,
+                                   size_t expectedParams,
+                                   std::vector<std::string> &params,
+                                   const ast::Expression *&bodyExpr) -> bool {
+            auto *lambda = dynamic_cast<ast::LambdaExpr *>(arg);
+            if (!lambda) {
+              error("Reflection tuple " + member->member +
+                        " expects a lambda argument",
+                    *arg);
+              return false;
+            }
+            if (lambda->params.size() != expectedParams) {
+              error("Reflection tuple " + member->member +
+                        " lambda expects " +
+                        std::to_string(expectedParams) + " parameter(s), got " +
+                        std::to_string(lambda->params.size()),
+                    *lambda);
+              return false;
+            }
+            for (auto &paramNode : lambda->params) {
+              auto *param =
+                  dynamic_cast<ast::Parameter *>(paramNode.get());
+              if (!param || param->name.empty()) {
+                error("Reflection tuple " + member->member +
+                          " lambda has an invalid parameter",
+                      *lambda);
+                return false;
+              }
+              params.push_back(param->name);
+            }
+            for (const auto &capture : lambda->captures) {
+              if (capture.isMove) {
+                error("Move capture is not supported in reflection tuple "
+                      "inline lambda",
+                      *lambda);
+                return false;
+              }
+            }
+            const ast::Expression *extracted = nullptr;
+            if (auto *exprStmt =
+                    dynamic_cast<ast::ExprStmt *>(lambda->body.get())) {
+              extracted = exprStmt->expr.get();
+            } else if (auto *retStmt =
+                           dynamic_cast<ast::ReturnStmt *>(
+                               lambda->body.get())) {
+              extracted = retStmt->expr.get();
+            } else if (auto *compound =
+                           dynamic_cast<ast::CompoundStmt *>(
+                               lambda->body.get())) {
+              if (compound->statements.size() == 1) {
+                if (auto *stmt = dynamic_cast<ast::Statement *>(
+                        compound->statements[0].get())) {
+                  if (auto *ret =
+                          dynamic_cast<ast::ReturnStmt *>(stmt)) {
+                    extracted = ret->expr.get();
+                  } else if (auto *stmtExpr =
+                                 dynamic_cast<ast::ExprStmt *>(stmt)) {
+                    extracted = stmtExpr->expr.get();
+                  }
+                }
+              }
+            }
+            if (!extracted) {
+              error("Reflection tuple " + member->member +
+                        " lambda body must be a single expression or return "
+                        "statement",
+                    *lambda);
+              return false;
+            }
+            bodyExpr = extracted;
+            return true;
+          };
+          std::unique_ptr<ast::Expression> replacement;
+          if (member->member == "map") {
+            if (callExpr->args.size() != 1) {
+              error("Reflection tuple map expects one lambda argument",
+                    *callExpr);
+              return nullptr;
+            }
+            std::vector<std::string> params;
+            const ast::Expression *lambdaBody = nullptr;
+            if (!extractLambda(callExpr->args[0].get(), 1, params,
+                               lambdaBody)) {
+              return nullptr;
+            }
+            if (entryCount == 0) {
+              error("Cannot map over empty reflection tuple", *callExpr);
+              return nullptr;
+            }
+            std::vector<std::unique_ptr<ast::Expression>> mapped;
+            for (size_t idx = 0; idx < entryCount; ++idx) {
+              std::string entryName;
+              auto props = buildReflectionEntryProps(
+                  *metadata, idx, isFieldLoop, entryName);
+              auto body = ast::cloneExprWithSubst(lambdaBody, {});
+              body = rewriteMetaExpr(std::move(body), params[0], props,
+                                     isFieldLoop, entryName, "");
+              if (!body) {
+                error("Failed to expand reflection tuple map lambda",
+                      *callExpr);
+                return nullptr;
+              }
+              mapped.push_back(std::move(body));
+            }
+            if (mapped.size() == 1) {
+              replacement = std::move(mapped[0]);
+            } else {
+              replacement = std::make_unique<ast::TupleExpr>(
+                  std::move(mapped));
+            }
+          } else {
+            if (callExpr->args.size() != 2) {
+              error("Reflection tuple reduce expects an initial value and a "
+                    "lambda",
+                    *callExpr);
+              return nullptr;
+            }
+            std::vector<std::string> params;
+            const ast::Expression *lambdaBody = nullptr;
+            if (!extractLambda(callExpr->args[1].get(), 2, params,
+                               lambdaBody)) {
+              return nullptr;
+            }
+            auto acc =
+                ast::cloneExprWithSubst(callExpr->args[0].get(), {});
+            for (size_t idx = 0; idx < entryCount; ++idx) {
+              std::string entryName;
+              auto props = buildReflectionEntryProps(
+                  *metadata, idx, isFieldLoop, entryName);
+              auto body = ast::cloneExprWithSubst(lambdaBody, {});
+              body = rewriteMetaExpr(std::move(body), params[1], props,
+                                     isFieldLoop, entryName, "");
+              if (!body) {
+                error("Failed to expand reflection tuple reduce lambda",
+                      *callExpr);
+                return nullptr;
+              }
+              substituteExpressionIdentifier(body, params[0], acc.get());
+              acc = std::move(body);
+            }
+            replacement = std::move(acc);
+          }
+          callExpr->reflectionReplacement = std::move(replacement);
+          auto resultType =
+              analyzeExpression(callExpr->reflectionReplacement.get());
+          if (!resultType) {
+            return nullptr;
+          }
+          model_.setExpressionType(callExpr, resultType);
+          return resultType;
+        }
       }
     }
   }
