@@ -334,8 +334,17 @@ private:
   llvm::Function *getOrCreateRttiStringEquals();
   llvm::GlobalVariable *getOrCreateRttiNameGlobal(const std::string &name);
   llvm::Value *emitRttiCountForView(llvm::Value *view, bool fields);
-  llvm::Value *emitRttiNameAtForView(llvm::Value *view, bool fields,
+  llvm::Value *emitRttiStringAtForView(llvm::Value *view, int kind,
                                       llvm::Value *index);
+  llvm::Value *emitRttiNameAtForView(llvm::Value *view, bool fields,
+                                     llvm::Value *index);
+  llvm::Value *emitRttiFieldTypeAtForView(llvm::Value *view,
+                                          llvm::Value *index);
+  llvm::Value *emitRttiMethodParamCountAtForView(llvm::Value *view,
+                                                 llvm::Value *index);
+  llvm::Value *emitRttiFindNameForView(llvm::Value *view, bool fields,
+                                       llvm::Value *nameView);
+  llvm::Value *normalizeRttiView(llvm::Value *view);
   llvm::Value *
   generateReflectionExpr(std::unique_ptr<ast::ReflectionExpr> reflectionExpr);
   llvm::Value *generateLiteral(std::unique_ptr<ast::Literal> literal);
@@ -469,10 +478,18 @@ private:
   std::unordered_map<std::string, std::string> classBaseNames_;
   // 带 [Reflectable] 标注的类：构造函数负责写入动态类型名 rtti。
   std::unordered_set<std::string> reflectableClasses_;
+  struct RttiFieldMeta {
+    std::string name;
+    std::string typeName;
+  };
+  struct RttiMethodMeta {
+    std::string name;
+    long long paramCount = 0;
+  };
   struct RttiTypeMeta {
     std::string name;
-    std::vector<std::string> fields;
-    std::vector<std::string> methods;
+    std::vector<RttiFieldMeta> fields;
+    std::vector<RttiMethodMeta> methods;
   };
   std::unordered_map<std::string, RttiTypeMeta> rttiTypeMetas_;
   std::vector<std::string> rttiTypeOrder_;

@@ -5763,7 +5763,7 @@ TEST_CASE("Integration: runtime reflection rtti",
       "    public int age;\n"
       "    public Dog() : base() {}\n"
       "    public override func speak() -> int { return 2; }\n"
-      "    public func bark() -> int { return 3; }\n"
+      "    public func bark(int v) -> int { return v + 3; }\n"
       "}\n"
       "[Reflectable] class Cat : Animal {\n"
       "    public Cat() : base() {}\n"
@@ -5791,6 +5791,18 @@ TEST_CASE("Integration: runtime reflection rtti",
       "    if (info.field_count() != 2) { return 14; }\n"
       "    if (!equal($\"{p->rtti.field_name(1)}\", \"age\")) { return 15; }\n"
       "    if (!equal($\"{p->rtti.method_name(1)}\", \"bark\")) { return 16; }\n"
+      "    if (!d.rtti.has_field(\"id\") || !d.rtti.has_field(\"age\")) { return 17; }\n"
+      "    if (d.rtti.has_field(\"missing\")) { return 18; }\n"
+      "    if (d.rtti.find_field(\"age\") != 1 || d.rtti.find_field(\"x\") != -1) { return 19; }\n"
+      "    if (!d.rtti.has_method(\"speak\") || !d.rtti.has_method(\"bark\")) { return 20; }\n"
+      "    if (d.rtti.has_method(\"nope\")) { return 21; }\n"
+      "    if (d.rtti.find_method(\"bark\") != 1 || d.rtti.find_method(\"nope\") != -1) { return 22; }\n"
+      "    if (!equal($\"{d.rtti.field_type_name(0)}\", \"int\")) { return 23; }\n"
+      "    if (!equal($\"{d.rtti.field_type_name(1)}\", \"int\")) { return 24; }\n"
+      "    if (d.rtti.field_type_name(2).len != 0) { return 25; }\n"
+      "    if (d.rtti.method_param_count(0) != 0 || d.rtti.method_param_count(1) != 1) { return 26; }\n"
+      "    if (d.rtti.method_param_count(2) != 0) { return 27; }\n"
+      "    if (!p->rtti.has_field(\"age\") || p->rtti.find_field(\"age\") != 1) { return 28; }\n"
       "    return 42;\n"
       "}\n",
       stdlibDir) == 42);
@@ -5829,6 +5841,24 @@ TEST_CASE("Integration: runtime reflection rtti",
       "func main() -> int {\n"
       "    Box b = Box();\n"
       "    return b.rtti.method_count(1);\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "[Reflectable] class Box {\n"
+      "    public int x;\n"
+      "    public Box() {}\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box b = Box();\n"
+      "    return b.rtti.has_field(1);\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "[Reflectable] class Box {\n"
+      "    public int x;\n"
+      "    public Box() {}\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box b = Box();\n"
+      "    return b.rtti.field_type_name(\"x\").len;\n"
       "}\n") == -2);
 }
 

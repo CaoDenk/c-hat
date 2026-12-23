@@ -2615,6 +2615,8 @@ llvm::Value *LLVMCodeGenerator::generateClassDecl(
 
   // 先收集虚方法并继承基类虚表槽位。
   std::vector<std::string> methodNames;
+  std::unordered_map<std::string, long long> methodParamCounts;
+  std::unordered_map<std::string, std::string> fieldTypeNames;
   std::unordered_set<std::string> virtualMethodNames;
   bool declaresVirtual = false;
   bool hasDestructorDecl = false;
@@ -2636,6 +2638,8 @@ llvm::Value *LLVMCodeGenerator::generateClassDecl(
         continue;
       }
       methodNames.push_back(funcDecl->name);
+      methodParamCounts[funcDecl->name] =
+          static_cast<long long>(funcDecl->params.size());
       if (funcDecl->specifiers.find("virtual") != std::string::npos ||
           funcDecl->specifiers.find("override") != std::string::npos) {
         declaresVirtual = true;
@@ -2865,6 +2869,18 @@ llvm::Value *LLVMCodeGenerator::generateClassDecl(
         unsigned fieldIndex =
             static_cast<unsigned>(memberTypes.size() - 1);
         memberIndices[varDecl->name] = fieldIndex;
+        std::string rttiFieldTypeName;
+        if (semanticModel_) {
+          if (auto fieldType = semanticModel_->getDeclarationType(varDecl)) {
+            rttiFieldTypeName = fieldType->toString();
+          }
+        }
+        if (rttiFieldTypeName.empty()) {
+          if (auto *typeNode = dynamic_cast<ast::Type *>(varDecl->type.get())) {
+            rttiFieldTypeName = typeNode->toString();
+          }
+        }
+        fieldTypeNames[varDecl->name] = rttiFieldTypeName;
 
         std::string fieldClassName;
         std::vector<unsigned> fieldArrayDims;
@@ -2966,6 +2982,11 @@ llvm::Value *LLVMCodeGenerator::generateClassDecl(
   if (hasReflectableAttribute(classDecl.get())) {
     RttiTypeMeta meta;
     meta.name = classDecl->name;
+    if (auto baseMeta = rttiTypeMetas_.find(baseName);
+        baseMeta != rttiTypeMetas_.end()) {
+      meta.fields = baseMeta->second.fields;
+      meta.methods = baseMeta->second.methods;
+    }
     std::vector<std::pair<unsigned, std::string>> orderedFields;
     for (const auto &[fieldName, fieldIndex] : memberIndices) {
       if (fieldName == "rtti") {
@@ -2976,16 +2997,35 @@ llvm::Value *LLVMCodeGenerator::generateClassDecl(
     std::sort(orderedFields.begin(), orderedFields.end(),
               [](const auto &a, const auto &b) { return a.first < b.first; });
     for (const auto &entry : orderedFields) {
-      meta.fields.push_back(entry.second);
-    }
-    if (auto baseMeta = rttiTypeMetas_.find(baseName);
-        baseMeta != rttiTypeMetas_.end()) {
-      meta.methods = baseMeta->second.methods;
+      const std::string &fieldName = entry.second;
+      bool alreadyInherited =
+          std::any_of(meta.fields.begin(), meta.fields.end(),
+                      [&](const RttiFieldMeta &field) {
+                        return field.name == fieldName;
+                      });
+      if (alreadyInherited) {
+        continue;
+      }
+      std::string typeName;
+      if (auto typeIt = fieldTypeNames.find(fieldName);
+          typeIt != fieldTypeNames.end()) {
+        typeName = typeIt->second;
+      }
+      meta.fields.push_back({fieldName, std::move(typeName)});
     }
     for (const auto &methodName : methodNames) {
-      if (std::find(meta.methods.begin(), meta.methods.end(), methodName) ==
-          meta.methods.end()) {
-        meta.methods.push_back(methodName);
+      long long paramCount = 0;
+      if (auto countIt = methodParamCounts.find(methodName);
+          countIt != methodParamCounts.end()) {
+        paramCount = countIt->second;
+      }
+      auto existing = std::find_if(
+          meta.methods.begin(), meta.methods.end(),
+          [&](const RttiMethodMeta &method) { return method.name == methodName; });
+      if (existing != meta.methods.end()) {
+        existing->paramCount = paramCount;
+      } else {
+        meta.methods.push_back({methodName, paramCount});
       }
     }
     rttiTypeMetas_[classDecl->name] = std::move(meta);
@@ -6954,12 +6994,22 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
   // 成员方法调用：obj.method(args) / ptr->method(args)
   if (auto *member =
           dynamic_cast<ast::MemberExpr *>(callExpr->callee.get())) {
-    // 运行期 RTTI 元数据查询：rtti.field_count()/method_count()/field_name(i)/method_name(i)。
+    // 运行期 RTTI 元数据查询：field_count/method_count/field_name/method_name/
+    // field_type_name/method_param_count/has_field/has_method/find_field/find_method。
+    const std::string &rttiMember = member->member;
+    bool isRttiCountQuery =
+        rttiMember == "field_count" || rttiMember == "method_count";
+    bool isRttiNameLookup = rttiMember == "has_field" ||
+                            rttiMember == "has_method" ||
+                            rttiMember == "find_field" ||
+                            rttiMember == "find_method";
+    bool isRttiIndexStringQuery = rttiMember == "field_name" ||
+                                  rttiMember == "method_name" ||
+                                  rttiMember == "field_type_name";
+    bool isRttiParamCountQuery = rttiMember == "method_param_count";
     if (!dynamic_cast<ast::ReflectionExpr *>(member->object.get()) &&
-        (member->member == "field_count" ||
-         member->member == "method_count" ||
-         member->member == "field_name" ||
-         member->member == "method_name")) {
+        (isRttiCountQuery || isRttiNameLookup || isRttiIndexStringQuery ||
+         isRttiParamCountQuery)) {
       auto ownerType = semanticModel_
                            ? getExpressionSemanticType(member->object.get())
                            : nullptr;
@@ -6979,15 +7029,18 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
         }
       }
       if (ownerType && ownerType->isLiteralView()) {
-        bool isNameQuery = member->member == "field_name" ||
-                           member->member == "method_name";
-        if (!isNameQuery && !callExpr->args.empty()) {
-          error(member->member + " expects no arguments", callExpr.get());
+        bool fieldsQuery = rttiMember == "field_count" ||
+                           rttiMember == "field_name" ||
+                           rttiMember == "field_type_name" ||
+                           rttiMember == "has_field" ||
+                           rttiMember == "find_field";
+        bool wantsArgs = !isRttiCountQuery;
+        if (!wantsArgs && !callExpr->args.empty()) {
+          error(rttiMember + " expects no arguments", callExpr.get());
           return nullptr;
         }
-        if (isNameQuery && callExpr->args.size() != 1) {
-          error(member->member + " expects exactly one index argument",
-                callExpr.get());
+        if (wantsArgs && callExpr->args.size() != 1) {
+          error(rttiMember + " expects exactly one argument", callExpr.get());
           return nullptr;
         }
         llvm::Value *view =
@@ -6996,18 +7049,35 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
           error("Failed to generate RTTI receiver view", callExpr.get());
           return nullptr;
         }
-        if (!isNameQuery) {
-          return emitRttiCountForView(view,
-                                      member->member == "field_count");
+        if (isRttiCountQuery) {
+          return emitRttiCountForView(view, fieldsQuery);
         }
-        llvm::Value *index =
-            generateExpression(std::move(callExpr->args[0]));
-        if (!index) {
-          error("Failed to generate RTTI name index", callExpr.get());
+        llvm::Value *arg = generateExpression(std::move(callExpr->args[0]));
+        if (!arg) {
+          error("Failed to generate RTTI query argument", callExpr.get());
           return nullptr;
         }
-        return emitRttiNameAtForView(view,
-                                     member->member == "field_name", index);
+        if (isRttiNameLookup) {
+          llvm::Value *index =
+              emitRttiFindNameForView(view, fieldsQuery, arg);
+          if (!index) {
+            return nullptr;
+          }
+          if (rttiMember == "has_field" || rttiMember == "has_method") {
+            return builder()->CreateICmpSGE(
+                index, llvm::ConstantInt::get(index->getType(), 0),
+                "rtti.has");
+          }
+          return index;
+        }
+        if (isRttiParamCountQuery) {
+          return emitRttiMethodParamCountAtForView(view, arg);
+        }
+        if (rttiMember == "field_type_name") {
+          return emitRttiFieldTypeAtForView(view, arg);
+        }
+        return emitRttiNameAtForView(
+            view, rttiMember == "field_name", arg);
       }
     }
     // 编译期反射元信息方法：@T.field_count() / @T.method_count()
@@ -10110,8 +10180,7 @@ LLVMCodeGenerator::getOrCreateRttiNameGlobal(const std::string &name) {
       llvm::GlobalValue::PrivateLinkage, strConst, globalName);
 }
 
-llvm::Value *LLVMCodeGenerator::emitRttiCountForView(llvm::Value *view,
-                                                     bool fields) {
+llvm::Value *LLVMCodeGenerator::normalizeRttiView(llvm::Value *view) {
   if (!view) {
     return nullptr;
   }
@@ -10128,6 +10197,15 @@ llvm::Value *LLVMCodeGenerator::emitRttiCountForView(llvm::Value *view,
   if (!view || !view->getType()->isStructTy() ||
       view->getType()->getStructNumElements() != 2) {
     error("RTTI view is not a {ptr, len} value");
+    return nullptr;
+  }
+  return view;
+}
+
+llvm::Value *LLVMCodeGenerator::emitRttiCountForView(llvm::Value *view,
+                                                     bool fields) {
+  view = normalizeRttiView(view);
+  if (!view) {
     return nullptr;
   }
   llvm::Value *namePtr = builder()->CreateExtractValue(view, {0});
@@ -10157,30 +10235,19 @@ llvm::Value *LLVMCodeGenerator::emitRttiCountForView(llvm::Value *view,
   return result;
 }
 
-llvm::Value *LLVMCodeGenerator::emitRttiNameAtForView(llvm::Value *view,
-                                                      bool fields,
-                                                      llvm::Value *index) {
-  if (!view || !index) {
+llvm::Value *LLVMCodeGenerator::emitRttiStringAtForView(llvm::Value *view,
+                                                        int kind,
+                                                        llvm::Value *index) {
+  if (!index) {
     return nullptr;
   }
-  if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(view)) {
-    if (!alloca->getAllocatedType()->isStructTy()) {
-      error("RTTI view is not a literalview struct");
-      return nullptr;
-    }
-    view = builder()->CreateLoad(alloca->getAllocatedType(), alloca,
-                                 "rtti.view.load");
-  } else if (view->getType()->isPointerTy()) {
-    view = builder()->CreateLoad(getLiteralViewType(), view, "rtti.view.load");
-  }
-  if (!view || !view->getType()->isStructTy() ||
-      view->getType()->getStructNumElements() != 2) {
-    error("RTTI view is not a {ptr, len} value");
+  view = normalizeRttiView(view);
+  if (!view) {
     return nullptr;
   }
   llvm::Type *i64Ty = llvm::Type::getInt64Ty(context());
   if (!index->getType()->isIntegerTy()) {
-    error("RTTI name query index must be an integer");
+    error("RTTI metadata query index must be an integer");
     return nullptr;
   }
   unsigned indexBits = index->getType()->getIntegerBitWidth();
@@ -10193,9 +10260,8 @@ llvm::Value *LLVMCodeGenerator::emitRttiNameAtForView(llvm::Value *view,
   llvm::Type *ptrTy = llvm::PointerType::getUnqual(context());
   llvm::Value *emptyView = llvm::UndefValue::get(lvType);
   emptyView = builder()->CreateInsertValue(
-      emptyView, llvm::ConstantPointerNull::get(
-                     llvm::cast<llvm::PointerType>(ptrTy)),
-      0);
+      emptyView,
+      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptrTy)), 0);
   emptyView = builder()->CreateInsertValue(
       emptyView, llvm::ConstantInt::get(i64Ty, 0), 1);
 
@@ -10219,24 +10285,174 @@ llvm::Value *LLVMCodeGenerator::emitRttiNameAtForView(llvm::Value *view,
         streq, {namePtr, nameLen, typePtr,
                 llvm::ConstantInt::get(i64Ty, typeName.size())});
 
-    const auto &entries =
-        fields ? metaIt->second.fields : metaIt->second.methods;
+    size_t count = (kind == 1) ? metaIt->second.methods.size()
+                               : metaIt->second.fields.size();
     llvm::Value *typeResult = emptyView;
-    for (int i = static_cast<int>(entries.size()) - 1; i >= 0; --i) {
-      llvm::GlobalVariable *entryGlobal = getOrCreateRttiNameGlobal(entries[i]);
+    for (int i = static_cast<int>(count) - 1; i >= 0; --i) {
+      const std::string &entryStr =
+          kind == 0   ? metaIt->second.fields[i].name
+          : kind == 1 ? metaIt->second.methods[i].name
+                      : metaIt->second.fields[i].typeName;
+      llvm::GlobalVariable *entryGlobal =
+          getOrCreateRttiNameGlobal(entryStr);
       llvm::Value *entryPtr = builder()->CreateInBoundsGEP(
           entryGlobal->getValueType(), entryGlobal,
           llvm::ArrayRef<llvm::Value *>({zero, zero}), "rtti.entry.ptr");
       llvm::Value *entryView = llvm::UndefValue::get(lvType);
       entryView = builder()->CreateInsertValue(entryView, entryPtr, 0);
       entryView = builder()->CreateInsertValue(
-          entryView, llvm::ConstantInt::get(i64Ty, entries[i].size()), 1);
+          entryView, llvm::ConstantInt::get(i64Ty, entryStr.size()), 1);
       llvm::Value *indexMatch = builder()->CreateICmpEQ(
           index, llvm::ConstantInt::get(i64Ty, i));
       typeResult = builder()->CreateSelect(indexMatch, entryView, typeResult);
     }
     result = builder()->CreateSelect(typeMatch, typeResult, result,
-                                     "rtti.name.at");
+                                     "rtti.string.at");
+  }
+  return result;
+}
+
+llvm::Value *LLVMCodeGenerator::emitRttiNameAtForView(llvm::Value *view,
+                                                      bool fields,
+                                                      llvm::Value *index) {
+  return emitRttiStringAtForView(view, fields ? 0 : 1, index);
+}
+
+llvm::Value *LLVMCodeGenerator::emitRttiFieldTypeAtForView(llvm::Value *view,
+                                                           llvm::Value *index) {
+  return emitRttiStringAtForView(view, 2, index);
+}
+
+llvm::Value *
+LLVMCodeGenerator::emitRttiMethodParamCountAtForView(llvm::Value *view,
+                                                     llvm::Value *index) {
+  if (!index || !index->getType()->isIntegerTy()) {
+    error("RTTI method_param_count query index must be an integer");
+    return nullptr;
+  }
+  view = normalizeRttiView(view);
+  if (!view) {
+    return nullptr;
+  }
+  llvm::Type *i64Ty = llvm::Type::getInt64Ty(context());
+  if (index->getType()->getIntegerBitWidth() < 64) {
+    index = builder()->CreateSExt(index, i64Ty, "rtti.index");
+  } else if (index->getType()->getIntegerBitWidth() > 64) {
+    index = builder()->CreateTrunc(index, i64Ty, "rtti.index");
+  }
+  llvm::Value *namePtr = builder()->CreateExtractValue(view, {0});
+  llvm::Value *nameLen = builder()->CreateExtractValue(view, {1});
+  auto *streq = getOrCreateRttiStringEquals();
+  llvm::Value *result = llvm::ConstantInt::get(i64Ty, 0);
+  llvm::Value *zero =
+      llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0);
+  for (const auto &typeName : rttiTypeOrder_) {
+    auto metaIt = rttiTypeMetas_.find(typeName);
+    if (metaIt == rttiTypeMetas_.end()) {
+      continue;
+    }
+    llvm::GlobalVariable *typeGlobal = getOrCreateRttiNameGlobal(typeName);
+    llvm::Value *typePtr = builder()->CreateInBoundsGEP(
+        typeGlobal->getValueType(), typeGlobal,
+        llvm::ArrayRef<llvm::Value *>({zero, zero}), "rtti.type.ptr");
+    llvm::Value *typeMatch = builder()->CreateCall(
+        streq, {namePtr, nameLen, typePtr,
+                llvm::ConstantInt::get(i64Ty, typeName.size())});
+    llvm::Value *typeResult = llvm::ConstantInt::get(i64Ty, 0);
+    const auto &methods = metaIt->second.methods;
+    for (int i = static_cast<int>(methods.size()) - 1; i >= 0; --i) {
+      llvm::Value *indexMatch = builder()->CreateICmpEQ(
+          index, llvm::ConstantInt::get(i64Ty, i));
+      typeResult = builder()->CreateSelect(
+          indexMatch,
+          llvm::ConstantInt::get(i64Ty, methods[i].paramCount), typeResult);
+    }
+    result = builder()->CreateSelect(typeMatch, typeResult, result,
+                                     "rtti.method.param.count");
+  }
+  return result;
+}
+
+llvm::Value *LLVMCodeGenerator::emitRttiFindNameForView(llvm::Value *view,
+                                                        bool fields,
+                                                        llvm::Value *nameView) {
+  if (!nameView) {
+    return nullptr;
+  }
+  view = normalizeRttiView(view);
+  if (!view) {
+    return nullptr;
+  }
+  llvm::Type *i64Ty = llvm::Type::getInt64Ty(context());
+  auto *lvType = llvm::cast<llvm::StructType>(getLiteralViewType());
+  if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(nameView)) {
+    if (!alloca->getAllocatedType()->isStructTy()) {
+      error("RTTI name query argument is not a literalview struct");
+      return nullptr;
+    }
+    nameView =
+        builder()->CreateLoad(alloca->getAllocatedType(), alloca,
+                              "rtti.arg.view.load");
+  }
+  if (!nameView->getType()->isStructTy()) {
+    if (!nameView->getType()->isPointerTy()) {
+      error("RTTI name query argument must be literalview or string");
+      return nullptr;
+    }
+    llvm::FunctionCallee strlenFn = module()->getOrInsertFunction(
+        "strlen", llvm::FunctionType::get(i64Ty, {nameView->getType()}, false));
+    llvm::Value *len =
+        builder()->CreateCall(strlenFn, {nameView}, "rtti.arg.strlen");
+    llvm::Value *materialized = llvm::UndefValue::get(lvType);
+    materialized = builder()->CreateInsertValue(materialized, nameView, 0);
+    materialized = builder()->CreateInsertValue(materialized, len, 1);
+    nameView = materialized;
+  }
+  if (!nameView->getType()->isStructTy() ||
+      nameView->getType()->getStructNumElements() != 2) {
+    error("RTTI name query argument is not a {ptr, len} value");
+    return nullptr;
+  }
+  llvm::Value *queryPtr = builder()->CreateExtractValue(nameView, {0});
+  llvm::Value *queryLen = builder()->CreateExtractValue(nameView, {1});
+  llvm::Value *namePtr = builder()->CreateExtractValue(view, {0});
+  llvm::Value *nameLen = builder()->CreateExtractValue(view, {1});
+  auto *streq = getOrCreateRttiStringEquals();
+  llvm::Value *result = llvm::ConstantInt::get(i64Ty, -1);
+  llvm::Value *zero =
+      llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0);
+  for (const auto &typeName : rttiTypeOrder_) {
+    auto metaIt = rttiTypeMetas_.find(typeName);
+    if (metaIt == rttiTypeMetas_.end()) {
+      continue;
+    }
+    llvm::GlobalVariable *typeGlobal = getOrCreateRttiNameGlobal(typeName);
+    llvm::Value *typePtr = builder()->CreateInBoundsGEP(
+        typeGlobal->getValueType(), typeGlobal,
+        llvm::ArrayRef<llvm::Value *>({zero, zero}), "rtti.type.ptr");
+    llvm::Value *typeMatch = builder()->CreateCall(
+        streq, {namePtr, nameLen, typePtr,
+                llvm::ConstantInt::get(i64Ty, typeName.size())});
+    llvm::Value *typeResult = llvm::ConstantInt::get(i64Ty, -1);
+    size_t count = fields ? metaIt->second.fields.size()
+                          : metaIt->second.methods.size();
+    for (int i = static_cast<int>(count) - 1; i >= 0; --i) {
+      const std::string &entryStr =
+          fields ? metaIt->second.fields[i].name
+                 : metaIt->second.methods[i].name;
+      llvm::GlobalVariable *entryGlobal =
+          getOrCreateRttiNameGlobal(entryStr);
+      llvm::Value *entryPtr = builder()->CreateInBoundsGEP(
+          entryGlobal->getValueType(), entryGlobal,
+          llvm::ArrayRef<llvm::Value *>({zero, zero}), "rtti.entry.ptr");
+      llvm::Value *entryMatch = builder()->CreateCall(
+          streq, {entryPtr, llvm::ConstantInt::get(i64Ty, entryStr.size()),
+                  queryPtr, queryLen});
+      typeResult = builder()->CreateSelect(
+          entryMatch, llvm::ConstantInt::get(i64Ty, i), typeResult);
+    }
+    result = builder()->CreateSelect(typeMatch, typeResult, result,
+                                     "rtti.find.name");
   }
   return result;
 }
