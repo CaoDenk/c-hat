@@ -24,6 +24,10 @@ public:
     auto cloned =
         std::make_unique<CallExpr>(callee->clone(), std::move(clonedArgs));
     cloned->resolvedMangledName = resolvedMangledName;
+    cloned->interpolationFactorySymbol = interpolationFactorySymbol;
+    cloned->interpolationHandlerType = interpolationHandlerType;
+    cloned->interpolationResultType = interpolationResultType;
+    cloned->interpolationAppendMethods = interpolationAppendMethods;
     return cloned;
   }
 
@@ -32,6 +36,13 @@ public:
   // 语义分析阶段填充的重载解析结果（mangled 函数名）
   // 由 SemanticAnalyzer 在分析 CallExpr 时计算并设置
   std::string resolvedMangledName;
+  // 字符串插值 Handler 协议：语义解析出的静态工厂符号、Handler 类型名和结果类型名。
+  // 为空表示使用编译器内建插值 lowering。
+  std::string interpolationFactorySymbol;
+  std::string interpolationHandlerType;
+  std::string interpolationResultType;
+  // 与 args 对齐：每个 hole 参数选用的 Handler append 方法名（空表示 chunk）。
+  std::vector<std::string> interpolationAppendMethods;
 };
 
 } // namespace ast

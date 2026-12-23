@@ -16,11 +16,15 @@ public:
   NodeType getType() const override { return NodeType::Literal; }
   std::string toString() const override;
   std::unique_ptr<Expression> clone() const override {
-    return std::make_unique<Literal>(type, value);
+    auto cloned = std::make_unique<Literal>(type, value);
+    cloned->interpolationChunk = interpolationChunk;
+    return cloned;
   }
 
   Type type;
   std::string value;
+  // 字符串插值中的静态字面量片段（对应 Handler 协议 append_literal）。
+  bool interpolationChunk = false;
 };
 
 } // namespace ast

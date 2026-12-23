@@ -17,6 +17,7 @@
 #include "statements/IfStmt.h"
 #include "statements/LabelStmt.h"
 #include "statements/ReturnStmt.h"
+#include "statements/TupleDestructuringStmt.h"
 #include "statements/VariableStmt.h"
 #include "statements/WhileStmt.h"
 #include "statements/exception/DeferStmt.h"
@@ -164,6 +165,10 @@ std::unique_ptr<Expression> cloneExprImpl(const Expression *expr,
     // 否则代码生成只能按 LLVM 实参类型兜底拼名（如 say@ptr），找不到
     // byte!^ 等精确 mangled 名。
     cloned->resolvedMangledName = call->resolvedMangledName;
+    cloned->interpolationFactorySymbol = call->interpolationFactorySymbol;
+    cloned->interpolationHandlerType = call->interpolationHandlerType;
+    cloned->interpolationResultType = call->interpolationResultType;
+    cloned->interpolationAppendMethods = call->interpolationAppendMethods;
     return cloned;
   }
   if (auto *member = dynamic_cast<const MemberExpr *>(expr)) {
@@ -431,6 +436,18 @@ std::unique_ptr<Statement> cloneStmtImpl(const Statement *stmt,
     }
     return std::make_unique<TryStmt>(
         cloneStmtImpl(s->tryBlock.get(), subst), std::move(catches));
+  }
+  case NodeType::TupleDestructuringDecl: {
+    auto *s = static_cast<const TupleDestructuringStmt *>(stmt);
+    if (!s->declaration) {
+      return nullptr;
+    }
+    const auto *d = s->declaration.get();
+    auto clonedInitializer = cloneExprImpl(d->initializer.get(), subst);
+    auto clonedDecl = std::make_unique<TupleDestructuringDecl>(
+        d->specifiers, d->isLate, d->kind, d->names,
+        std::move(clonedInitializer));
+    return std::make_unique<TupleDestructuringStmt>(std::move(clonedDecl));
   }
   case NodeType::MatchStmt: {
     auto *s = static_cast<const MatchStmt *>(stmt);

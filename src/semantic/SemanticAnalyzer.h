@@ -287,6 +287,13 @@ private:
   // 分析函数调用表达式
   std::shared_ptr<types::Type> analyzeCallExpr(ast::CallExpr *callExpr);
 
+  // 字符串插值 Handler 协议：判断是否为 __c_hat_interp 调用，并在给定目标类型
+  // 存在 operator "$" 时解析/校验 Handler 并将其记录到 CallExpr 上。
+  bool isInterpolationCall(const ast::CallExpr *callExpr) const;
+  std::shared_ptr<types::Type>
+  analyzeInterpolationWithTarget(ast::CallExpr *callExpr,
+                                 std::shared_ptr<types::Type> targetType);
+
   // 分析成员访问表达式
   std::shared_ptr<types::Type> analyzeMemberExpr(ast::MemberExpr *memberExpr);
 

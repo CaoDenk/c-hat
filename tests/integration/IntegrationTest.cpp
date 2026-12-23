@@ -5364,6 +5364,71 @@ TEST_CASE("Integration: string interpolation basic",
       stdlibDir) == 42);
 }
 
+TEST_CASE("Integration: string interpolation custom operator $ handler",
+          "[integration][string][interpolation][handler]") {
+  REQUIRE(compileAndRun(
+      "struct Query { int total; }\n"
+      "struct QueryHandler {\n"
+      "    int total;\n"
+      "    int literals;\n"
+      "    public func append_literal(literalview s) { literals += 1; }\n"
+      "    public func append_value(int v) { total += v; }\n"
+      "    public func result() -> Query { return Query(total + literals); }\n"
+      "}\n"
+      "extension Query {\n"
+      "    public static func operator \"$\"(int literal_len, int hole_count) -> QueryHandler {\n"
+      "        QueryHandler h = QueryHandler(0, 0);\n"
+      "        h.total = literal_len * 1000 + hole_count * 100;\n"
+      "        h.literals = 0;\n"
+      "        return h;\n"
+      "    }\n"
+      "}\n"
+      "func make_query() -> Query { return $\"x {7}\"; }\n"
+      "func main() -> int {\n"
+      "    Query s = $\"abc {1} de {2}\";\n"
+      "    if (s.total != 8205) { return 1; }\n"
+      "    Query t = Query(0);\n"
+      "    t = $\"y {3}\";\n"
+      "    if (t.total != 2104) { return 2; }\n"
+      "    if (make_query().total != 2108) { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  REQUIRE(compileAndRun(
+      "struct Plain { int x; }\n"
+      "func main() -> int {\n"
+      "    Plain p = $\"x\";\n"
+      "    return 0;\n"
+      "}\n") == -2);
+}
+
+TEST_CASE("Integration: std.text interpolation handler",
+          "[integration][string][interpolation][std.text]") {
+  const std::string stdlibDir =
+      std::string(C_HAT_SOURCE_DIR) + "/stdlib";
+  REQUIRE(compileAndRunWithModules(
+      "import std.text;\n"
+      "func main() -> int {\n"
+      "    string s = $\"abc {12} de {34}\";\n"
+      "    if (s.len != 12) { return 1; }\n"
+      "    if (s.ptr[0] != 'a' || s.ptr[4] != '1' || s.ptr[5] != '2') { return 2; }\n"
+      "    if (s.ptr[11] != '4') { return 3; }\n"
+      "    string name = \"world\" as string;\n"
+      "    bool ok = true;\n"
+      "    long big = 1234567890;\n"
+      "    big = big * 1000;\n"
+      "    string t = $\"hi {name}! {-105} {ok} {big} {'Z'}\";\n"
+      "    if (t.len != 35) { return 4; }\n"
+      "    if (t.ptr[10] != '-' || t.ptr[15] != 't' || t.ptr[34] != 'Z') { return 5; }\n"
+      "    if (t.ptr[20] != '1' || t.ptr[32] != '0') { return 6; }\n"
+      "    byte![] raw = \"xy\";\n"
+      "    string bs = $\"raw={raw}\";\n"
+      "    if (bs.len != 6 || bs.ptr[4] != 'x' || bs.ptr[5] != 'y') { return 7; }\n"
+      "    return 42;\n"
+      "}\n",
+      stdlibDir) == 42);
+}
+
 TEST_CASE("Integration: string interpolation byte slice",
           "[integration][string][interpolation]") {
   const std::string stdlibDir =
@@ -5674,6 +5739,38 @@ TEST_CASE("Integration: variadic pack compile-time index and count",
   REQUIRE(compileAndRun(
       "func f(int... xs) -> int { return xs.map; }\n"
       "func main() -> int { return f(1, 2); }\n") == -2);
+}
+
+TEST_CASE("Integration: variadic pack as tuple value",
+          "[integration][generics][pack][tuple]") {
+  REQUIRE(compileAndRun(
+      "func make_pair(int... xs) -> (int, int) { return xs; }\n"
+      "func make_triple(int... xs) -> (int, int, int) { return xs; }\n"
+      "func single_value(int... xs) -> int { return xs; }\n"
+      "func consume_pair((int, int) p) -> int {\n"
+      "    var (a, b) = p;\n"
+      "    return a * 10 + b;\n"
+      "}\n"
+      "func forward_pair(int... xs) -> int { return consume_pair(xs); }\n"
+      "func local_pair(int... xs) -> int {\n"
+      "    var t = xs;\n"
+      "    var (a, b) = t;\n"
+      "    return a * 10 + b;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (consume_pair(make_pair(1, 2)) != 12) { return 1; }\n"
+      "    if (forward_pair(3, 4) != 34) { return 2; }\n"
+      "    if (local_pair(5, 6) != 56) { return 3; }\n"
+      "    var (a, b, c) = make_triple(7, 8, 9);\n"
+      "    if (a * 100 + b * 10 + c != 789) { return 4; }\n"
+      "    if (single_value(42) != 42) { return 5; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 空 pack 不能直接作为值。
+  REQUIRE(compileAndRun(
+      "func bad(int... xs) -> int { return xs; }\n"
+      "func main() -> int { return bad(); }\n") == -2);
 }
 
 TEST_CASE("Integration: variadic pack fold and expansion",

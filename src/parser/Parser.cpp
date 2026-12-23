@@ -978,6 +978,11 @@ std::unique_ptr<ast::FunctionDecl> Parser::parseFunctionDecl() {
         } else if (check(lexer::TokenType::Assign)) {
           name = "operator=";
           advance();
+        } else if (check(lexer::TokenType::Dollar) ||
+                   (check(lexer::TokenType::StringLiteral) &&
+                    currentToken->getValue() == "\"$\"")) {
+          name = "operator$";
+          advance();
         } else {
           error("Expected operator symbol after 'operator'");
           return nullptr;
@@ -1092,6 +1097,11 @@ std::unique_ptr<ast::FunctionDecl> Parser::parseFunctionDecl() {
         advance();
       } else if (check(lexer::TokenType::Assign)) {
         name = "operator=";
+        advance();
+      } else if (check(lexer::TokenType::Dollar) ||
+                 (check(lexer::TokenType::StringLiteral) &&
+                  currentToken->getValue() == "\"$\"")) {
+        name = "operator$";
         advance();
       } else {
         error("Expected operator symbol after 'operator'");
@@ -2984,8 +2994,10 @@ Parser::parseInterpolatedString(const std::string &raw) {
 
   auto flushChunk = [&]() {
     if (!chunk.empty()) {
-      args.push_back(std::make_unique<ast::Literal>(
-          ast::Literal::Type::String, "\"" + chunk + "\""));
+      auto lit = std::make_unique<ast::Literal>(
+          ast::Literal::Type::String, "\"" + chunk + "\"");
+      lit->interpolationChunk = true;
+      args.push_back(std::move(lit));
       chunk.clear();
     }
   };

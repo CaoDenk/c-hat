@@ -281,6 +281,8 @@ private:
   // 字符串插值内建调用 __c_hat_interp(...) 的代码生成。
   llvm::Value *
   generateInterpolationExpr(ast::CallExpr *callExpr);
+  llvm::Value *
+  generateHandlerInterpolationExpr(ast::CallExpr *callExpr);
   llvm::Value *coerceCallArgument(llvm::Value *arg, llvm::Type *paramType);
   std::vector<llvm::Value *>
   coerceCallArguments(llvm::Function *func, std::vector<llvm::Value *> args,

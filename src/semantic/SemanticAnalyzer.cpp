@@ -195,6 +195,14 @@ void SemanticAnalyzer::analyze(ast::Program &program) {
     }
   }
 
+  // 第二遍补充：分析扩展声明（扩展方法/静态 operator "$" 等），
+  // 需在顶层函数体分析前注册到 ExtensionRegistry。
+  for (auto &decl : program.declarations) {
+    if (auto *extensionDecl = dynamic_cast<ast::ExtensionDecl *>(decl.get())) {
+      analyzeExtensionDecl(extensionDecl);
+    }
+  }
+
   // 第三遍：分析顶层函数体
   for (auto &decl : program.declarations) {
     if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(decl.get())) {
@@ -705,7 +713,22 @@ void SemanticAnalyzer::analyzeVariableDecl(ast::VariableDecl *varDecl) {
   // 分析初始化表达式
   if (varDecl->initializer) {
     std::shared_ptr<types::Type> initType;
-    if (auto *arrayInit =
+    if (auto *callExpr =
+            dynamic_cast<ast::CallExpr *>(varDecl->initializer.get());
+        callExpr && isInterpolationCall(callExpr) && varType) {
+      initType = analyzeInterpolationWithTarget(callExpr, varType);
+      if (!initType) {
+        auto targetClass =
+            std::dynamic_pointer_cast<types::ClassType>(varType);
+        if (targetClass && targetClass->getName() == "string") {
+          initType = analyzeExpression(varDecl->initializer.get());
+        } else if (callExpr->interpolationFactorySymbol.empty()) {
+          error("Type '" + varType->toString() +
+                    "' does not define static operator \"$\"",
+                *varDecl);
+        }
+      }
+    } else if (auto *arrayInit =
             dynamic_cast<ast::ArrayInitExpr *>(varDecl->initializer.get());
         arrayInit && varType && (varType->isSlice() || varType->isArray())) {
       // 将声明类型作为期望类型传入，支持多维/嵌套切片字面量上下文推断
@@ -3085,10 +3108,24 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
     }
     if (auto *id = dynamic_cast<ast::Identifier *>(expr.get())) {
       if (id->name == packName) {
-        error("Variadic pack '" + packName +
-                  "' must be used in a fold expression or call expansion",
-              *id);
-        return false;
+        // pack 直接作为值：展开为元素元组（单元素退化为该元素本身）。
+        if (packValueNames.empty()) {
+          error("Cannot use empty variadic pack '" + packName +
+                    "' as a value",
+                *id);
+          return false;
+        }
+        if (packValueNames.size() == 1) {
+          expr = std::make_unique<ast::Identifier>(packValueNames[0]);
+          return true;
+        }
+        std::vector<std::unique_ptr<ast::Expression>> elements;
+        elements.reserve(packValueNames.size());
+        for (const auto &valueName : packValueNames) {
+          elements.push_back(std::make_unique<ast::Identifier>(valueName));
+        }
+        expr = std::make_unique<ast::TupleExpr>(std::move(elements));
+        return true;
       }
       return true;
     }
@@ -3493,6 +3530,12 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
     }
     if (auto *ret = dynamic_cast<ast::ReturnStmt *>(stmt)) {
       return rewriteExpr(ret->expr);
+    }
+    if (auto *tupleStmt =
+        dynamic_cast<ast::TupleDestructuringStmt *>(stmt)) {
+      return tupleStmt->declaration
+                 ? rewriteExpr(tupleStmt->declaration->initializer)
+                 : true;
     }
     if (auto *varStmt = dynamic_cast<ast::VariableStmt *>(stmt)) {
       return varStmt->declaration
@@ -4011,9 +4054,11 @@ void SemanticAnalyzer::analyzeExtensionDecl(ast::ExtensionDecl *extensionDecl) {
 
   extensionRegistry_.addExtension(extendedType, extensionDecl);
 
+  auto extendedClassType =
+      std::dynamic_pointer_cast<types::ClassType>(extendedType);
   for (auto &member : extensionDecl->members) {
     if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(member.get())) {
-      analyzeFunctionDecl(funcDecl, nullptr, false);
+      analyzeFunctionDecl(funcDecl, extendedClassType, true);
     } else if (auto *getterDecl =
                    dynamic_cast<ast::GetterDecl *>(member.get())) {
       analyzeGetterDecl(getterDecl);
@@ -4656,7 +4701,24 @@ std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeReturnStmt(ast::ReturnStmt *returnStmt) {
   if (returnStmt->expr) {
     std::shared_ptr<types::Type> returnType;
-    if (auto *arrayInit =
+    if (auto *callExpr =
+            dynamic_cast<ast::CallExpr *>(returnStmt->expr.get());
+        callExpr && isInterpolationCall(callExpr) &&
+        currentFunctionReturnType_) {
+      returnType =
+          analyzeInterpolationWithTarget(callExpr, currentFunctionReturnType_);
+      if (!returnType) {
+        auto targetClass = std::dynamic_pointer_cast<types::ClassType>(
+            currentFunctionReturnType_);
+        if (targetClass && targetClass->getName() == "string") {
+          returnType = analyzeExpression(returnStmt->expr.get());
+        } else if (callExpr->interpolationFactorySymbol.empty()) {
+          error("Return type '" + currentFunctionReturnType_->toString() +
+                    "' does not define static operator \"$\"",
+                *returnStmt);
+        }
+      }
+    } else if (auto *arrayInit =
             dynamic_cast<ast::ArrayInitExpr *>(returnStmt->expr.get());
         arrayInit && currentFunctionReturnType_ &&
         (currentFunctionReturnType_->isSlice() ||
@@ -6940,7 +7002,33 @@ SemanticAnalyzer::analyzeBinaryExpr(ast::BinaryExpr *binaryExpr) {
     // 分析右操作数（赋值值）。数组/切片字面量借助左值类型获得期望类型，
     // 从而支持 s = [[1, 2], [3, 4]] 这类嵌套字面量赋值。
     std::shared_ptr<types::Type> rightType;
-    if (auto *arrayInit =
+    if (auto *callExpr =
+            dynamic_cast<ast::CallExpr *>(binaryExpr->right.get());
+        callExpr && isInterpolationCall(callExpr) && leftType) {
+      rightType = analyzeInterpolationWithTarget(callExpr, leftType);
+      if (!rightType) {
+        auto targetType = leftType;
+        while (targetType &&
+               (targetType->isReference() || targetType->isReadonly())) {
+          if (targetType->isReference()) {
+            auto ref = std::dynamic_pointer_cast<types::ReferenceType>(
+                targetType);
+            targetType = ref ? ref->getBaseType() : nullptr;
+          } else {
+            targetType = targetType->getBaseType();
+          }
+        }
+        auto targetClass =
+            std::dynamic_pointer_cast<types::ClassType>(targetType);
+        if (targetClass && targetClass->getName() == "string") {
+          rightType = analyzeExpression(binaryExpr->right.get());
+        } else if (callExpr->interpolationFactorySymbol.empty()) {
+          error("Assignment target type '" + leftType->toString() +
+                    "' does not define static operator \"$\"",
+                *binaryExpr);
+        }
+      }
+    } else if (auto *arrayInit =
             dynamic_cast<ast::ArrayInitExpr *>(binaryExpr->right.get())) {
       auto unwrappedLeft = leftType;
       while (unwrappedLeft &&
@@ -7730,6 +7818,270 @@ void SemanticAnalyzer::applyOutArguments(
   }
 }
 
+bool SemanticAnalyzer::isInterpolationCall(
+    const ast::CallExpr *callExpr) const {
+  if (!callExpr) {
+    return false;
+  }
+  auto *id = dynamic_cast<const ast::Identifier *>(callExpr->callee.get());
+  return id && id->name == "__c_hat_interp";
+}
+
+std::shared_ptr<types::Type> SemanticAnalyzer::analyzeInterpolationWithTarget(
+    ast::CallExpr *callExpr, std::shared_ptr<types::Type> targetType) {
+  if (!isInterpolationCall(callExpr) || !targetType) {
+    return nullptr;
+  }
+  auto unwrapTarget = [](std::shared_ptr<types::Type> type) {
+    while (type && (type->isReference() || type->isReadonly())) {
+      if (type->isReference()) {
+        auto ref = std::dynamic_pointer_cast<types::ReferenceType>(type);
+        type = ref ? ref->getBaseType() : nullptr;
+      } else {
+        type = type->getBaseType();
+      }
+    }
+    return type;
+  };
+
+  auto unwrapped = unwrapTarget(targetType);
+  auto targetClass = std::dynamic_pointer_cast<types::ClassType>(unwrapped);
+  std::string targetTypeName =
+      targetClass ? targetClass->getName()
+                  : (unwrapped ? unwrapped->toString() : "unknown");
+
+  std::shared_ptr<types::Type> handlerType;
+  std::string factorySymbol;
+  const types::ClassMethod *factoryMethod = nullptr;
+  if (targetClass && targetClass->hasMethod("operator$")) {
+    factoryMethod = targetClass->getMethod("operator$");
+  }
+  if (factoryMethod && factoryMethod->isStatic &&
+      factoryMethod->paramTypes.size() == 2 && factoryMethod->returnType) {
+    handlerType = factoryMethod->returnType;
+    factorySymbol = targetClass->getName() + "_operator$";
+  } else {
+    auto *decl =
+        extensionRegistry_.findStaticMember(unwrapped, "operator$");
+    if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(decl);
+        funcDecl && funcDecl->returnType && funcDecl->params.size() == 2) {
+      if (auto *returnTypeNode =
+              dynamic_cast<ast::Type *>(funcDecl->returnType.get())) {
+        handlerType = analyzeType(returnTypeNode);
+      }
+      factorySymbol = "ext_" + targetTypeName + "_operator$";
+    }
+  }
+
+  if (!handlerType) {
+    return nullptr;
+  }
+
+  auto handlerClass = std::dynamic_pointer_cast<types::ClassType>(
+      unwrapTarget(handlerType));
+  if (!handlerClass) {
+    error("static operator \"$\" must return a class or struct handler type",
+          *callExpr);
+    return nullptr;
+  }
+  const types::ClassMethod *appendLiteral =
+      handlerClass->hasMethod("append_literal")
+          ? handlerClass->getMethod("append_literal")
+          : nullptr;
+  const types::ClassMethod *appendValue =
+      handlerClass->hasMethod("append_value")
+          ? handlerClass->getMethod("append_value")
+          : nullptr;
+  const types::ClassMethod *resultMethod =
+      handlerClass->hasMethod("result") ? handlerClass->getMethod("result")
+                                        : nullptr;
+  if (!appendLiteral || appendLiteral->isStatic ||
+      appendLiteral->paramTypes.size() != 1) {
+    error("handler type '" + handlerClass->getName() +
+              "' must define append_literal(literalview)",
+          *callExpr);
+    return nullptr;
+  }
+  if (appendValue &&
+      (appendValue->isStatic || appendValue->paramTypes.empty() ||
+       appendValue->paramTypes.size() > 2)) {
+    error("handler type '" + handlerClass->getName() +
+              "' must define append_value(value[, format])",
+          *callExpr);
+    return nullptr;
+  }
+  if (!appendValue) {
+    // 无同名重载时允许使用带类型后缀的 append_value_<type>（如
+    // append_value_int / append_value_string）模拟 Handler 方法重载。
+    bool hasTypedAppend = false;
+    for (const auto &methodName : handlerClass->getMethods()) {
+      if (methodName.first.rfind("append_value_", 0) == 0) {
+        hasTypedAppend = true;
+        break;
+      }
+    }
+    if (!hasTypedAppend) {
+      error("handler type '" + handlerClass->getName() +
+                "' must define append_value(value[, format])",
+            *callExpr);
+      return nullptr;
+    }
+  }
+  if (!resultMethod || resultMethod->isStatic ||
+      !resultMethod->paramTypes.empty()) {
+    error("handler type '" + handlerClass->getName() +
+              "' must define result()",
+          *callExpr);
+    return nullptr;
+  }
+
+  auto interpolationTypeSuffix =
+      [&](const std::shared_ptr<types::Type> &rawType) -> std::string {
+    auto base = unwrapTarget(rawType);
+    if (!base) {
+      return "";
+    }
+    if (std::dynamic_pointer_cast<types::LiteralViewType>(base)) {
+      return "literalview";
+    }
+    if (auto *prim = dynamic_cast<types::PrimitiveType *>(base.get())) {
+      switch (prim->getKind()) {
+      case types::PrimitiveType::Kind::Bool:
+        return "bool";
+      case types::PrimitiveType::Kind::Byte:
+        return "byte";
+      case types::PrimitiveType::Kind::SByte:
+        return "sbyte";
+      case types::PrimitiveType::Kind::Short:
+        return "short";
+      case types::PrimitiveType::Kind::UShort:
+        return "ushort";
+      case types::PrimitiveType::Kind::Int:
+        return "int";
+      case types::PrimitiveType::Kind::UInt:
+        return "uint";
+      case types::PrimitiveType::Kind::Long:
+        return "long";
+      case types::PrimitiveType::Kind::ULong:
+        return "ulong";
+      case types::PrimitiveType::Kind::Char:
+        return "char";
+      case types::PrimitiveType::Kind::Float:
+        return "float";
+      case types::PrimitiveType::Kind::Double:
+        return "double";
+      case types::PrimitiveType::Kind::Fp16:
+        return "fp16";
+      case types::PrimitiveType::Kind::Bf16:
+        return "bf16";
+      default:
+        break;
+      }
+    }
+    if (auto *cls = dynamic_cast<types::ClassType *>(base.get())) {
+      if (cls->getName() == "string") {
+        return "string";
+      }
+    }
+    if (std::dynamic_pointer_cast<types::SliceType>(base)) {
+      return "bytes";
+    }
+    if (std::dynamic_pointer_cast<types::PointerType>(base)) {
+      return "bytes";
+    }
+    return "";
+  };
+
+  callExpr->interpolationAppendMethods.clear();
+  callExpr->interpolationAppendMethods.resize(callExpr->args.size());
+  for (size_t argIndex = 0; argIndex < callExpr->args.size();
+       ++argIndex) {
+    auto &arg = callExpr->args[argIndex];
+    bool isChunk = false;
+    if (auto *literal = dynamic_cast<ast::Literal *>(arg.get());
+        literal && literal->interpolationChunk) {
+      isChunk = true;
+    }
+    auto argType = analyzeExpression(arg.get());
+    if (!argType) {
+      return nullptr;
+    }
+    const types::ClassMethod *method = appendLiteral;
+    std::string selectedName = "append_literal";
+    if (!isChunk) {
+      method = nullptr;
+      if (appendValue && !appendValue->paramTypes.empty() &&
+          isTypeCompatible(appendValue->paramTypes[0], argType)) {
+        method = appendValue;
+        selectedName = "append_value";
+      } else {
+        std::string suffix = interpolationTypeSuffix(argType);
+        if (!suffix.empty()) {
+          std::vector<std::string> candidates = {
+              "append_value_" + suffix, "append_value"};
+          for (const auto &candidate : candidates) {
+            if (!handlerClass->hasMethod(candidate)) {
+              continue;
+            }
+            const auto *candidateMethod =
+                handlerClass->getMethod(candidate);
+            if (candidateMethod && !candidateMethod->isStatic &&
+                !candidateMethod->paramTypes.empty() &&
+                candidateMethod->paramTypes.size() <= 2 &&
+                isTypeCompatible(candidateMethod->paramTypes[0], argType)) {
+              method = candidateMethod;
+              selectedName = candidate;
+              break;
+            }
+          }
+        }
+      }
+      if (!method) {
+        error("No compatible append_value method on handler '" +
+                  handlerClass->getName() + "' for value type " +
+                  argType->toString(),
+              *arg);
+        return nullptr;
+      }
+      callExpr->interpolationAppendMethods[argIndex] = selectedName;
+    }
+    auto expected = method->paramTypes[0];
+    if (!isTypeCompatible(expected, argType)) {
+      error(std::string("interpolation ") +
+                (isChunk ? "literal chunk" : "value") +
+                " type mismatch for handler '" + handlerClass->getName() +
+                "': expected " + expected->toString() + ", got " +
+                argType->toString(),
+            *arg);
+      return nullptr;
+    }
+  }
+
+  callExpr->interpolationFactorySymbol = factorySymbol;
+  callExpr->interpolationHandlerType = handlerClass->getName();
+  auto resultType = resultMethod->returnType ? resultMethod->returnType
+                                             : targetType;
+  auto unwrappedResult = unwrapTarget(resultType);
+  if (unwrappedResult && !unwrappedResult->isVoid() &&
+      !isTypeCompatible(targetType, unwrappedResult)) {
+    error("handler result() type does not match interpolation target type",
+          *callExpr);
+    return nullptr;
+  }
+  if (unwrappedResult && unwrappedResult->isClass()) {
+    auto resultClass =
+        std::dynamic_pointer_cast<types::ClassType>(unwrappedResult);
+    callExpr->interpolationResultType =
+        resultClass ? resultClass->getName() : targetTypeName;
+  } else if (unwrappedResult && !unwrappedResult->isVoid()) {
+    callExpr->interpolationResultType = unwrappedResult->toString();
+  } else {
+    callExpr->interpolationResultType = targetTypeName;
+  }
+  model_.setExpressionType(callExpr, targetType);
+  return targetType;
+}
+
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
   // 模块限定调用：A.foo(...) / alias.foo(...)。当前模块系统是
@@ -7767,6 +8119,12 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
   if (auto *identifier =
           dynamic_cast<ast::Identifier *>(callExpr->callee.get());
       identifier && identifier->name == "__c_hat_interp") {
+    if (!callExpr->interpolationFactorySymbol.empty()) {
+      auto fallback =
+          std::make_shared<types::ClassType>(callExpr->interpolationResultType);
+      model_.setExpressionType(callExpr, fallback);
+      return fallback;
+    }
     if (callExpr->args.empty()) {
       error("Empty interpolation expression");
       return nullptr;
@@ -8840,6 +9198,17 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
     if (memberExpr->member == "name") {
       return objectType;
     }
+    if (memberExpr->member == "len") {
+      return types::TypeFactory::getPrimitiveType(
+          types::PrimitiveType::Kind::Long);
+    }
+    if (memberExpr->member == "ptr") {
+      auto byteType = types::TypeFactory::getPrimitiveType(
+          types::PrimitiveType::Kind::Byte);
+      auto readonlyByte =
+          std::make_shared<types::ReadonlyType>(byteType);
+      return std::make_shared<types::PointerType>(readonlyByte);
+    }
     error("Member not found in literalview: " + memberExpr->member,
           *memberExpr);
     return nullptr;
@@ -8945,8 +9314,18 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
             return nullptr;
           }
         } else {
-          // 非静态成员：检查是否在静态方法中访问
-          if (currentFuncIsStatic_) {
+          // 非静态成员：仅禁止通过 self/base 在静态方法中访问；
+          // 静态方法里的局部类/结构体变量仍可正常读写字段。
+          bool accessesSelf = dynamic_cast<ast::SelfExpr *>(memberExpr->object.get()) ||
+                              dynamic_cast<ast::BaseExpr *>(memberExpr->object.get());
+          if (!accessesSelf) {
+            if (auto *objectIdent =
+                    dynamic_cast<ast::Identifier *>(memberExpr->object.get());
+                objectIdent && objectIdent->name == "self") {
+              accessesSelf = true;
+            }
+          }
+          if (currentFuncIsStatic_ && accessesSelf) {
             error("Non-static member cannot be accessed from static method: " +
                       memberExpr->member,
                   *memberExpr);
@@ -9053,6 +9432,20 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
           }
         }
         return nullptr;
+      }
+    }
+
+    if (classType->getName() == "string") {
+      if (memberExpr->member == "len") {
+        return types::TypeFactory::getPrimitiveType(
+            types::PrimitiveType::Kind::Long);
+      }
+      if (memberExpr->member == "ptr") {
+        auto byteType = types::TypeFactory::getPrimitiveType(
+            types::PrimitiveType::Kind::Byte);
+        auto readonlyByte =
+            std::make_shared<types::ReadonlyType>(byteType);
+        return std::make_shared<types::PointerType>(readonlyByte);
       }
     }
 
@@ -10641,6 +11034,16 @@ bool SemanticAnalyzer::isTypeCompatible(
       }
       // 非可空类型不能接受 null
       return false;
+    }
+  }
+
+  // 只读限定值可以按值拷贝给对应的非只读类型（例如 byte!^ 下标
+  // 读取得到的 readonly byte 赋给 byte）。
+  if (actual->isReadonly()) {
+    if (auto actualRo =
+            std::dynamic_pointer_cast<types::ReadonlyType>(actual);
+        actualRo && actualRo->getBaseType()) {
+      return isTypeCompatible(expected, actualRo->getBaseType());
     }
   }
 

@@ -744,7 +744,6 @@ void LLVMCodeGenerator::generate(std::unique_ptr<ast::Program> program) {
       }
       generateDeclaration(std::move(decl));
     } else if (type == ast::NodeType::TypeAliasDecl ||
-        type == ast::NodeType::ExtensionDecl ||
         type == ast::NodeType::InterfaceDecl) {
       generateDeclaration(std::move(decl));
     } else if (type == ast::NodeType::EnumDecl) {
@@ -807,6 +806,14 @@ void LLVMCodeGenerator::generate(std::unique_ptr<ast::Program> program) {
   // 类/结构体成员函数体：此时类型布局、全局变量和顶层函数原型都已就绪。
   generateDeferredMemberBodies();
   finalizeVTables();
+
+  // 扩展函数体在类/结构体成员（含构造函数）生成后再生成，确保扩展体里
+  // 调用目标类型的构造函数/成员函数时符号已存在。
+  for (auto &decl : program->declarations) {
+    if (decl && decl->getType() == ast::NodeType::ExtensionDecl) {
+      generateDeclaration(std::move(decl));
+    }
+  }
 
   // 生成函数体
   for (auto &funcDecl : funcDecls) {
@@ -7397,9 +7404,242 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
   return nullptr;
 }
 
+// 生成字符串插值 Handler 协议调用：
+// operator "$"(literal_len, hole_count) -> Handler；
+// 逐个调用 append_literal / append_value，最后 result() 返回目标类型。
+llvm::Value *LLVMCodeGenerator::generateHandlerInterpolationExpr(
+    ast::CallExpr *callExpr) {
+  if (!callExpr) {
+    return nullptr;
+  }
+  llvm::LLVMContext &ctx = context();
+  auto *i64Ty = llvm::Type::getInt64Ty(ctx);
+
+  const std::string &handlerName = callExpr->interpolationHandlerType;
+  const std::string &resultName = callExpr->interpolationResultType;
+  const std::string &factoryName = callExpr->interpolationFactorySymbol;
+  auto handlerIt = structTypes_.find(handlerName);
+  if (handlerIt == structTypes_.end() || !handlerIt->second) {
+    error("Cannot generate interpolation: unknown handler type '" +
+          handlerName + "'");
+    return nullptr;
+  }
+  llvm::StructType *handlerTy = handlerIt->second;
+  llvm::Function *factoryFn = module()->getFunction(factoryName);
+  if (!factoryFn) {
+    error("Cannot generate interpolation: missing factory '" + factoryName +
+          "'");
+    return nullptr;
+  }
+
+  int64_t literalLen = 0;
+  int64_t holeCount = 0;
+  for (const auto &arg : callExpr->args) {
+    if (auto *lit = dynamic_cast<ast::Literal *>(arg.get());
+        lit && lit->interpolationChunk) {
+      std::string text = lit->value;
+      if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
+        text = text.substr(1, text.size() - 2);
+      }
+      for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size()) {
+          ++i;
+        }
+        ++literalLen;
+      }
+    } else {
+      ++holeCount;
+    }
+  }
+
+  llvm::AllocaInst *handlerSlot =
+      createEntryAlloca(handlerTy, "interp.handler");
+  llvm::FunctionType *factoryFTy = factoryFn->getFunctionType();
+  std::vector<llvm::Value *> factoryArgs;
+  size_t factoryParamOffset = 0;
+  bool factoryHasSret = sretReturnTypes_.count(factoryName) != 0;
+  if (factoryHasSret) {
+    factoryArgs.push_back(handlerSlot);
+    factoryParamOffset = 1;
+  }
+  auto makeFactoryInt = [&](size_t argIndex,
+                            int64_t value) -> llvm::Constant * {
+    if (argIndex >= factoryFTy->getNumParams()) {
+      return llvm::ConstantInt::get(i64Ty, value);
+    }
+    llvm::Type *paramTy = factoryFTy->getParamType(argIndex);
+    if (paramTy->isIntegerTy()) {
+      return llvm::ConstantInt::get(paramTy, value);
+    }
+    return llvm::ConstantInt::get(i64Ty, value);
+  };
+  factoryArgs.push_back(makeFactoryInt(factoryParamOffset, literalLen));
+  factoryArgs.push_back(makeFactoryInt(factoryParamOffset + 1, holeCount));
+
+  if (factoryHasSret) {
+    builder()->CreateCall(factoryFn, factoryArgs);
+  } else {
+    llvm::Value *handlerValue =
+        builder()->CreateCall(factoryFn, factoryArgs, "interp.handler.val");
+    builder()->CreateStore(handlerValue, handlerSlot);
+  }
+
+  const std::string appendLiteralName = handlerName + "_append_literal";
+  llvm::Function *appendLiteralFn = module()->getFunction(appendLiteralName);
+  if (!appendLiteralFn) {
+    error("Cannot generate interpolation: handler '" + handlerName +
+          "' is missing append_literal");
+    return nullptr;
+  }
+
+  auto makeCstrLen = [&](llvm::Value *ptr) -> llvm::Value * {
+    auto strlenCallee = module()->getOrInsertFunction(
+        "strlen", llvm::FunctionType::get(i64Ty, {ptr->getType()}, false));
+    llvm::Function *strlenFn = nullptr;
+    if (auto *fn = llvm::dyn_cast<llvm::Function>(strlenCallee.getCallee())) {
+      strlenFn = fn;
+    } else {
+      return llvm::ConstantInt::get(i64Ty, 0);
+    }
+    return builder()->CreateCall(strlenFn, {ptr}, "interp.strlen");
+  };
+
+  auto coerceHandlerArg = [&](llvm::Value *value,
+                              llvm::Type *expected) -> llvm::Value * {
+    if (!value || !expected) {
+      return value;
+    }
+    if (value->getType() == expected) {
+      return value;
+    }
+    llvm::Value *unwrapped = value;
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(unwrapped)) {
+      if (!expected->isPointerTy()) {
+        unwrapped = builder()->CreateLoad(alloca->getAllocatedType(), alloca,
+                                          "interp.arg.load");
+      }
+    }
+    if (unwrapped->getType() == expected) {
+      return unwrapped;
+    }
+    if (expected->isStructTy() && expected->getStructNumElements() == 2) {
+      llvm::Value *ptr = nullptr;
+      llvm::Value *len = nullptr;
+      if (unwrapped->getType()->isStructTy() &&
+          unwrapped->getType()->getStructNumElements() == 2) {
+        ptr = builder()->CreateExtractValue(unwrapped, {0}, "interp.view.ptr");
+        len = builder()->CreateExtractValue(unwrapped, {1}, "interp.view.len");
+      } else if (unwrapped->getType()->isPointerTy()) {
+        ptr = unwrapped;
+        len = makeCstrLen(ptr);
+      }
+      if (ptr && len) {
+        if (!len->getType()->isIntegerTy(64)) {
+          len = builder()->CreateIntCast(len, i64Ty, false);
+        }
+        llvm::Type *expectedPtrTy = expected->getStructElementType(0);
+        if (ptr->getType() != expectedPtrTy) {
+          ptr = builder()->CreateBitCast(ptr, expectedPtrTy);
+        }
+        llvm::Type *expectedLenTy = expected->getStructElementType(1);
+        if (len->getType() != expectedLenTy && expectedLenTy->isIntegerTy()) {
+          len = builder()->CreateIntCast(len, expectedLenTy, false);
+        }
+        llvm::Value *view = llvm::UndefValue::get(expected);
+        view = builder()->CreateInsertValue(view, ptr, {0});
+        view = builder()->CreateInsertValue(view, len, {1});
+        return view;
+      }
+    }
+    if (unwrapped->getType()->isIntegerTy() && expected->isIntegerTy()) {
+      return builder()->CreateIntCast(unwrapped, expected, false);
+    }
+    return unwrapped;
+  };
+
+  auto methodArgType = [&](llvm::Function *fn, size_t argSlot) -> llvm::Type * {
+    llvm::FunctionType *fty = fn->getFunctionType();
+    bool hasSret = sretReturnTypes_.count(fn->getName().str()) != 0;
+    size_t index = (hasSret ? 1 : 0) + 1 + argSlot;
+    if (index >= fty->getNumParams()) {
+      return nullptr;
+    }
+    return fty->getParamType(index);
+  };
+
+  for (size_t argIndex = 0; argIndex < callExpr->args.size();
+       ++argIndex) {
+    auto &arg = callExpr->args[argIndex];
+    auto *lit = dynamic_cast<ast::Literal *>(arg.get());
+    bool isChunk = lit && lit->interpolationChunk;
+    std::string appendMethod = isChunk ? "append_literal" : "append_value";
+    if (!isChunk &&
+        argIndex < callExpr->interpolationAppendMethods.size() &&
+        !callExpr->interpolationAppendMethods[argIndex].empty()) {
+      appendMethod = callExpr->interpolationAppendMethods[argIndex];
+    }
+    llvm::Function *methodFn = isChunk
+                                   ? appendLiteralFn
+                                   : module()->getFunction(handlerName + "_" +
+                                                           appendMethod);
+    if (!methodFn) {
+      error("Cannot generate interpolation: handler '" + handlerName +
+            "' is missing method '" + appendMethod + "'");
+      return nullptr;
+    }
+    llvm::Value *argVal = generateExpression(std::move(arg));
+    if (!argVal) {
+      error("Failed to generate interpolation handler argument");
+      return nullptr;
+    }
+    llvm::Value *coerced =
+        coerceHandlerArg(argVal, methodArgType(methodFn, 0));
+    std::vector<llvm::Value *> callArgs;
+    llvm::FunctionType *methodFTy = methodFn->getFunctionType();
+    bool methodHasSret =
+        sretReturnTypes_.count(methodFn->getName().str()) != 0;
+    if (methodHasSret) {
+      callArgs.push_back(
+          createEntryAlloca(methodFTy->getParamType(0), "interp.ret.ignore"));
+    }
+    callArgs.push_back(handlerSlot);
+    callArgs.push_back(coerced);
+    builder()->CreateCall(methodFn, callArgs);
+  }
+
+  const std::string resultNameSymbol = handlerName + "_result";
+  llvm::Function *resultFn = module()->getFunction(resultNameSymbol);
+  if (!resultFn) {
+    error("Cannot generate interpolation: handler '" + handlerName +
+          "' is missing result()");
+    return nullptr;
+  }
+  llvm::FunctionType *resultFTy = resultFn->getFunctionType();
+  auto sretIt = sretReturnTypes_.find(resultNameSymbol);
+  if (sretIt != sretReturnTypes_.end()) {
+    llvm::Type *returnTy = sretIt->second;
+    if (structTypes_.count(resultName)) {
+      returnTy = structTypes_[resultName] ? structTypes_[resultName] : returnTy;
+    } else if (returnTy->isPointerTy()) {
+      returnTy = structTypes_[resultName];
+    }
+    llvm::AllocaInst *resultSlot =
+        createEntryAlloca(returnTy, "interp.result");
+    builder()->CreateCall(resultFn, {resultSlot, handlerSlot});
+    return builder()->CreateLoad(returnTy, resultSlot, "interp.result.val");
+  }
+  std::vector<llvm::Value *> resultArgs = {handlerSlot};
+  llvm::Value *resultVal =
+      builder()->CreateCall(resultFn, resultArgs, "interp.result.val");
+  return resultVal;
+}
+
 // 生成成员表达式
 llvm::Value *LLVMCodeGenerator::generateInterpolationExpr(
     ast::CallExpr *callExpr) {
+  if (callExpr && !callExpr->interpolationFactorySymbol.empty()) {
+    return generateHandlerInterpolationExpr(callExpr);
+  }
   llvm::LLVMContext &ctx = context();
   auto *i8Ty = llvm::Type::getInt8Ty(ctx);
   auto *i64Ty = llvm::Type::getInt64Ty(ctx);
@@ -7957,6 +8197,90 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     }
     return object;
   }
+  bool objectIsKnownStructField = false;
+  {
+    std::string checkOwner =
+        semanticOwnerName.empty() ? currentClassName_ : semanticOwnerName;
+    if (!checkOwner.empty() && !memberExpr->tupleFieldAccess) {
+      auto fieldIt = structInfo_.find(checkOwner);
+      if (fieldIt != structInfo_.end() &&
+          fieldIt->second.find(memberName) != fieldIt->second.end()) {
+        objectIsKnownStructField = true;
+      }
+    }
+  }
+
+  // string / literalview 在 LLVM 中表示为 {ptr, i64} 视图；ptr/len 直接
+  // 提取对应字段，避免落到普通结构体字段路径按错误下标加载。
+  if ((memberName == "ptr" || memberName == "len") &&
+      !objectIsKnownStructField) {
+    llvm::Value *view = object;
+    llvm::Type *viewTy = view ? view->getType() : nullptr;
+    if (auto *alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(view)) {
+      viewTy = alloca->getAllocatedType();
+    }
+    bool isViewStruct = false;
+    if (viewTy && viewTy->isStructTy() && viewTy->getStructNumElements() == 2) {
+      llvm::Type *elem0 = viewTy->getStructElementType(0);
+      llvm::Type *elem1 = viewTy->getStructElementType(1);
+      isViewStruct = elem0->isPointerTy() && elem1->isIntegerTy(64);
+    }
+    if (isViewStruct) {
+      if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(view)) {
+        view = builder()->CreateLoad(alloca->getAllocatedType(), alloca,
+                                     "view.load");
+      }
+      if (view && view->getType()->isStructTy() &&
+          view->getType()->getStructNumElements() == 2) {
+        unsigned index = memberName == "ptr" ? 0 : 1;
+        return builder()->CreateExtractValue(
+            view, {index}, "view." + memberName);
+      }
+    }
+  }
+
+  bool objectIsLiteralView = false;
+  if (semanticModel_) {
+    auto ownerTypeForView =
+        getExpressionSemanticType(memberExpr->object.get());
+    while (ownerTypeForView &&
+           (ownerTypeForView->isReference() ||
+            ownerTypeForView->isReadonly())) {
+      if (ownerTypeForView->isReference()) {
+        auto ref = std::dynamic_pointer_cast<types::ReferenceType>(
+            ownerTypeForView);
+        ownerTypeForView = ref ? ref->getBaseType() : nullptr;
+      } else {
+        ownerTypeForView = ownerTypeForView->getBaseType();
+      }
+    }
+    objectIsLiteralView =
+        ownerTypeForView && ownerTypeForView->isLiteralView();
+    if (!objectIsLiteralView && ownerTypeForView &&
+        ownerTypeForView->isClass()) {
+      if (auto ownerClass =
+              std::dynamic_pointer_cast<types::ClassType>(ownerTypeForView)) {
+        objectIsLiteralView = ownerClass->getName() == "string";
+      }
+    }
+  }
+  if ((memberName == "ptr" || memberName == "len") && objectIsLiteralView) {
+    llvm::Value *view = object;
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(view)) {
+      if (alloca->getAllocatedType()->isStructTy()) {
+        view = builder()->CreateLoad(alloca->getAllocatedType(), alloca,
+                                     "literalview.load");
+      }
+    }
+    if (view && view->getType()->isStructTy() &&
+        view->getType()->getStructNumElements() == 2) {
+      unsigned index = memberName == "ptr" ? 0 : 1;
+      return builder()->CreateExtractValue(view, {index}, "literalview." +
+                                                              memberName);
+    }
+    error("Literalview value is not a {ptr, len} struct");
+    return nullptr;
+  }
 
   // 属性 getter：ClassName_get_prop(this)。
   std::string propertyOwner = memberExpr->structName;
@@ -8008,8 +8332,39 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     }
   }
 
-  // 数组/切片的内建属性 len / ptr。
-  if (memberName == "len" || memberName == "ptr") {
+  // 数组/切片的内建属性 len / ptr。注意 `self.len` 在结构体方法里可能是
+  // 普通字段，不能只凭 LLVM 值是指针就当成指针内建属性。
+  bool allowArrayBuiltinAttrs = true;
+  if (semanticModel_) {
+    auto builtinOwner = getExpressionSemanticType(memberExpr->object.get());
+    while (builtinOwner && (builtinOwner->isReference() ||
+                            builtinOwner->isReadonly())) {
+      if (builtinOwner->isReference()) {
+        auto ref =
+            std::dynamic_pointer_cast<types::ReferenceType>(builtinOwner);
+        builtinOwner = ref ? ref->getBaseType() : nullptr;
+      } else {
+        builtinOwner = builtinOwner->getBaseType();
+      }
+    }
+    if (builtinOwner) {
+      allowArrayBuiltinAttrs = builtinOwner->isArray() ||
+                               builtinOwner->isSlice() ||
+                               builtinOwner->isPointer();
+    }
+  }
+  bool isStructFieldMember = false;
+  std::string fieldCheckOwner =
+      semanticOwnerName.empty() ? currentClassName_ : semanticOwnerName;
+  if (!fieldCheckOwner.empty() && !memberExpr->tupleFieldAccess) {
+    auto fieldInfoIt = structInfo_.find(fieldCheckOwner);
+    if (fieldInfoIt != structInfo_.end() &&
+        fieldInfoIt->second.find(memberName) != fieldInfoIt->second.end()) {
+      isStructFieldMember = true;
+    }
+  }
+  if (allowArrayBuiltinAttrs && !isStructFieldMember &&
+      (memberName == "len" || memberName == "ptr")) {
     llvm::Type *objectType = object->getType();
     auto *objectAlloca = llvm::dyn_cast<llvm::AllocaInst>(object);
     if (objectAlloca) {
@@ -8248,10 +8603,185 @@ llvm::Value *LLVMCodeGenerator::generateSubscriptExpr(
   auto buildBase = [&](ast::Expression *expr) -> ArrayBase {
     ArrayBase result;
 
+    // 结构体/类字段作为数组基址时直接取字段地址，避免先加载整个结构体
+    // 到临时 alloca，导致下标赋值丢失。
+    if (auto *member = dynamic_cast<ast::MemberExpr *>(expr)) {
+      std::string ownerName = member->structName;
+      if (ownerName.empty() && semanticModel_) {
+        auto ownerType = getExpressionSemanticType(member->object.get());
+        while (ownerType && (ownerType->isReference() ||
+                             ownerType->isReadonly() ||
+                             ownerType->isPointer())) {
+          if (ownerType->isReference()) {
+            auto ref =
+                std::dynamic_pointer_cast<types::ReferenceType>(ownerType);
+            ownerType = ref ? ref->getBaseType() : nullptr;
+          } else if (ownerType->isReadonly()) {
+            ownerType = ownerType->getBaseType();
+          } else {
+            auto ptr =
+                std::dynamic_pointer_cast<types::PointerType>(ownerType);
+            ownerType = ptr ? ptr->getPointeeType() : nullptr;
+          }
+        }
+        if (ownerType && ownerType->isClass()) {
+          if (auto cls =
+                  std::dynamic_pointer_cast<types::ClassType>(ownerType)) {
+            ownerName = cls->getName();
+          }
+        }
+      }
+      if (ownerName.empty()) {
+        ownerName = currentClassName_;
+      }
+      if (!ownerName.empty()) {
+        auto structIt = structTypes_.find(ownerName);
+        auto infoIt = structInfo_.find(ownerName);
+        if (structIt != structTypes_.end() && structIt->second &&
+            infoIt != structInfo_.end()) {
+          auto fieldIt = infoIt->second.find(member->member);
+          if (fieldIt != infoIt->second.end()) {
+            llvm::StructType *structTy = structIt->second;
+            llvm::Value *container = nullptr;
+            if (auto *ident =
+                    dynamic_cast<ast::Identifier *>(member->object.get())) {
+              if (ident->name == "self") {
+                auto selfIt = namedValues_.find("self");
+                if (selfIt != namedValues_.end()) {
+                  container = selfIt->second;
+                }
+              } else {
+                container = generateExpression(cloneExpression(
+                    member->object.get()));
+              }
+            } else {
+              container =
+                  generateExpression(cloneExpression(member->object.get()));
+            }
+            if (container) {
+              if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(container)) {
+                llvm::Type *allocTy = alloca->getAllocatedType();
+                if (allocTy->isPointerTy()) {
+                  container = builder()->CreateLoad(allocTy, alloca,
+                                                    member->member + ".ptrval");
+                }
+              }
+              if (container->getType()->isStructTy()) {
+                auto *tmp = createEntryAlloca(container->getType(),
+                                              "member.base.tmp");
+                builder()->CreateStore(container, tmp);
+                container = tmp;
+              }
+              if (container->getType()->isPointerTy()) {
+                llvm::Value *fieldPtr = builder()->CreateStructGEP(
+                    structTy, container, fieldIt->second,
+                    member->member + ".lvalue");
+                llvm::Type *fieldTy =
+                    structTy->getElementType(fieldIt->second);
+                if (fieldTy->isArrayTy()) {
+                  auto *arrayTy = llvm::cast<llvm::ArrayType>(fieldTy);
+                  result.ptr = fieldPtr;
+                  result.arrayType = arrayTy;
+                  result.elementType = arrayTy->getElementType();
+                  result.length = llvm::ConstantInt::get(
+                      llvm::Type::getInt64Ty(context()),
+                      arrayTy->getNumElements());
+                  return result;
+                }
+                if (isSliceStructType(fieldTy)) {
+                  auto *sliceTy = llvm::cast<llvm::StructType>(fieldTy);
+                  llvm::Value *sliceValue = builder()->CreateLoad(
+                      sliceTy, fieldPtr, member->member + ".slice.value");
+                  result.ptr = builder()->CreateExtractValue(
+                      sliceValue, 0, member->member + ".slice.ptr");
+                  result.length = builder()->CreateExtractValue(
+                      sliceValue, 1, member->member + ".slice.len");
+                  if (result.length->getType() !=
+                      llvm::Type::getInt64Ty(context())) {
+                    result.length = builder()->CreateIntCast(
+                        result.length, llvm::Type::getInt64Ty(context()), false,
+                        "slice.len64");
+                  }
+                  result.elementType = getSliceElementType(sliceTy);
+                  return result;
+                }
+                if (fieldTy->isPointerTy()) {
+                  result.ptr = builder()->CreateLoad(
+                      fieldTy, fieldPtr, member->member + ".ptrval");
+                  result.elementType = llvm::Type::getInt32Ty(context());
+                  return result;
+                }
+                if (fieldTy->isStructTy()) {
+                  result.ptr = fieldPtr;
+                  result.tupleType = llvm::cast<llvm::StructType>(fieldTy);
+                  return result;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     // 标识符必须取 alloca 本身，否则 a[0] = x 会写到临时数组。
     if (auto *ident = dynamic_cast<ast::Identifier *>(expr)) {
       auto it = namedValues_.find(ident->name);
       if (it == namedValues_.end()) {
+        // 方法内省略 self 访问数组/切片字段：buf[i] 等价于 self.buf[i]。
+        if (!currentClassName_.empty()) {
+          auto infoIt = structInfo_.find(currentClassName_);
+          auto structIt = structTypes_.find(currentClassName_);
+          auto selfIt = namedValues_.find("self");
+          if (infoIt != structInfo_.end() && structIt != structTypes_.end() &&
+              selfIt != namedValues_.end()) {
+            auto fieldIt = infoIt->second.find(ident->name);
+            if (fieldIt != infoIt->second.end() && structIt->second) {
+              llvm::StructType *structTy = structIt->second;
+              llvm::Value *fieldPtr = builder()->CreateStructGEP(
+                  structTy, selfIt->second, fieldIt->second,
+                  ident->name + ".lvalue");
+              llvm::Type *fieldTy = structTy->getElementType(fieldIt->second);
+              if (fieldTy->isArrayTy()) {
+                auto *arrayTy = llvm::cast<llvm::ArrayType>(fieldTy);
+                result.ptr = fieldPtr;
+                result.arrayType = arrayTy;
+                result.elementType = arrayTy->getElementType();
+                result.length = llvm::ConstantInt::get(
+                    llvm::Type::getInt64Ty(context()),
+                    arrayTy->getNumElements());
+                return result;
+              }
+              if (isSliceStructType(fieldTy)) {
+                auto *sliceTy = llvm::cast<llvm::StructType>(fieldTy);
+                llvm::Value *sliceValue = builder()->CreateLoad(
+                    sliceTy, fieldPtr, ident->name + ".slice.value");
+                result.ptr = builder()->CreateExtractValue(
+                    sliceValue, 0, ident->name + ".slice.ptr");
+                result.length = builder()->CreateExtractValue(
+                    sliceValue, 1, ident->name + ".slice.len");
+                if (result.length->getType() !=
+                    llvm::Type::getInt64Ty(context())) {
+                  result.length = builder()->CreateIntCast(
+                      result.length, llvm::Type::getInt64Ty(context()), false,
+                      "slice.len64");
+                }
+                result.elementType = getSliceElementType(sliceTy);
+                return result;
+              }
+              if (fieldTy->isPointerTy()) {
+                result.ptr = builder()->CreateLoad(
+                    fieldTy, fieldPtr, ident->name + ".ptrval");
+                result.elementType = llvm::Type::getInt32Ty(context());
+                return result;
+              }
+              if (fieldTy->isStructTy()) {
+                result.ptr = fieldPtr;
+                result.tupleType = llvm::cast<llvm::StructType>(fieldTy);
+                return result;
+              }
+            }
+          }
+        }
         error("Unknown variable: " + ident->name);
         return result;
       }
@@ -9330,10 +9860,53 @@ llvm::Value *LLVMCodeGenerator::generateCastExpr(
     return nullptr;
   }
 
+  // byte 切片 as string：直接作为视图返回 {ptr, len}，不复制到当前函数
+  // 的临时栈缓冲，这样 result() 等函数返回的 string 视图仍然指向原存储。
+  auto dstCls = std::dynamic_pointer_cast<types::ClassType>(resultType);
+  if (auto srcSlice = std::dynamic_pointer_cast<types::SliceType>(
+          types::unwrapReadonly(operandType));
+      dstCls && dstCls->getName() == "string" && srcSlice && castExpr->expr) {
+    auto elem = types::unwrapReadonly(srcSlice->getElementType());
+    auto *prim = dynamic_cast<types::PrimitiveType *>(elem.get());
+    if (prim && prim->getKind() == types::PrimitiveType::Kind::Byte) {
+      llvm::Value *sliceValue = generateExpression(std::move(castExpr->expr));
+      if (!sliceValue) {
+        return nullptr;
+      }
+      if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(sliceValue)) {
+        if (alloca->getAllocatedType()->isStructTy()) {
+          sliceValue = builder()->CreateLoad(alloca->getAllocatedType(),
+                                             alloca, "as.str.slice.load");
+        }
+      }
+      if (!sliceValue->getType()->isStructTy() ||
+          sliceValue->getType()->getStructNumElements() != 2) {
+        error("Unexpected byte slice representation in string conversion",
+              castExpr.get());
+        return nullptr;
+      }
+      llvm::Value *ptr =
+          builder()->CreateExtractValue(sliceValue, {0}, "as.str.view.ptr");
+      llvm::Value *len =
+          builder()->CreateExtractValue(sliceValue, {1}, "as.str.view.len");
+      if (!len->getType()->isIntegerTy(64)) {
+        len = builder()->CreateIntCast(len,
+                                       llvm::Type::getInt64Ty(context()), false,
+                                       "as.str.view.len64");
+      }
+      llvm::Type *literalViewType = getLiteralViewType();
+      llvm::Value *literalView = llvm::UndefValue::get(literalViewType);
+      literalView = builder()->CreateInsertValue(literalView, ptr, 0,
+                                                  "as.str.view.ptr.insert");
+      literalView = builder()->CreateInsertValue(literalView, len, 1,
+                                                  "as.str.view.len.insert");
+      return literalView;
+    }
+  }
+
   // 标量/literalview/byte 视图 as string：复用字符串插值的格式化与字节
   // 拼接路径，把结果从 byte![] 切片表示转换成 literalview {ptr, len}。
-  if (auto dstCls = std::dynamic_pointer_cast<types::ClassType>(resultType);
-      dstCls && dstCls->getName() == "string" && castExpr->expr &&
+  if (dstCls && dstCls->getName() == "string" && castExpr->expr &&
       operandType->toString() != resultType->toString()) {
     std::vector<std::unique_ptr<ast::Expression>> syntheticArgs;
     syntheticArgs.push_back(std::move(castExpr->expr));
@@ -12746,7 +13319,10 @@ llvm::Value *LLVMCodeGenerator::generateExtensionMemberFunction(
     selfType = llvm::Type::getInt32Ty(context());
   }
 
-  std::vector<llvm::Type *> paramTypes = {selfType};
+  std::vector<llvm::Type *> paramTypes;
+  if (!funcDecl->isStatic) {
+    paramTypes.push_back(selfType);
+  }
 
   for (auto &paramNode : funcDecl->params) {
     if (auto *param = dynamic_cast<ast::Parameter *>(paramNode.get())) {
@@ -12801,12 +13377,14 @@ llvm::Value *LLVMCodeGenerator::generateExtensionMemberFunction(
   beginCleanupFunction(function);
 
   auto argIt = function->args().begin();
-  llvm::Value *selfArg = &(*argIt++);
-  selfArg->setName("self");
-  llvm::AllocaInst *selfAlloca =
-      builder()->CreateAlloca(selfArg->getType(), nullptr, "self");
-  builder()->CreateStore(selfArg, selfAlloca);
-  namedValues_["self"] = selfAlloca;
+  if (!funcDecl->isStatic) {
+    llvm::Value *selfArg = &(*argIt++);
+    selfArg->setName("self");
+    llvm::AllocaInst *selfAlloca =
+        builder()->CreateAlloca(selfArg->getType(), nullptr, "self");
+    builder()->CreateStore(selfArg, selfAlloca);
+    namedValues_["self"] = selfAlloca;
+  }
 
   size_t paramIndex = 0;
   for (; argIt != function->args().end(); ++argIt, ++paramIndex) {
