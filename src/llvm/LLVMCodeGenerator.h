@@ -457,6 +457,8 @@ private:
   std::unordered_map<std::string, llvm::StructType *> structTypes_;
   std::unordered_set<std::string> structValueTypes_;
   std::unordered_map<std::string, std::string> classBaseNames_;
+  // 带 [Reflectable] 标注的类：构造函数负责写入动态类型名 rtti。
+  std::unordered_set<std::string> reflectableClasses_;
   std::unordered_map<std::string, std::unordered_map<std::string, unsigned>>
       structInfo_;
   std::unordered_map<std::string, llvm::Function *> functions_;

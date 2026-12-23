@@ -1730,6 +1730,47 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
     }
   }
 
+  // [Reflectable]：为根可反射类注入 rtti 字段（literalview，保存动态类型名）。
+  // 若基类已经有 rtti 字段则复用继承来的槽位，布局保持前缀兼容。
+  bool isReflectableClass = false;
+  for (const auto &attr : classDecl->attributes) {
+    if (attr && attr->name == "Reflectable") {
+      isReflectableClass = true;
+      break;
+    }
+  }
+  if (isReflectableClass) {
+    bool inheritedRtti = false;
+    for (const auto &baseClass : classType->getBaseClasses()) {
+      if (baseClass && baseClass->hasField("rtti")) {
+        inheritedRtti = true;
+        break;
+      }
+    }
+    bool declaredRtti = false;
+    for (auto &member : classDecl->members) {
+      if (auto *varDecl = dynamic_cast<ast::VariableDecl *>(member.get())) {
+        if (varDecl->name == "rtti") {
+          if (inheritedRtti || !varDecl->type ||
+              varDecl->type->toString() != "literalview") {
+            error("Field name 'rtti' is reserved for [Reflectable] classes",
+                  *varDecl);
+          }
+          declaredRtti = true;
+          break;
+        }
+      }
+    }
+    if (!inheritedRtti && !declaredRtti) {
+      auto rttiDecl = std::make_unique<ast::VariableDecl>(
+          "public", false, ast::VariableKind::Let,
+          std::make_unique<ast::NamedType>("literalview"), "rtti", nullptr,
+          false, false);
+      classDecl->members.insert(classDecl->members.begin(),
+                                std::move(rttiDecl));
+    }
+  }
+
   // 进入类作用域
   symbolTable.enterScope();
 
@@ -8753,6 +8794,16 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
   }
   if (!objectType) {
     error("Invalid object type in member expression", *memberExpr);
+    return nullptr;
+  }
+
+  // literalview 的 name 属性：运行期 RTTI 名称视图，返回自身。
+  if (objectType->isLiteralView()) {
+    if (memberExpr->member == "name") {
+      return objectType;
+    }
+    error("Member not found in literalview: " + memberExpr->member,
+          *memberExpr);
     return nullptr;
   }
 

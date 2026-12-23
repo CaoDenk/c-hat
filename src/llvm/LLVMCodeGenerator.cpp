@@ -33,6 +33,18 @@ wrapSubstatementScope(std::unique_ptr<ast::Statement> stmt) {
 namespace {
 // 具名变参 pack 方法原型：等待语义层在调用点单态化后插入宿主成员向量，
 // codegen 跳过原始声明，只生成具体化后的副本。
+bool hasReflectableAttribute(const ast::ClassDecl *classDecl) {
+  if (!classDecl) {
+    return false;
+  }
+  for (const auto &attr : classDecl->attributes) {
+    if (attr && attr->name == "Reflectable") {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool isUnspecializedPackFunction(const ast::FunctionDecl *func) {
   if (!func || func->params.empty()) {
     return false;
@@ -2590,6 +2602,9 @@ llvm::Value *LLVMCodeGenerator::generateClassDecl(
   std::vector<std::unique_ptr<ast::Node>> functions;
 
   classBaseNames_[classDecl->name] = classDecl->baseClass;
+  if (hasReflectableAttribute(classDecl.get())) {
+    reflectableClasses_.insert(classDecl->name);
+  }
 
   // 先收集虚方法并继承基类虚表槽位。
   std::vector<std::string> methodNames;
@@ -3303,6 +3318,47 @@ llvm::Value *LLVMCodeGenerator::generateClassMemberFunction(
         llvm::Value *vtablePtr =
             builder()->CreateBitCast(vtableIt->second, ptrType, "vtable.ptr");
         builder()->CreateStore(vtablePtr, vptrField);
+      }
+
+      // [Reflectable] 类：把当前动态类型名写入 rtti 字段。
+      if (reflectableClasses_.count(className) > 0 &&
+          structIt != structTypes_.end()) {
+        auto infoIt = structInfo_.find(className);
+        if (infoIt != structInfo_.end()) {
+          auto rttiFieldIt = infoIt->second.find("rtti");
+          if (rttiFieldIt != infoIt->second.end()) {
+            llvm::Value *rttiField = builder()->CreateStructGEP(
+                structIt->second, thisArg, rttiFieldIt->second,
+                "rtti.field");
+            llvm::StructType *lvType =
+                static_cast<llvm::StructType *>(getLiteralViewType());
+            std::string globalName = className + "__rtti_name";
+            llvm::GlobalVariable *nameGlobal =
+                module()->getNamedGlobal(globalName);
+            if (!nameGlobal) {
+              llvm::Constant *strConst =
+                  llvm::ConstantDataArray::getString(context(), className, true);
+              nameGlobal = new llvm::GlobalVariable(
+                  *module(), strConst->getType(), true,
+                  llvm::GlobalValue::PrivateLinkage, strConst, globalName);
+            }
+            llvm::Constant *zero =
+                llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0);
+            llvm::Value *indices[] = {zero, zero};
+            llvm::Value *namePtr = builder()->CreateInBoundsGEP(
+                nameGlobal->getValueType(), nameGlobal,
+                llvm::ArrayRef<llvm::Value *>(indices, 2), "rtti.name.ptr");
+            llvm::Value *rttiValue = llvm::UndefValue::get(lvType);
+            rttiValue = builder()->CreateInsertValue(
+                rttiValue, namePtr, 0, "rtti.name.view");
+            rttiValue = builder()->CreateInsertValue(
+                rttiValue,
+                llvm::ConstantInt::get(
+                    llvm::Type::getInt64Ty(context()), className.size()),
+                1, "rtti.name.view");
+            builder()->CreateStore(rttiValue, rttiField);
+          }
+        }
       }
 
       auto initializersIt = classFieldInitializers_.find(className);
@@ -7390,12 +7446,35 @@ llvm::Value *LLVMCodeGenerator::generateInterpolationExpr(
     }
 
     if (std::dynamic_pointer_cast<types::LiteralViewType>(baseType)) {
-      if (!argVal->getType()->isPointerTy()) {
+      llvm::Value *viewValue = argVal;
+      if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(viewValue);
+          alloca && alloca->getAllocatedType()->isStructTy() &&
+          alloca->getAllocatedType()->getStructNumElements() == 2) {
+        viewValue =
+            builder()->CreateLoad(alloca->getAllocatedType(), alloca,
+                                  "interp.view.load");
+      }
+      if (viewValue->getType()->isStructTy() &&
+          viewValue->getType()->getStructNumElements() == 2) {
+        llvm::Value *ptrVal =
+            builder()->CreateExtractValue(viewValue, {0}, "interp.view.ptr");
+        llvm::Value *lenVal =
+            builder()->CreateExtractValue(viewValue, {1}, "interp.view.len");
+        if (!lenVal->getType()->isIntegerTy(64)) {
+          lenVal = builder()->CreateIntCast(lenVal, i64Ty, false,
+                                            "interp.view.len64");
+        }
+        pos = builder()->CreateCall(
+            appendBytesFn, {buf, capVal, pos, ptrVal, lenVal},
+            "interp.view.pos");
+        continue;
+      }
+      if (!viewValue->getType()->isPointerTy()) {
         error("String literal interpolation argument is not a pointer");
         return nullptr;
       }
       pos = builder()->CreateCall(appendCstrFn,
-                                  {buf, capVal, pos, argVal}, "interp.pos");
+                                  {buf, capVal, pos, viewValue}, "interp.pos");
       continue;
     }
 
@@ -7865,6 +7944,18 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
     if (auto classType = std::dynamic_pointer_cast<types::ClassType>(ownerType)) {
       semanticOwnerName = classType->getName();
     }
+  }
+
+  // literalview 的 name 属性：RTTI 名称视图（与对象自身值相同）。
+  if (memberName == "name" && memberSemanticType &&
+      memberSemanticType->isLiteralView()) {
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(object)) {
+      if (alloca->getAllocatedType()->isStructTy()) {
+        return builder()->CreateLoad(alloca->getAllocatedType(), alloca,
+                                     "rtti.name");
+      }
+    }
+    return object;
   }
 
   // 属性 getter：ClassName_get_prop(this)。

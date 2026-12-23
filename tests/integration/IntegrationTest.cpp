@@ -5493,6 +5493,57 @@ TEST_CASE("Integration: variadic pack initializer fold and explicit args",
       "func main() -> int { return product(); }\n") == -2);
 }
 
+TEST_CASE("Integration: runtime reflection rtti",
+          "[integration][reflection][rtti]") {
+  const std::string stdlibDir =
+      std::string(C_HAT_SOURCE_DIR) + "/stdlib";
+
+  REQUIRE(compileAndRunWithModules(
+      "import std.string;\n"
+      "[Reflectable] class Animal {\n"
+      "    public Animal() {}\n"
+      "    public virtual func speak() -> int { return 1; }\n"
+      "}\n"
+      "[Reflectable] class Dog : Animal {\n"
+      "    public Dog() : base() {}\n"
+      "    public override func speak() -> int { return 2; }\n"
+      "}\n"
+      "[Reflectable] class Cat : Animal {\n"
+      "    public Cat() : base() {}\n"
+      "    public override func speak() -> int { return 3; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Animal a = Animal();\n"
+      "    if (!equal($\"{a.rtti.name}\", \"Animal\")) { return 1; }\n"
+      "    Dog d = Dog();\n"
+      "    if (!equal($\"{d.rtti.name}\", \"Dog\")) { return 2; }\n"
+      "    Animal^ p = new Dog();\n"
+      "    if (p->speak() != 2) { return 3; }\n"
+      "    if (!equal($\"{p.rtti.name}\", \"Dog\")) { return 4; }\n"
+      "    Animal^ c = new Cat();\n"
+      "    if (c->speak() != 3) { return 5; }\n"
+      "    if (!equal($\"{c.rtti.name}\", \"Cat\")) { return 6; }\n"
+      "    return 42;\n"
+      "}\n",
+      stdlibDir) == 42);
+
+  // 未标注 [Reflectable] 的类不暴露 rtti。
+  REQUIRE(compileAndRun(
+      "class Plain { Plain() {} }\n"
+      "func main() -> int {\n"
+      "    Plain p = Plain();\n"
+      "    return p.rtti.name;\n"
+      "}\n") == -2);
+
+  // [Reflectable] 类不能声明同名非 literalview 字段。
+  REQUIRE(compileAndRun(
+      "[Reflectable] class Bad {\n"
+      "    int rtti;\n"
+      "    Bad() {}\n"
+      "}\n"
+      "func main() -> int { return 0; }\n") == -2);
+}
+
 TEST_CASE("Integration: method receiver lvalue mutation",
           "[integration][class][method]") {
   REQUIRE(compileAndRun(
