@@ -3241,9 +3241,47 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
       return rewriteExpr(unary->expr);
     }
     if (auto *member = dynamic_cast<ast::MemberExpr *>(expr.get())) {
+      if (auto *packId =
+              dynamic_cast<ast::Identifier *>(member->object.get());
+          packId && packId->name == packName) {
+        if (member->member == "count" || member->member == "len") {
+          expr = std::make_unique<ast::Literal>(
+              ast::Literal::Type::Integer,
+              std::to_string(packValueNames.size()));
+          return true;
+        }
+        error("Unsupported variadic pack member '" + member->member +
+                  "' (only .count is available)",
+              *member);
+        return false;
+      }
       return rewriteExpr(member->object);
     }
     if (auto *subscript = dynamic_cast<ast::SubscriptExpr *>(expr.get())) {
+      if (auto *packId =
+              dynamic_cast<ast::Identifier *>(subscript->object.get());
+          packId && packId->name == packName) {
+        if (!rewriteExpr(subscript->index)) {
+          return false;
+        }
+        auto index = evaluateConstIntExpr(subscript->index.get());
+        if (!index) {
+          error("Variadic pack index must be a compile-time constant integer",
+                *subscript);
+          return false;
+        }
+        if (*index < 0 ||
+            static_cast<size_t>(*index) >= packValueNames.size()) {
+          error("Variadic pack index out of bounds: " +
+                    std::to_string(*index) + " (size " +
+                    std::to_string(packValueNames.size()) + ")",
+                *subscript);
+          return false;
+        }
+        expr = std::make_unique<ast::Identifier>(
+            packValueNames[static_cast<size_t>(*index)]);
+        return true;
+      }
       return rewriteExpr(subscript->object) && rewriteExpr(subscript->index);
     }
     if (auto *cast = dynamic_cast<ast::CastExpr *>(expr.get())) {

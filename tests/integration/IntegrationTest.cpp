@@ -5610,6 +5610,72 @@ TEST_CASE("Integration: variadic pack methods",
       "}\n") == 42);
 }
 
+TEST_CASE("Integration: variadic pack compile-time index and count",
+          "[integration][generics][pack][index]") {
+  REQUIRE(compileAndRun(
+      "struct P {\n"
+      "    int x;\n"
+      "    func getX() -> int { return x; }\n"
+      "}\n"
+      "struct S {\n"
+      "    int total;\n"
+      "    func sum(int... xs) -> int {\n"
+      "        return xs.count * 10 + xs[0] + xs[xs.count - 1];\n"
+      "    }\n"
+      "}\n"
+      "func sum_ends(int... xs) -> int {\n"
+      "    return xs.count * 100 + xs[0] * 10 + xs[xs.count - 1];\n"
+      "}\n"
+      "func bump_first(int... xs) -> int {\n"
+      "    xs[0] = xs[0] + 5;\n"
+      "    return xs[0];\n"
+      "}\n"
+      "func pick(P... ps) -> int {\n"
+      "    return ps[0].getX() * 10 + ps[ps.count - 1].x;\n"
+      "}\n"
+      "func bump_field(P... ps) -> int {\n"
+      "    ps[0].x = 9;\n"
+      "    return ps[0].x;\n"
+      "}\n"
+      "func empty_count(int... xs) -> int { return xs.count; }\n"
+      "func count_if_two(int... xs) -> int {\n"
+      "    comptime if (xs.count == 2) { return 42; }\n"
+      "    return 1;\n"
+      "}\n"
+      "func first<T...>(T... xs) -> T { return xs[0]; }\n"
+      "func last<T...>(T... xs) -> T { return xs[xs.count - 1]; }\n"
+      "func main() -> int {\n"
+      "    if (sum_ends(1, 2, 3) != 313) { return 1; }\n"
+      "    if (sum_ends(7) != 177) { return 2; }\n"
+      "    if (bump_first(3, 4) != 8) { return 3; }\n"
+      "    if (pick(P(4), P(6)) != 46) { return 4; }\n"
+      "    if (bump_field(P(1), P(2)) != 9) { return 5; }\n"
+      "    if (empty_count() != 0) { return 6; }\n"
+      "    if (count_if_two(9, 8) != 42) { return 7; }\n"
+      "    if (first(7, 8) != 7) { return 8; }\n"
+      "    if (last(7, 8, 9) != 9) { return 9; }\n"
+      "    if (first(3.5, 1.5) != 3.5) { return 10; }\n"
+      "    S s = S(0);\n"
+      "    if (s.sum(1, 2) != 23) { return 11; }\n"
+      "    if (s.sum(5) != 20) { return 12; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // 越界、非常量下标以及不支持的 pack 成员都在语义阶段报错。
+  REQUIRE(compileAndRun(
+      "func f(int... xs) -> int { return xs[2]; }\n"
+      "func main() -> int { return f(1, 2); }\n") == -2);
+  REQUIRE(compileAndRun(
+      "func f(int... xs) -> int {\n"
+      "    int i = 0;\n"
+      "    return xs[i];\n"
+      "}\n"
+      "func main() -> int { return f(1, 2); }\n") == -2);
+  REQUIRE(compileAndRun(
+      "func f(int... xs) -> int { return xs.map; }\n"
+      "func main() -> int { return f(1, 2); }\n") == -2);
+}
+
 TEST_CASE("Integration: variadic pack fold and expansion",
           "[integration][generics][fold][expansion]") {
   REQUIRE(compileAndRun(
