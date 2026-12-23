@@ -3128,6 +3128,13 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
       }
       out.params.push_back(param->name);
     }
+    for (const auto &capture : lambda->captures) {
+      if (capture.isMove) {
+        error("Move capture is not supported in variadic pack inline lambda",
+              *lambda);
+        return false;
+      }
+    }
     const ast::Expression *bodyExpr = nullptr;
     if (auto *exprStmt = dynamic_cast<ast::ExprStmt *>(lambda->body.get())) {
       bodyExpr = exprStmt->expr.get();
@@ -11702,8 +11709,15 @@ std::shared_ptr<types::Type> SemanticAnalyzer::tryImplicitConversion(
       // 64位整数
       case types::PrimitiveType::Kind::Long:
       case types::PrimitiveType::Kind::ULong:
-        // 可以转换为浮点数类型（可能丢失精度）
+        // 可以转换为浮点数类型（可能丢失精度），也允许显式语义上的宽度收窄
+        // （与 int -> byte/short 的既有规则保持一致，例如 .len 结果返回 int）。
         switch (expectedKind) {
+        case types::PrimitiveType::Kind::Byte:
+        case types::PrimitiveType::Kind::SByte:
+        case types::PrimitiveType::Kind::Short:
+        case types::PrimitiveType::Kind::UShort:
+        case types::PrimitiveType::Kind::Int:
+        case types::PrimitiveType::Kind::UInt:
         case types::PrimitiveType::Kind::Float:
         case types::PrimitiveType::Kind::Double:
           return expected;

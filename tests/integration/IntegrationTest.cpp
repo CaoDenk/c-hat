@@ -801,6 +801,22 @@ TEST_CASE("Integration: array and slice properties", "[integration][array]") {
       "    if (l > 0) { extra = 3; }\n"
       "    return s[0] + s[2] + extra;\n"
       "}\n") == 23);
+
+  // .len 为 long，但返回/初始化/实参上下文允许隐式收窄为 int 等更窄整数类型。
+  REQUIRE(compileAndRun(
+      "func len_plus(int[] a) -> int { return a.len + 39; }\n"
+      "func len_exact(int[] a) -> int { return a.len; }\n"
+      "func take_int(int n) -> int { return n * 10; }\n"
+      "func main() -> int {\n"
+      "    int[] a = [1, 2, 3];\n"
+      "    if (len_plus(a) != 42) { return 1; }\n"
+      "    if (len_exact(a) != 3) { return 2; }\n"
+      "    int n = a.len;\n"
+      "    int m = a.len + 2;\n"
+      "    if (n != 3 || m != 5) { return 3; }\n"
+      "    if (take_int(a.len) != 30) { return 4; }\n"
+      "    return a.len + 39;\n"
+      "}\n") == 42);
 }
 
 TEST_CASE("Integration: struct value construction", "[integration][struct]") {
@@ -5835,6 +5851,37 @@ TEST_CASE("Integration: variadic pack map and reduce",
   REQUIRE(compileAndRun(
       "func bad(int... xs) -> int {\n"
       "    return xs.map(1);\n"
+      "}\n"
+      "func main() -> int { return bad(1, 2); }\n") == -2);
+}
+
+TEST_CASE("Integration: variadic pack inline lambda captures",
+          "[integration][generics][pack][lambda][capture]") {
+  REQUIRE(compileAndRun(
+      "func sum_offset(int... xs) -> int {\n"
+      "    int offset = 10;\n"
+      "    return xs.map([offset] (x) => x + offset).reduce((a, b) => a + b);\n"
+      "}\n"
+      "func sum_offset_ref(int... xs) -> int {\n"
+      "    int offset = 20;\n"
+      "    return xs.map([&offset] x => x + offset).reduce((a, b) => a + b);\n"
+      "}\n"
+      "func reduce_bonus(int... xs) -> int {\n"
+      "    int bonus = 2;\n"
+      "    return xs.reduce([bonus] (a, b) => a + b + bonus);\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    if (sum_offset(1, 2, 3) != 36) { return 1; }\n"
+      "    if (sum_offset_ref(1, 2) != 43) { return 2; }\n"
+      "    if (reduce_bonus(1, 2) != 5) { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+
+  // pack 内联 lambda 不支持移动捕获语义。
+  REQUIRE(compileAndRun(
+      "func bad(int... xs) -> int {\n"
+      "    int offset = 1;\n"
+      "    return xs.map([=offset] (x) => x + offset).reduce((a, b) => a + b);\n"
       "}\n"
       "func main() -> int { return bad(1, 2); }\n") == -2);
 }

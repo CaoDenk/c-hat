@@ -3278,10 +3278,21 @@ std::unique_ptr<ast::Expression> Parser::parseArrayInit() {
 
 std::unique_ptr<ast::Expression> Parser::parseLambdaOrArrayInit() {
   std::vector<ast::Capture> captures;
+  auto isShortLambdaParam = [&]() -> bool {
+    if (!check(lexer::TokenType::Identifier)) {
+      return false;
+    }
+    ParserState state = saveState();
+    advance();
+    bool result = check(lexer::TokenType::FatArrow);
+    restoreState(state);
+    return result;
+  };
 
   if (check(lexer::TokenType::RBracket)) {
     advance();
-    if (check(lexer::TokenType::LParen) || check(lexer::TokenType::FatArrow)) {
+    if (check(lexer::TokenType::LParen) ||
+        check(lexer::TokenType::FatArrow) || isShortLambdaParam()) {
       return parseLambdaExpr();
     } else {
       return std::make_unique<ast::ArrayInitExpr>(
@@ -3289,11 +3300,11 @@ std::unique_ptr<ast::Expression> Parser::parseLambdaOrArrayInit() {
     }
   }
 
-  advance(); // Consume '[' token
   captures = parseLambdaCaptures();
   expect(lexer::TokenType::RBracket, "Expected ']' after lambda captures");
 
-  if (check(lexer::TokenType::LParen) || check(lexer::TokenType::FatArrow)) {
+  if (check(lexer::TokenType::LParen) ||
+      check(lexer::TokenType::FatArrow) || isShortLambdaParam()) {
     return parseLambdaExprWithCaptures(std::move(captures));
   }
 
@@ -3307,6 +3318,16 @@ Parser::parseLambdaExprWithCaptures(std::vector<ast::Capture> captures) {
   if (match(lexer::TokenType::LParen)) {
     params = parseLambdaParams();
     expect(lexer::TokenType::RParen, "Expected ')' after lambda parameters");
+  } else if (check(lexer::TokenType::Identifier)) {
+    // 支持 `[captures] x => expr` 单参数短语法。
+    ParserState state = saveState();
+    std::string paramName = currentToken->getValue();
+    advance();
+    if (check(lexer::TokenType::FatArrow)) {
+      params.push_back(std::make_unique<ast::Parameter>(paramName, nullptr));
+    } else {
+      restoreState(state);
+    }
   }
 
   std::unique_ptr<ast::Statement> body;
@@ -3544,15 +3565,31 @@ std::vector<std::unique_ptr<ast::Parameter>> Parser::parseLambdaParams() {
       std::unique_ptr<ast::Type> type;
       std::string name;
 
-      type = parseType();
-
-      if (!check(lexer::TokenType::Identifier)) {
-        error("Expected parameter name after type");
-        return params;
+      // 支持无类型 lambda 参数 `(a, b) => ...`，同时保留 `int a` / `Point p` 等显式类型写法。
+      if (check(lexer::TokenType::Identifier)) {
+        ParserState paramState = saveState();
+        std::string first = currentToken->getValue();
+        advance();
+        if (check(lexer::TokenType::Comma) ||
+            check(lexer::TokenType::RParen) ||
+            check(lexer::TokenType::Assign)) {
+          name = first;
+        } else {
+          restoreState(paramState);
+        }
       }
 
-      name = currentToken->getValue();
-      advance();
+      if (name.empty()) {
+        type = parseType();
+
+        if (!check(lexer::TokenType::Identifier)) {
+          error("Expected parameter name after type");
+          return params;
+        }
+
+        name = currentToken->getValue();
+        advance();
+      }
 
       std::unique_ptr<ast::Expression> defaultValue;
       if (match(lexer::TokenType::Assign)) {
