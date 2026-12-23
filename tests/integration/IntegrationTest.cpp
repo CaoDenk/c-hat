@@ -5755,12 +5755,15 @@ TEST_CASE("Integration: runtime reflection rtti",
   REQUIRE(compileAndRunWithModules(
       "import std.string;\n"
       "[Reflectable] class Animal {\n"
+      "    public int id;\n"
       "    public Animal() {}\n"
       "    public virtual func speak() -> int { return 1; }\n"
       "}\n"
       "[Reflectable] class Dog : Animal {\n"
+      "    public int age;\n"
       "    public Dog() : base() {}\n"
       "    public override func speak() -> int { return 2; }\n"
+      "    public func bark() -> int { return 3; }\n"
       "}\n"
       "[Reflectable] class Cat : Animal {\n"
       "    public Cat() : base() {}\n"
@@ -5777,6 +5780,17 @@ TEST_CASE("Integration: runtime reflection rtti",
       "    Animal^ c = new Cat();\n"
       "    if (c->speak() != 3) { return 5; }\n"
       "    if (!equal($\"{c.rtti.name}\", \"Cat\")) { return 6; }\n"
+      "    if (d.rtti.field_count != 2 || d.rtti.field_count() != 2) { return 7; }\n"
+      "    if (d.rtti.method_count != 2 || d.rtti.method_count() != 2) { return 8; }\n"
+      "    if (!equal($\"{d.rtti.field_name(0)}\", \"id\")) { return 9; }\n"
+      "    if (!equal($\"{d.rtti.field_name(1)}\", \"age\")) { return 10; }\n"
+      "    if (d.rtti.field_name(2).len != 0) { return 11; }\n"
+      "    if (!equal($\"{d.rtti.method_name(0)}\", \"speak\")) { return 12; }\n"
+      "    if (!equal($\"{d.rtti.method_name(1)}\", \"bark\")) { return 13; }\n"
+      "    var info = d.rtti;\n"
+      "    if (info.field_count() != 2) { return 14; }\n"
+      "    if (!equal($\"{p->rtti.field_name(1)}\", \"age\")) { return 15; }\n"
+      "    if (!equal($\"{p->rtti.method_name(1)}\", \"bark\")) { return 16; }\n"
       "    return 42;\n"
       "}\n",
       stdlibDir) == 42);
@@ -5796,6 +5810,26 @@ TEST_CASE("Integration: runtime reflection rtti",
       "    Bad() {}\n"
       "}\n"
       "func main() -> int { return 0; }\n") == -2);
+
+  // 运行期 RTTI 查询的参数类型/个数必须匹配。
+  REQUIRE(compileAndRun(
+      "[Reflectable] class Box {\n"
+      "    public int x;\n"
+      "    public Box() {}\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box b = Box();\n"
+      "    return b.rtti.field_name(\"x\").len;\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "[Reflectable] class Box {\n"
+      "    public int x;\n"
+      "    public Box() {}\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box b = Box();\n"
+      "    return b.rtti.method_count(1);\n"
+      "}\n") == -2);
 }
 
 TEST_CASE("Integration: method receiver lvalue mutation",

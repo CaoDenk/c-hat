@@ -9865,6 +9865,61 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
   // 处理成员表达式调用的情况（如 Math.square(4)）
   if (auto *memberExpr =
           dynamic_cast<ast::MemberExpr *>(callExpr->callee.get())) {
+    // 运行期 RTTI 元数据查询：rtti.field_count()/method_count()/field_name(i)/method_name(i)。
+    if (memberExpr->member == "field_count" ||
+        memberExpr->member == "method_count" ||
+        memberExpr->member == "field_name" ||
+        memberExpr->member == "method_name") {
+      auto receiverType = analyzeExpression(memberExpr->object.get());
+      while (receiverType &&
+             (receiverType->isPointer() || receiverType->isReference() ||
+              receiverType->isReadonly())) {
+        if (receiverType->isPointer()) {
+          auto ptrType =
+              std::dynamic_pointer_cast<types::PointerType>(receiverType);
+          receiverType = ptrType ? ptrType->getPointeeType() : nullptr;
+        } else if (receiverType->isReference()) {
+          auto refType =
+              std::dynamic_pointer_cast<types::ReferenceType>(receiverType);
+          receiverType = refType ? refType->getBaseType() : nullptr;
+        } else {
+          receiverType = receiverType->getBaseType();
+        }
+      }
+      if (receiverType && receiverType->isLiteralView() &&
+          (memberExpr->member == "field_count" ||
+           memberExpr->member == "method_count" ||
+           memberExpr->member == "field_name" ||
+           memberExpr->member == "method_name")) {
+        bool isNameQuery = memberExpr->member == "field_name" ||
+                           memberExpr->member == "method_name";
+        if (isNameQuery) {
+          if (argTypes.size() != 1) {
+            error(memberExpr->member + " expects exactly one index argument",
+                  *callExpr);
+            return nullptr;
+          }
+          auto argPrim =
+              std::dynamic_pointer_cast<types::PrimitiveType>(argTypes[0]);
+          if (!argPrim || !argPrim->isInteger()) {
+            error(memberExpr->member + " index must be an integer",
+                  *callExpr->args[0]);
+            return nullptr;
+          }
+          auto lvType = types::TypeFactory::getLiteralViewType();
+          model_.setExpressionType(callExpr, lvType);
+          return lvType;
+        }
+        if (!argTypes.empty()) {
+          error(memberExpr->member + " expects no arguments", *callExpr);
+          return nullptr;
+        }
+        auto longType = types::TypeFactory::getPrimitiveType(
+            types::PrimitiveType::Kind::Long);
+        model_.setExpressionType(callExpr, longType);
+        return longType;
+      }
+    }
     // 类/结构体具名变参 pack 方法：按接收者动态绑定到宿主声明并单态化。
     bool hasPackMethodName = false;
     if (!packMethods_.empty()) {
@@ -10119,7 +10174,9 @@ SemanticAnalyzer::analyzeMemberExpr(ast::MemberExpr *memberExpr) {
     if (memberExpr->member == "name") {
       return objectType;
     }
-    if (memberExpr->member == "len") {
+    if (memberExpr->member == "len" ||
+        memberExpr->member == "field_count" ||
+        memberExpr->member == "method_count") {
       return types::TypeFactory::getPrimitiveType(
           types::PrimitiveType::Kind::Long);
     }

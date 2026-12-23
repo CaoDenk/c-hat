@@ -330,6 +330,12 @@ private:
   llvm::Value *generateLambdaExpr(std::unique_ptr<ast::LambdaExpr> lambdaExpr);
   // 为 ^named 生成统一闭包 ABI 的 thunk：忽略隐藏 env 参数并转发到目标函数。
   llvm::Function *getOrCreateFunctionPointerThunk(llvm::Function *target);
+  // 运行期 RTTI 元数据查询辅助函数。
+  llvm::Function *getOrCreateRttiStringEquals();
+  llvm::GlobalVariable *getOrCreateRttiNameGlobal(const std::string &name);
+  llvm::Value *emitRttiCountForView(llvm::Value *view, bool fields);
+  llvm::Value *emitRttiNameAtForView(llvm::Value *view, bool fields,
+                                      llvm::Value *index);
   llvm::Value *
   generateReflectionExpr(std::unique_ptr<ast::ReflectionExpr> reflectionExpr);
   llvm::Value *generateLiteral(std::unique_ptr<ast::Literal> literal);
@@ -463,6 +469,14 @@ private:
   std::unordered_map<std::string, std::string> classBaseNames_;
   // 带 [Reflectable] 标注的类：构造函数负责写入动态类型名 rtti。
   std::unordered_set<std::string> reflectableClasses_;
+  struct RttiTypeMeta {
+    std::string name;
+    std::vector<std::string> fields;
+    std::vector<std::string> methods;
+  };
+  std::unordered_map<std::string, RttiTypeMeta> rttiTypeMetas_;
+  std::vector<std::string> rttiTypeOrder_;
+  llvm::Function *rttiStringEqualsFn_ = nullptr;
   std::unordered_map<std::string, std::unordered_map<std::string, unsigned>>
       structInfo_;
   std::unordered_map<std::string, llvm::Function *> functions_;
