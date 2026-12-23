@@ -9581,14 +9581,119 @@ void LLVMCodeGenerator::emitRepeatArrayInitialization(
     return;
   }
 
+  llvm::Type *elementType = arrayType->getElementType();
+  ast::Expression *repeatValue = arrayInitExpr->repeatValue.get();
+
+  // 复杂元素重复初始化：嵌套数组逐元素递归初始化；class/struct 构造调用
+  // 逐元素调用构造函数（每个元素独立拥有对象），带拷贝构造的可寻址值逐元素
+  // 拷贝构造。不能只求值一次后按位复制，否则带析构/所有权字段的 class 会被
+  // 多个元素重复析构。
+  bool nestedArrayRepeat =
+      elementType->isArrayTy() &&
+      dynamic_cast<ast::ArrayInitExpr *>(repeatValue) != nullptr;
+
+  llvm::StructType *structElement =
+      llvm::dyn_cast<llvm::StructType>(elementType);
+  std::string className =
+      structElement ? structElement->getName().str() : std::string();
+  bool isDeclaredClassOrStruct =
+      !className.empty() && structTypes_.count(className) > 0;
+
+  bool constructPerElement = false;
+  if (isDeclaredClassOrStruct) {
+    if (auto *call = dynamic_cast<ast::CallExpr *>(repeatValue)) {
+      if (auto *callee = dynamic_cast<ast::Identifier *>(call->callee.get());
+          callee && callee->name == className &&
+          (functions_.count(className + "_" + className) > 0 ||
+           findCopyOrMoveCtor(className, false) ||
+           findCopyOrMoveCtor(className, true))) {
+        constructPerElement = true;
+      }
+    }
+  }
+
+  bool copyConstructPerElement = false;
+  if (isDeclaredClassOrStruct && !constructPerElement &&
+      (dynamic_cast<ast::Identifier *>(repeatValue) ||
+       dynamic_cast<ast::MemberExpr *>(repeatValue) ||
+       dynamic_cast<ast::SubscriptExpr *>(repeatValue)) &&
+      findCopyOrMoveCtor(className, false)) {
+    copyConstructPerElement = true;
+  }
+
+  if (nestedArrayRepeat || constructPerElement || copyConstructPerElement) {
+    llvm::Function *func = builder()->GetInsertBlock()->getParent();
+    llvm::AllocaInst *indexAlloca =
+        createEntryAlloca(llvm::Type::getInt64Ty(context()), "repeat.index");
+    builder()->CreateStore(
+        llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), 0),
+        indexAlloca);
+
+    llvm::BasicBlock *condBB =
+        llvm::BasicBlock::Create(context(), "repeatcond", func);
+    llvm::BasicBlock *bodyBB =
+        llvm::BasicBlock::Create(context(), "repeatbody", func);
+    llvm::BasicBlock *afterBB =
+        llvm::BasicBlock::Create(context(), "repeatafter", func);
+    builder()->CreateBr(condBB);
+
+    builder()->SetInsertPoint(condBB);
+    llvm::Value *index = builder()->CreateLoad(
+        llvm::Type::getInt64Ty(context()), indexAlloca, "repeat.idx");
+    llvm::Value *inBounds = builder()->CreateICmpULT(
+        index, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), count),
+        "repeat.inbounds");
+    builder()->CreateCondBr(inBounds, bodyBB, afterBB);
+
+    builder()->SetInsertPoint(bodyBB);
+    llvm::Value *elementPtr = builder()->CreateGEP(
+        arrayType, arrayAlloca,
+        {llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0), index},
+        "repeat.ptr");
+    if (nestedArrayRepeat) {
+      auto cloned = cloneExpression(repeatValue);
+      auto *nestedInit = dynamic_cast<ast::ArrayInitExpr *>(cloned.get());
+      if (!nestedInit) {
+        error("Invalid nested repeat array element", arrayInitExpr);
+      } else {
+        emitArrayLiteralInitialization(llvm::cast<llvm::ArrayType>(elementType),
+                                       elementPtr, nestedInit);
+      }
+    } else if (constructPerElement) {
+      auto cloned = cloneExpression(repeatValue);
+      auto *call = dynamic_cast<ast::CallExpr *>(cloned.get());
+      if (!call ||
+          !emitConstructorInto(call, elementPtr, elementType)) {
+        error("Failed to construct repeated array element", arrayInitExpr);
+      }
+    } else {
+      auto cloned = cloneExpression(repeatValue);
+      if (!tryEmitCopyMoveInit(cloned.get(), elementPtr, className)) {
+        llvm::Value *value = generateExpression(std::move(cloned));
+        if (!value) {
+          error("Failed to generate repeated array element", arrayInitExpr);
+        } else {
+          builder()->CreateStore(value, elementPtr);
+        }
+      }
+    }
+    llvm::Value *next = builder()->CreateAdd(
+        index, llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), 1),
+        "repeat.next");
+    builder()->CreateStore(next, indexAlloca);
+    builder()->CreateBr(condBB);
+
+    builder()->SetInsertPoint(afterBB);
+    return;
+  }
+
   llvm::Value *elementValue =
-      generateExpression(cloneExpression(arrayInitExpr->repeatValue.get()));
+      generateExpression(cloneExpression(repeatValue));
   if (!elementValue) {
     error("Failed to generate repeated array element", arrayInitExpr);
     return;
   }
 
-  llvm::Type *elementType = arrayType->getElementType();
   if (elementValue->getType() != elementType) {
     if (elementType->isFloatingPointTy() &&
         elementValue->getType()->isIntegerTy()) {
@@ -9880,20 +9985,54 @@ llvm::Value *LLVMCodeGenerator::generateArrayInitExpr(
       return nullptr;
     }
     size_t size = static_cast<size_t>(std::stoull(countLiteral->value));
-    llvm::Value *firstValue =
-        generateExpression(cloneExpression(arrayInitExpr->repeatValue.get()));
-    if (!firstValue) {
-      return nullptr;
+    llvm::Type *elementType = nullptr;
+    if (semanticModel_) {
+      auto semType = getExpressionSemanticType(arrayInitExpr.get());
+      while (semType && (semType->isReference() || semType->isReadonly())) {
+        if (semType->isReference()) {
+          auto ref = std::dynamic_pointer_cast<types::ReferenceType>(semType);
+          semType = ref ? ref->getBaseType() : nullptr;
+        } else {
+          semType = semType->getBaseType();
+        }
+      }
+      if (auto arraySem =
+              std::dynamic_pointer_cast<types::ArrayType>(semType)) {
+        elementType = lowerSemanticType(arraySem->getElementType());
+      }
+      if (!elementType) {
+        auto valueType =
+            getExpressionSemanticType(arrayInitExpr->repeatValue.get());
+        while (valueType &&
+               (valueType->isReference() || valueType->isReadonly())) {
+          if (valueType->isReference()) {
+            auto ref =
+                std::dynamic_pointer_cast<types::ReferenceType>(valueType);
+            valueType = ref ? ref->getBaseType() : nullptr;
+          } else {
+            valueType = valueType->getBaseType();
+          }
+        }
+        elementType = lowerSemanticType(valueType);
+      }
     }
-    llvm::ArrayType *arrayType =
-        llvm::ArrayType::get(firstValue->getType(), size);
+    if (!elementType) {
+      // 没有语义类型时的兜底：按值求值一次推断 LLVM 类型。
+      llvm::Value *firstValue =
+          generateExpression(cloneExpression(arrayInitExpr->repeatValue.get()));
+      if (!firstValue) {
+        return nullptr;
+      }
+      elementType = firstValue->getType();
+    }
+    llvm::ArrayType *arrayType = llvm::ArrayType::get(elementType, size);
     llvm::AllocaInst *tempArrayAlloca =
         createEntryAlloca(arrayType, "temp_array");
     emitRepeatArrayInitialization(arrayType, tempArrayAlloca,
                                   arrayInitExpr.get(), size);
 
     llvm::StructType *sliceStructType =
-        getOrCreateSliceType(firstValue->getType());
+        getOrCreateSliceType(elementType);
     llvm::AllocaInst *sliceAlloca =
         createEntryAlloca(sliceStructType, "slice");
     llvm::Value *arrayPtr = builder()->CreateGEP(

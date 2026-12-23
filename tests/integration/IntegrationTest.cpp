@@ -1594,6 +1594,67 @@ TEST_CASE("Integration: repeat array initializer", "[integration][array]") {
       "    if (s.len == 4) { return s[0] + s[3] + 32; }\n"
       "    return 0;\n"
       "}\n") == 42);
+
+  // 重复表达式以标识符/二元表达式开头时不能被误判为 lambda 捕获列表。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int v = 5;\n"
+      "    int[3] a = [v + 1; 3];\n"
+      "    return a[0] + a[2] + 30;\n"
+      "}\n") == 42);
+
+  // struct 元素可省略期望类型，由重复表达式推导数组类型。
+  REQUIRE(compileAndRun(
+      "struct P { int x; int y; P(int a, int b) { x = a; y = b; } }\n"
+      "func main() -> int {\n"
+      "    var arr = [P(7, 2); 3];\n"
+      "    return arr[0].x + arr[2].y + 33;\n"
+      "}\n") == 42);
+
+  // 嵌套固定数组重复初始化：内层字面量逐元素递归初始化。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int[2][3] m = [[1, 2]; 3];\n"
+      "    return m[0][0] + m[1][1] + m[2][0] + m[2][1] + 36;\n"
+      "}\n") == 42);
+
+  // class 元素构造调用逐元素构造并逐元素析构（运行时循环路径覆盖 N > 8）。
+  REQUIRE(compileAndRun(
+      "class Box { int ctor; int dtor; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; p->ctor = p->ctor + 1; }\n"
+      "    ~C() { p->dtor = p->dtor + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->ctor = 0; b->dtor = 0;\n"
+      "    { C[10] arr = [C(b); 10]; }\n"
+      "    if (b->ctor == 10 && b->dtor == 10) { return 42; }\n"
+      "    return b->ctor * 10 + b->dtor;\n"
+      "}\n") == 42);
+
+  // 带拷贝构造的 class 元素逐元素拷贝构造，源对象与数组元素各析构一次。
+  REQUIRE(compileAndRun(
+      "class Box { int copies; int dtors; }\n"
+      "class C {\n"
+      "    Box^ p;\n"
+      "    C(Box^ q) { p = q; }\n"
+      "    C(C& o) { p = o.p; p->copies = p->copies + 1; }\n"
+      "    ~C() { p->dtors = p->dtors + 1; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Box^ b = new Box();\n"
+      "    b->copies = 0; b->dtors = 0;\n"
+      "    {\n"
+      "        late C c;\n"
+      "        c = C(b);\n"
+      "        late C[3] arr;\n"
+      "        arr = [c; 3];\n"
+      "    }\n"
+      "    if (b->copies == 3 && b->dtors == 4) { return 42; }\n"
+      "    return b->copies * 10 + b->dtors;\n"
+      "}\n") == 42);
 }
 
 TEST_CASE("Integration: new array and delete[]", "[integration][array]") {

@@ -2926,6 +2926,47 @@ std::unique_ptr<ast::Expression> Parser::parsePrimaryExpr() {
     bool isEmptyRBracket = check(lexer::TokenType::RBracket);
     bool shouldParseLambda = false;
 
+    // `[expr; N]` 重复数组初始化：只要方括号顶层出现 `;`，无论 expr 以
+    // 标识符、lambda 还是复杂二元表达式开头，都按数组初始化解析，避免
+    // 被误判成 lambda 捕获列表（例如 `[c; 3]` / `[x + 1; 3]`）。
+    bool looksLikeRepeatArrayInit = false;
+    {
+      ParserState scanState = saveState();
+      int parenDepth = 0;
+      int bracketDepth = 0;
+      int braceDepth = 0;
+      while (!check(lexer::TokenType::EndOfFile)) {
+        auto tokenType = currentToken->getType();
+        if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 &&
+            tokenType == lexer::TokenType::Semicolon) {
+          looksLikeRepeatArrayInit = true;
+          break;
+        }
+        if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 &&
+            tokenType == lexer::TokenType::RBracket) {
+          break;
+        }
+        if (tokenType == lexer::TokenType::LParen) {
+          ++parenDepth;
+        } else if (tokenType == lexer::TokenType::RParen &&
+                   parenDepth > 0) {
+          --parenDepth;
+        } else if (tokenType == lexer::TokenType::LBracket) {
+          ++bracketDepth;
+        } else if (tokenType == lexer::TokenType::RBracket &&
+                   bracketDepth > 0) {
+          --bracketDepth;
+        } else if (tokenType == lexer::TokenType::LBrace) {
+          ++braceDepth;
+        } else if (tokenType == lexer::TokenType::RBrace &&
+                   braceDepth > 0) {
+          --braceDepth;
+        }
+        advance();
+      }
+      restoreState(scanState);
+    }
+
     if (isEmptyRBracket) {
       // 如果是空的 []，需要 lookahead 看看 ] 后面是什么
       ParserState state = saveState();
@@ -2950,8 +2991,10 @@ std::unique_ptr<ast::Expression> Parser::parsePrimaryExpr() {
       restoreState(state);
     }
 
-    if (!shouldParseLambda &&
-        (identifierCallArray || check(lexer::TokenType::LBracket) ||
+    if (looksLikeRepeatArrayInit) {
+      expr = parseArrayInit();
+    } else if (!shouldParseLambda &&
+               (identifierCallArray || check(lexer::TokenType::LBracket) ||
          check(lexer::TokenType::IntegerLiteral) ||
          check(lexer::TokenType::FloatingLiteral) ||
          check(lexer::TokenType::StringLiteral) ||

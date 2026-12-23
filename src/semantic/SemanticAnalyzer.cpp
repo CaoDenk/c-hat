@@ -11078,10 +11078,8 @@ SemanticAnalyzer::analyzeArrayInitExpr(
       }
       elementType = expectedElementType;
     }
-    if (!elementType->isPrimitive() && !elementType->isPointer() &&
-        !expectedElementType) {
-      error("Repeat array initializer currently supports scalar or pointer "
-            "elements",
+    if (elementType->isVoid()) {
+      error("Repeat array initializer cannot use void elements",
             *arrayInitExpr);
       return nullptr;
     }
