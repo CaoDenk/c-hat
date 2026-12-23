@@ -6268,11 +6268,20 @@ LLVMCodeGenerator::generateUnaryExpr(std::unique_ptr<ast::UnaryExpr> unaryExpr,
         fn = modFn;
       }
       if (fn) {
-        llvm::Type *ptrTy = llvm::PointerType::getUnqual(context());
-        if (fn->getType() == ptrTy) {
-          return fn;
+        llvm::Function *thunk = getOrCreateFunctionPointerThunk(fn);
+        if (!thunk) {
+          error("Failed to generate function pointer thunk");
+          return nullptr;
         }
-        return builder()->CreatePointerCast(fn, ptrTy, ident->name + ".fptr");
+        auto *closureTy = typeLowering_.getOrCreateClosureType();
+        llvm::Value *closure = llvm::UndefValue::get(closureTy);
+        closure = builder()->CreateInsertValue(closure, thunk, 0,
+                                               ident->name + ".fptr");
+        closure = builder()->CreateInsertValue(
+            closure, llvm::ConstantPointerNull::get(
+                         llvm::PointerType::getUnqual(context())),
+            1, ident->name + ".env");
+        return closure;
       }
     }
   }
@@ -7372,16 +7381,21 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
             callExpr.get());
       return nullptr;
     }
+    auto *closureTy = typeLowering_.getOrCreateClosureType();
     llvm::Value *calleeValue =
         generateExpression(std::move(callExpr->callee));
     if (!calleeValue) {
       error("Failed to generate function pointer callee", callExpr.get());
       return nullptr;
     }
-    if (calleeValue->getType()->isPointerTy() == false) {
-      error("Function pointer callee is not a pointer value", callExpr.get());
+    if (calleeValue->getType() != closureTy) {
+      error("Function pointer callee is not a closure value", callExpr.get());
       return nullptr;
     }
+    llvm::Value *fnPtr = builder()->CreateExtractValue(
+        calleeValue, 0, "closure.fn");
+    llvm::Value *envPtr = builder()->CreateExtractValue(
+        calleeValue, 1, "closure.env");
     for (size_t i = 0; i < args.size(); ++i) {
       if (args[i]->getType() == paramTypes[i]) {
         continue;
@@ -7395,11 +7409,20 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
                                           "fptr.arg.cast");
       }
     }
-    auto *llvmFnType = llvm::FunctionType::get(returnType, paramTypes, false);
+    // 所有间接调用目标（lambda 与 ^named 的 thunk）统一带隐藏 env 首参。
+    std::vector<llvm::Type *> callParamTypes;
+    callParamTypes.push_back(llvm::PointerType::getUnqual(context()));
+    callParamTypes.insert(callParamTypes.end(), paramTypes.begin(),
+                          paramTypes.end());
+    std::vector<llvm::Value *> callArgs;
+    callArgs.push_back(envPtr);
+    callArgs.insert(callArgs.end(), args.begin(), args.end());
+    auto *llvmFnType =
+        llvm::FunctionType::get(returnType, callParamTypes, false);
     if (returnType->isVoidTy()) {
-      return builder()->CreateCall(llvmFnType, calleeValue, args);
+      return builder()->CreateCall(llvmFnType, fnPtr, callArgs);
     }
-    return builder()->CreateCall(llvmFnType, calleeValue, args, "fptr.call");
+    return builder()->CreateCall(llvmFnType, fnPtr, callArgs, "fptr.call");
   }
 
   // 结构体值构造：Point(...) / Point<int>(...)
@@ -9863,6 +9886,59 @@ llvm::Value *LLVMCodeGenerator::generateTupleExpr(
   return tupleValue;
 }
 
+// 统一闭包 ABI 的具名函数 thunk：首参是隐藏 env 指针，其余参数原样转发。
+llvm::Function *
+LLVMCodeGenerator::getOrCreateFunctionPointerThunk(llvm::Function *target) {
+  if (!target) {
+    return nullptr;
+  }
+  auto cached = functionPointerThunks_.find(target);
+  if (cached != functionPointerThunks_.end()) {
+    return cached->second;
+  }
+  llvm::Type *ptrTy = llvm::PointerType::getUnqual(context());
+  std::vector<llvm::Type *> thunkParams;
+  thunkParams.push_back(ptrTy);
+  for (unsigned i = 0; i < target->getFunctionType()->getNumParams(); ++i) {
+    thunkParams.push_back(target->getFunctionType()->getParamType(i));
+  }
+  llvm::Type *retTy = target->getReturnType();
+  llvm::FunctionType *thunkTy =
+      llvm::FunctionType::get(retTy, thunkParams, false);
+  static int thunkCounter = 0;
+  std::string thunkName =
+      "__fptr_thunk_" + std::to_string(thunkCounter++) + "_" + target->getName().str();
+  llvm::Function *thunk = llvm::Function::Create(
+      thunkTy, llvm::Function::InternalLinkage, thunkName, module());
+
+  auto *savedBlock = builder()->GetInsertBlock();
+  auto *savedFunction = currentFunction_;
+  currentFunction_ = thunk;
+  llvm::BasicBlock *entry =
+      llvm::BasicBlock::Create(context(), "entry", thunk);
+  builder()->SetInsertPoint(entry);
+  std::vector<llvm::Value *> callArgs;
+  auto argIt = thunk->arg_begin();
+  if (argIt != thunk->arg_end()) {
+    ++argIt; // skip hidden env
+  }
+  for (; argIt != thunk->arg_end(); ++argIt) {
+    callArgs.push_back(&*argIt);
+  }
+  llvm::CallInst *call = builder()->CreateCall(target, callArgs);
+  if (retTy->isVoidTy()) {
+    builder()->CreateRetVoid();
+  } else {
+    builder()->CreateRet(call);
+  }
+  currentFunction_ = savedFunction;
+  if (savedBlock) {
+    builder()->SetInsertPoint(savedBlock);
+  }
+  functionPointerThunks_[target] = thunk;
+  return thunk;
+}
+
 // 生成 lambda 表达式
 llvm::Value *LLVMCodeGenerator::generateLambdaExpr(
     std::unique_ptr<ast::LambdaExpr> lambdaExpr) {
@@ -9924,8 +10000,102 @@ llvm::Value *LLVMCodeGenerator::generateLambdaExpr(
     returnType = llvm::Type::getInt32Ty(context());
   }
 
+  llvm::Type *ptrTy = llvm::PointerType::getUnqual(context());
+  std::vector<llvm::Type *> envFieldTypes;
+  for (auto &capture : lambdaExpr->captures) {
+    if (!capture.resolvedType) {
+      error("Missing semantic type for lambda capture: " + capture.name,
+            lambdaExpr.get());
+      return nullptr;
+    }
+    llvm::Type *capTy = lowerSemanticType(capture.resolvedType);
+    if (!capTy) {
+      error("Unsupported lambda capture type: " +
+                capture.resolvedType->toString(),
+            lambdaExpr.get());
+      return nullptr;
+    }
+    envFieldTypes.push_back(capture.byRef ? ptrTy : capTy);
+  }
+  llvm::StructType *envStructTy =
+      envFieldTypes.empty()
+          ? nullptr
+          : llvm::StructType::get(context(), envFieldTypes);
+
+  // 捕获环境在闭包创建点求值：按值捕获复制当前值，按引用捕获保存外层存储地址。
+  // 环境放在堆上以支持 lambda 逃逸出当前栈帧（当前无闭包析构/free 机制）。
+  llvm::Value *envPtr =
+      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptrTy));
+  if (envStructTy) {
+    llvm::FunctionCallee mallocFn = module()->getOrInsertFunction(
+        "malloc", llvm::FunctionType::get(
+                      ptrTy, {llvm::Type::getInt64Ty(context())}, false));
+    llvm::Value *envSize = llvm::ConstantExpr::getSizeOf(envStructTy);
+    if (!envSize) {
+      error("Cannot compute lambda capture environment size", lambdaExpr.get());
+      return nullptr;
+    }
+    envPtr = builder()->CreateCall(mallocFn, {envSize}, "lambda.env");
+    for (size_t i = 0; i < lambdaExpr->captures.size(); ++i) {
+      const auto &capture = lambdaExpr->captures[i];
+      llvm::Value *fieldPtr = builder()->CreateStructGEP(
+          envStructTy, envPtr, static_cast<unsigned>(i),
+          capture.name + ".env.slot");
+      if (capture.byRef) {
+        llvm::Value *outerPtr = nullptr;
+        if (referenceValues_.count(capture.name)) {
+          outerPtr = getReferencePointer(capture.name);
+        } else if (auto valueIt = namedValues_.find(capture.name);
+                   valueIt != namedValues_.end()) {
+          outerPtr = valueIt->second;
+        } else if (auto *global =
+                       module()->getNamedGlobal(capture.name)) {
+          outerPtr = global;
+        }
+        if (!outerPtr) {
+          error("Cannot capture non-local variable by reference: " +
+                    capture.name,
+                lambdaExpr.get());
+          return nullptr;
+        }
+        builder()->CreateStore(outerPtr, fieldPtr);
+        continue;
+      }
+      llvm::Type *capTy = envFieldTypes[i];
+      llvm::Value *capturedValue = nullptr;
+      if (referenceValues_.count(capture.name)) {
+        llvm::Value *ptr = getReferencePointer(capture.name);
+        capturedValue = builder()->CreateLoad(capTy, ptr,
+                                              capture.name + ".cap.load");
+      } else if (auto valueIt = namedValues_.find(capture.name);
+                 valueIt != namedValues_.end()) {
+        if (auto *alloca =
+                llvm::dyn_cast<llvm::AllocaInst>(valueIt->second)) {
+          if (alloca->getAllocatedType() == capTy) {
+            capturedValue = builder()->CreateLoad(
+                capTy, alloca, capture.name + ".cap.load");
+          }
+        }
+      } else if (auto *global = module()->getNamedGlobal(capture.name)) {
+        capturedValue = builder()->CreateLoad(
+            capTy, global, capture.name + ".cap.load");
+      }
+      if (!capturedValue) {
+        error("Cannot capture variable by value: " + capture.name,
+              lambdaExpr.get());
+        return nullptr;
+      }
+      builder()->CreateStore(capturedValue, fieldPtr);
+    }
+  }
+
+  // 统一闭包 ABI：所有 lambda/thunk 首参都是隐藏 env 指针。
+  std::vector<llvm::Type *> abiParamTypes;
+  abiParamTypes.push_back(ptrTy);
+  abiParamTypes.insert(abiParamTypes.end(), paramTypes.begin(),
+                       paramTypes.end());
   llvm::FunctionType *funcType =
-      llvm::FunctionType::get(returnType, paramTypes, false);
+      llvm::FunctionType::get(returnType, abiParamTypes, false);
   llvm::Function *func = llvm::Function::Create(
       funcType, llvm::Function::InternalLinkage, funcName, module());
 
@@ -9962,17 +10132,52 @@ llvm::Value *LLVMCodeGenerator::generateLambdaExpr(
   currentSretPtr_ = nullptr;
   currentSretType_ = nullptr;
 
+  llvm::Value *envArg = nullptr;
+  auto hiddenArgIt = func->args().begin();
+  if (hiddenArgIt != func->args().end()) {
+    envArg = &*hiddenArgIt;
+  }
+  if (envStructTy && envArg) {
+    for (size_t i = 0; i < lambdaExpr->captures.size(); ++i) {
+      const auto &capture = lambdaExpr->captures[i];
+      llvm::Value *fieldPtr = builder()->CreateStructGEP(
+          envStructTy, envArg, static_cast<unsigned>(i),
+          capture.name + ".env.arg");
+      if (capture.byRef) {
+        llvm::Value *ptrValue = builder()->CreateLoad(
+            ptrTy, fieldPtr, capture.name + ".ref.load");
+        auto *slot = builder()->CreateAlloca(ptrTy, nullptr,
+                                             capture.name + ".refslot");
+        builder()->CreateStore(ptrValue, slot);
+        namedValues_[capture.name] = slot;
+        referenceValues_.insert(capture.name);
+      } else {
+        llvm::Type *capTy = envFieldTypes[i];
+        llvm::Value *value = builder()->CreateLoad(
+            capTy, fieldPtr, capture.name + ".val.load");
+        auto *local = builder()->CreateAlloca(capTy, nullptr,
+                                              capture.name + ".local");
+        builder()->CreateStore(value, local);
+        namedValues_[capture.name] = local;
+      }
+    }
+  }
+
+  auto paramArgIt = func->args().begin();
+  if (paramArgIt != func->args().end()) {
+    ++paramArgIt; // skip hidden env arg
+  }
   size_t paramIndex = 0;
-  for (auto argIt = func->args().begin();
-       argIt != func->args().end() && paramIndex < lambdaExpr->params.size();
-       ++argIt, ++paramIndex) {
+  for (; paramArgIt != func->args().end() &&
+         paramIndex < lambdaExpr->params.size();
+       ++paramArgIt, ++paramIndex) {
     if (auto *param =
             dynamic_cast<ast::Parameter *>(
                 lambdaExpr->params[paramIndex].get())) {
-      argIt->setName(param->name);
-      llvm::AllocaInst *alloca =
-          builder()->CreateAlloca(argIt->getType(), nullptr, param->name);
-      builder()->CreateStore(argIt, alloca);
+      paramArgIt->setName(param->name);
+      llvm::AllocaInst *alloca = builder()->CreateAlloca(
+          paramArgIt->getType(), nullptr, param->name);
+      builder()->CreateStore(&*paramArgIt, alloca);
       namedValues_[param->name] = alloca;
     }
   }
@@ -10053,15 +10258,18 @@ llvm::Value *LLVMCodeGenerator::generateLambdaExpr(
 
   restoreOuterState();
 
-  llvm::Type *ptrTy = llvm::PointerType::getUnqual(context());
-  if (func->getType() == ptrTy) {
-    return func;
+  llvm::Value *fnValue = func;
+  if (fnValue->getType() != ptrTy) {
+    fnValue = builder()->CreatePointerCast(fnValue, ptrTy,
+                                           funcName + "_fnptr");
   }
-  // 恢复外层插入点后再创建 cast；若外层块为空则退回常量表达式 cast。
-  if (savedBlock) {
-    return builder()->CreatePointerCast(func, ptrTy, funcName + "_ptr");
-  }
-  return llvm::ConstantExpr::getPointerCast(func, ptrTy);
+  auto *closureTy = typeLowering_.getOrCreateClosureType();
+  llvm::Value *closure = llvm::UndefValue::get(closureTy);
+  closure = builder()->CreateInsertValue(closure, fnValue, 0,
+                                         funcName + "_fn");
+  closure = builder()->CreateInsertValue(closure, envPtr, 1,
+                                         funcName + "_env");
+  return closure;
 }
 
 // 生成反射表达式

@@ -328,6 +328,8 @@ private:
   llvm::Value *
   generateBuiltinVarExpr(std::unique_ptr<ast::BuiltinVarExpr> builtinVarExpr);
   llvm::Value *generateLambdaExpr(std::unique_ptr<ast::LambdaExpr> lambdaExpr);
+  // 为 ^named 生成统一闭包 ABI 的 thunk：忽略隐藏 env 参数并转发到目标函数。
+  llvm::Function *getOrCreateFunctionPointerThunk(llvm::Function *target);
   llvm::Value *
   generateReflectionExpr(std::unique_ptr<ast::ReflectionExpr> reflectionExpr);
   llvm::Value *generateLiteral(std::unique_ptr<ast::Literal> literal);
@@ -464,6 +466,7 @@ private:
   std::unordered_map<std::string, std::unordered_map<std::string, unsigned>>
       structInfo_;
   std::unordered_map<std::string, llvm::Function *> functions_;
+  std::unordered_map<llvm::Function *, llvm::Function *> functionPointerThunks_;
 
   // 枚举类型名集合
   std::unordered_set<std::string> enumTypes_;

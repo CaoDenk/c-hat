@@ -37,6 +37,8 @@ public:
   llvm::StructType *getOrCreateInterfaceFatType(const std::string &name);
   llvm::StructType *findInterfaceFatType(const std::string &name) const;
   llvm::Type *getLiteralViewType();
+  // 运行期函数值/闭包统一 ABI：{ i8* fnptr, i8* envptr }。
+  llvm::StructType *getOrCreateClosureType();
 
 private:
   llvm::LLVMContext &context_;
@@ -46,6 +48,7 @@ private:
   std::unordered_map<llvm::StructType *, llvm::Type *> sliceElementTypes_;
   std::unordered_map<std::string, llvm::StructType *> interfaceFatTypes_;
   llvm::StructType *literalViewType_ = nullptr;
+  llvm::StructType *closureType_ = nullptr;
 };
 
 } // namespace llvm_codegen

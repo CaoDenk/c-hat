@@ -7,12 +7,17 @@
 #include <vector>
 
 namespace c_hat {
+namespace types {
+class Type;
+}
 namespace ast {
 
 struct Capture {
   std::string name;
   bool byRef;
   bool isMove;
+  // 语义分析解析后的被捕获变量类型（去掉引用/只读包装后的值类型）。
+  std::shared_ptr<types::Type> resolvedType;
 
   Capture(const std::string &name, bool byRef = false, bool isMove = false)
       : name(name), byRef(byRef), isMove(isMove) {}

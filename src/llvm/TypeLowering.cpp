@@ -60,6 +60,11 @@ llvm::Type *TypeLowering::lower(const std::shared_ptr<types::Type> &type) {
     return nullptr;
   }
   if (auto *pointerType = dynamic_cast<types::PointerType *>(type.get())) {
+    if (auto pointee = pointerType->getPointeeType()) {
+      if (std::dynamic_pointer_cast<types::FunctionType>(pointee)) {
+        return lower(pointee);
+      }
+    }
     if (!lower(pointerType->getPointeeType())) {
       return nullptr;
     }
@@ -123,7 +128,7 @@ llvm::Type *TypeLowering::lower(const std::shared_ptr<types::Type> &type) {
         return nullptr;
       }
     }
-    return llvm::PointerType::getUnqual(context_);
+    return getOrCreateClosureType();
   }
   if (auto *unionType = dynamic_cast<types::UnionType *>(type.get())) {
     const auto &members = unionType->getMemberTypes();
@@ -239,6 +244,15 @@ llvm::Type *TypeLowering::getLiteralViewType() {
   fields.push_back(llvm::Type::getInt64Ty(context_));
   literalViewType_ = llvm::StructType::create(context_, fields, "literalview");
   return literalViewType_;
+}
+
+llvm::StructType *TypeLowering::getOrCreateClosureType() {
+  if (closureType_) {
+    return closureType_;
+  }
+  llvm::Type *ptrType = llvm::PointerType::getUnqual(context_);
+  closureType_ = llvm::StructType::create(context_, {ptrType, ptrType}, "c_hat_closure");
+  return closureType_;
 }
 
 } // namespace llvm_codegen

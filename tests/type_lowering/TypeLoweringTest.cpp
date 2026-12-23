@@ -80,8 +80,13 @@ TEST_CASE("TypeLowering: aggregates, pointers, nullable and tuples",
   REQUIRE(tuple->getElementType(0)->isIntegerTy(32));
   REQUIRE(tuple->getElementType(1)->isDoubleTy());
 
-  REQUIRE(lowering.lower(TypeFactory::getFunctionType(
-              intType, {intType, doubleType}))->isPointerTy());
+  // 函数值/闭包统一 ABI：{ fnptr, envptr }。
+  auto *closure = llvm::dyn_cast<llvm::StructType>(lowering.lower(
+      TypeFactory::getFunctionType(intType, {intType, doubleType})));
+  REQUIRE(closure != nullptr);
+  REQUIRE(closure->getNumElements() == 2);
+  REQUIRE(closure->getElementType(0)->isPointerTy());
+  REQUIRE(closure->getElementType(1)->isPointerTy());
   REQUIRE(lowering.lower(std::make_shared<c_hat::types::EnumType>("Color"))
               ->isIntegerTy(32));
   REQUIRE(lowering.lower(std::make_shared<c_hat::types::UnionType>(

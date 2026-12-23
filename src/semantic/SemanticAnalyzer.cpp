@@ -7990,6 +7990,10 @@ SemanticAnalyzer::analyzeUnaryExpr(ast::UnaryExpr *unaryExpr) {
         }
       }
     }
+    // 函数值本身按 FunctionType（闭包/函数指针 ABI）处理，不再套 PointerType。
+    if (std::dynamic_pointer_cast<types::FunctionType>(operandType)) {
+      return operandType;
+    }
     // 检查操作数是否是 const 变量
     bool isConstVar = false;
     if (auto *ident = dynamic_cast<ast::Identifier *>(unaryExpr->expr.get())) {
@@ -10737,16 +10741,45 @@ SemanticAnalyzer::analyzeFoldExpr(ast::FoldExpr *foldExpr) {
 }
 std::shared_ptr<types::Type>
 SemanticAnalyzer::analyzeLambdaExpr(ast::LambdaExpr *lambdaExpr) {
-  if (!lambdaExpr->captures.empty()) {
-    error("Capturing lambdas are not supported; use an inline lambda in "
-          "pack/reflection pipelines or pass captured values explicitly",
-          *lambdaExpr);
-    return nullptr;
-  }
-
   std::vector<std::shared_ptr<types::Type>> paramTypes;
   std::vector<std::string> paramNames;
+  std::vector<std::pair<std::string, std::shared_ptr<types::Type>>> captureDecls;
   bool ok = true;
+  for (auto &capture : lambdaExpr->captures) {
+    if (capture.isMove) {
+      error("Move capture is not supported in runtime lambdas: [" +
+                capture.name + "]",
+            *lambdaExpr);
+      ok = false;
+      break;
+    }
+    auto symbol = symbolTable.lookupSymbol(capture.name);
+    auto varSymbol = std::dynamic_pointer_cast<VariableSymbol>(symbol);
+    if (!varSymbol || !varSymbol->getType()) {
+      error("Lambda capture is not a variable: " + capture.name, *lambdaExpr);
+      ok = false;
+      break;
+    }
+    auto capturedType = varSymbol->getType();
+    for (int depth = 0; capturedType && depth < 4; ++depth) {
+      if (auto ref =
+              std::dynamic_pointer_cast<types::ReferenceType>(capturedType)) {
+        capturedType = ref->getBaseType();
+      } else if (auto ro =
+                     std::dynamic_pointer_cast<types::ReadonlyType>(capturedType)) {
+        capturedType = ro->getBaseType();
+      } else {
+        break;
+      }
+    }
+    if (!capturedType) {
+      error("Invalid lambda capture type: " + capture.name, *lambdaExpr);
+      ok = false;
+      break;
+    }
+    capture.resolvedType = capturedType;
+    captureDecls.emplace_back(capture.name, capturedType);
+  }
   for (auto &param : lambdaExpr->params) {
     auto *paramNode = dynamic_cast<ast::Parameter *>(param.get());
     if (!paramNode || paramNode->name.empty()) {
@@ -10775,6 +10808,10 @@ SemanticAnalyzer::analyzeLambdaExpr(ast::LambdaExpr *lambdaExpr) {
   }
 
   symbolTable.enterScope();
+  for (const auto &[captureName, captureType] : captureDecls) {
+    symbolTable.addSymbol(
+        std::make_shared<VariableSymbol>(captureName, captureType));
+  }
   for (size_t i = 0; i < paramNames.size(); ++i) {
     symbolTable.addSymbol(
         std::make_shared<VariableSymbol>(paramNames[i], paramTypes[i]));

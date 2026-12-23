@@ -6103,13 +6103,7 @@ TEST_CASE("Integration: non-capturing lambdas and function pointers",
       "    return op(20, 21) + op2(1, 1) - 1;\n"
       "}\n") == 42);
 
-  // 捕获 lambda、参数类型缺失和函数指针实参个数错误均被语义拒绝。
-  REQUIRE(compileAndRun(
-      "func main() -> int {\n"
-      "    int x = 40;\n"
-      "    var f = [x](int y) => x + y;\n"
-      "    return f(2);\n"
-      "}\n") == -2);
+  // 参数类型缺失和函数指针实参个数错误均被语义拒绝。
   REQUIRE(compileAndRun(
       "func main() -> int {\n"
       "    var f = [](a) => a + 1;\n"
@@ -6119,6 +6113,62 @@ TEST_CASE("Integration: non-capturing lambdas and function pointers",
       "func main() -> int {\n"
       "    var f = [](int a, int b) => a + b;\n"
       "    return f(1);\n"
+      "}\n") == -2);
+}
+
+TEST_CASE("Integration: capturing runtime lambdas",
+          "[integration][lambda][capture]") {
+  // [x] 按值快照：创建后修改外层变量不影响 lambda 内的副本。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int x = 41;\n"
+      "    var f = [x](int y) => x + y;\n"
+      "    x = 0;\n"
+      "    return f(1);\n"
+      "}\n") == 42);
+
+  // [&x] 按引用捕获：lambda 内修改直接作用到外层变量。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int x = 40;\n"
+      "    var f = [&x](int y) { x = x + 1; return x + y; };\n"
+      "    int r = f(0);\n"
+      "    return r + x - 40;\n"
+      "}\n") == 42);
+
+  // 按值捕获环境堆分配，lambda 作为返回值逃逸后仍可调用。
+  REQUIRE(compileAndRun(
+      "func make_adder(int x) -> func(int) -> int {\n"
+      "    var f = [x](int y) => x + y;\n"
+      "    return f;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    var add = make_adder(40);\n"
+      "    return add(2);\n"
+      "}\n") == 42);
+
+  // 多捕获 + 作为高阶函数实参传递闭包。
+  REQUIRE(compileAndRun(
+      "func apply(func(int) -> int f, int x) -> int { return f(x); }\n"
+      "func main() -> int {\n"
+      "    int a = 40;\n"
+      "    int b = 1;\n"
+      "    var f = [a, b](int y) => a + y + b;\n"
+      "    a = 0;\n"
+      "    return apply(f, 1);\n"
+      "}\n") == 42);
+
+  // 移动捕获和捕获非变量仍被语义拒绝。
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    int x = 40;\n"
+      "    var f = [=x](int y) => x + y;\n"
+      "    return f(2);\n"
+      "}\n") == -2);
+  REQUIRE(compileAndRun(
+      "func main() -> int {\n"
+      "    var f = [nope](int y) => y;\n"
+      "    return f(2);\n"
       "}\n") == -2);
 }
 
