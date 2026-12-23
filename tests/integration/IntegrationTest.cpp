@@ -5493,6 +5493,72 @@ TEST_CASE("Integration: variadic pack initializer fold and explicit args",
       "func main() -> int { return product(); }\n") == -2);
 }
 
+TEST_CASE("Integration: method receiver lvalue mutation",
+          "[integration][class][method]") {
+  REQUIRE(compileAndRun(
+      "class Counter {\n"
+      "    int total;\n"
+      "    Counter() { total = 0; }\n"
+      "    func bump(int d) { total += d; }\n"
+      "    func value() -> int { return total; }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    Counter c = Counter();\n"
+      "    c.bump(5);\n"
+      "    c.bump(7);\n"
+      "    return c.value();\n"
+      "}\n") == 12);
+
+  // 临时接收者没有可取地址的存储，仍按值副本调用。
+  REQUIRE(compileAndRun(
+      "class Box {\n"
+      "    int v;\n"
+      "    Box(int x) { v = x; }\n"
+      "    func value() -> int { return v; }\n"
+      "}\n"
+      "func main() -> int { return Box(9).value() * 4 + 6; }\n") == 42);
+}
+
+TEST_CASE("Integration: variadic pack methods",
+          "[integration][generics][pack][method]") {
+  REQUIRE(compileAndRun(
+      "func first3(int a, int b, int c) -> int { return a * 100 + b * 10 + c; }\n"
+      "func sum3(int a, int b, int c) -> int { return a + b + c; }\n"
+      "struct S {\n"
+      "    int total;\n"
+      "    func add(int b, int... xs) -> int {\n"
+      "        total += (b + ... + xs);\n"
+      "        return total;\n"
+      "    }\n"
+      "    func forward(int... xs) -> int { return first3(xs...); }\n"
+      "    func callSum(int... xs) -> int { return sum3(xs...); }\n"
+      "}\n"
+      "class C {\n"
+      "    int total;\n"
+      "    C() { total = 0; }\n"
+      "    func add(int... xs) { total += (... + xs); }\n"
+      "    func addInit(int b, int... xs) { total += (b + ... + xs); }\n"
+      "    func sum() -> int { return total; }\n"
+      "    func empty(int b, int... xs) -> int { return (b + ... + xs); }\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    S s = S(0);\n"
+      "    if (s.add(5, 1, 2) != 8) { return 1; }\n"
+      "    if (s.add(3) != 11) { return 2; }\n"
+      "    if (s.forward(2, 4, 6) != 246) { return 3; }\n"
+      "    if (s.callSum(10, 20, 30) != 60) { return 4; }\n"
+      "    C c = C();\n"
+      "    c.add(1, 2, 3);\n"
+      "    c.addInit(10, 4, 5);\n"
+      "    if (c.sum() != 25) { return 5; }\n"
+      "    if (c.empty(7) != 7) { return 6; }\n"
+      "    C[] cs = new C[2];\n"
+      "    cs[1].add(40, 2);\n"
+      "    if (cs[1].sum() != 42) { return 7; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: variadic pack fold and expansion",
           "[integration][generics][fold][expansion]") {
   REQUIRE(compileAndRun(

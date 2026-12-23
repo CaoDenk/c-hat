@@ -31,6 +31,18 @@ wrapSubstatementScope(std::unique_ptr<ast::Statement> stmt) {
 }
 
 namespace {
+// 具名变参 pack 方法原型：等待语义层在调用点单态化后插入宿主成员向量，
+// codegen 跳过原始声明，只生成具体化后的副本。
+bool isUnspecializedPackFunction(const ast::FunctionDecl *func) {
+  if (!func || func->params.empty()) {
+    return false;
+  }
+  auto *lastParam =
+      dynamic_cast<ast::Parameter *>(func->params.back().get());
+  return lastParam && lastParam->isVariadic && !lastParam->name.empty() &&
+         lastParam->type != nullptr;
+}
+
 // 标量数值转换：整数/浮点互转、int 宽度调整，以及 float/double 之间的 fpext/fptrunc。
 llvm::Value *coerceScalarNumericType(llvm::Value *value, llvm::Type *targetType,
                                      llvm::IRBuilder<> &builder,
@@ -2587,6 +2599,9 @@ llvm::Value *LLVMCodeGenerator::generateClassDecl(
   bool declaresVirtualDestructor = false;
   for (auto &member : classDecl->members) {
     if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(member.get())) {
+      if (isUnspecializedPackFunction(funcDecl)) {
+        continue;
+      }
       if (funcDecl->name == classDecl->name) {
         continue;
       }
@@ -2907,6 +2922,9 @@ llvm::Value *LLVMCodeGenerator::generateClassDecl(
       }
     } else if (auto *funcDecl =
                    dynamic_cast<ast::FunctionDecl *>(member.get())) {
+      if (isUnspecializedPackFunction(funcDecl)) {
+        continue;
+      }
       functions.push_back(std::move(member));
     } else if (dynamic_cast<ast::GetterDecl *>(member.get()) ||
                dynamic_cast<ast::SetterDecl *>(member.get())) {
@@ -2979,6 +2997,9 @@ llvm::Value *LLVMCodeGenerator::generateStructDecl(
       }
     } else if (auto *funcDecl =
                    dynamic_cast<ast::FunctionDecl *>(member.get())) {
+      if (isUnspecializedPackFunction(funcDecl)) {
+        continue;
+      }
       functions.push_back(std::move(member));
     } else if (dynamic_cast<ast::GetterDecl *>(member.get()) ||
                dynamic_cast<ast::SetterDecl *>(member.get())) {
@@ -6835,7 +6856,27 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
       }
     }
 
-    llvm::Value *object = generateExpression(std::move(member->object));
+    // 接收者若是可取地址的存储（局部值变量、字段、下标元素），直接把
+    // 其地址作为 this，避免把方法调用作用在临时副本上导致字段修改丢失。
+    llvm::Value *object = nullptr;
+    if (auto *objIdent =
+            dynamic_cast<ast::Identifier *>(member->object.get())) {
+      auto storageIt = namedValues_.find(objIdent->name);
+      if (storageIt != namedValues_.end() && storageIt->second) {
+        if (auto *alloca =
+                llvm::dyn_cast<llvm::AllocaInst>(storageIt->second)) {
+          if (alloca->getAllocatedType()->isStructTy()) {
+            object = alloca;
+          }
+        }
+      }
+    } else if (dynamic_cast<ast::MemberExpr *>(member->object.get()) ||
+               dynamic_cast<ast::SubscriptExpr *>(member->object.get())) {
+      object = getExpressionLValue(cloneExpression(member->object.get()));
+    }
+    if (!object) {
+      object = generateExpression(std::move(member->object));
+    }
     if (!object) {
       return nullptr;
     }

@@ -84,6 +84,13 @@ private:
   std::unordered_map<std::string, ast::FunctionDecl *> genericFunctions_;
   // 具名变参参数包函数：名称 -> 声明。
   std::unordered_map<std::string, ast::FunctionDecl *> packFunctions_;
+  // 类/结构体中的具名变参 pack 方法：owner::method -> 声明与宿主。
+  struct PackMethodInfo {
+    ast::FunctionDecl *decl = nullptr;
+    ast::ClassDecl *classDecl = nullptr;
+    ast::StructDecl *structDecl = nullptr;
+  };
+  std::unordered_map<std::string, PackMethodInfo> packMethods_;
   std::unordered_map<std::string, ast::FunctionDecl *> packSpecializations_;
 
   // 接口默认实现：接口名 -> 方法名 -> 默认方法声明。
@@ -111,7 +118,10 @@ private:
   ast::FunctionDecl *specializePackFunction(
       const std::string &lookupName, ast::FunctionDecl *generic,
       const std::vector<std::shared_ptr<types::Type>> &argTypes,
-      const std::vector<std::shared_ptr<types::Type>> &explicitTypeArgs);
+      const std::vector<std::shared_ptr<types::Type>> &explicitTypeArgs,
+      ast::ClassDecl *ownerClass = nullptr,
+      ast::StructDecl *ownerStruct = nullptr,
+      std::shared_ptr<types::ClassType> ownerType = nullptr);
   std::shared_ptr<types::Type>
   instantiateGenericClass(const std::string &name,
                           const std::vector<ast::Type *> &typeArgs);

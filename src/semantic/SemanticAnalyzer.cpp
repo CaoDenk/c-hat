@@ -1784,6 +1784,11 @@ void SemanticAnalyzer::analyzeClassDecl(ast::ClassDecl *classDecl) {
   // 然后分析所有成员
   for (auto &member : classDecl->members) {
     if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(member.get())) {
+      if (isPackFunctionDecl(funcDecl)) {
+        packMethods_[classDecl->name + "::" + funcDecl->name] =
+            PackMethodInfo{funcDecl, classDecl, nullptr};
+        continue;
+      }
       // 分析方法声明
       analyzeFunctionDecl(funcDecl, classType);
 
@@ -2795,7 +2800,9 @@ rewriteComptimeLoopJumps(std::unique_ptr<ast::Statement> stmt,
 ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
     const std::string &lookupName, ast::FunctionDecl *generic,
     const std::vector<std::shared_ptr<types::Type>> &argTypes,
-    const std::vector<std::shared_ptr<types::Type>> &explicitTypeArgs) {
+    const std::vector<std::shared_ptr<types::Type>> &explicitTypeArgs,
+    ast::ClassDecl *ownerClass, ast::StructDecl *ownerStruct,
+    std::shared_ptr<types::ClassType> ownerType) {
   if (!generic) {
     return nullptr;
   }
@@ -2803,6 +2810,10 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
   if (!packParam) {
     return nullptr;
   }
+  const bool isMethod = ownerClass != nullptr || ownerStruct != nullptr;
+  const std::string ownerName =
+      ownerClass ? ownerClass->name
+                 : (ownerStruct ? ownerStruct->name : std::string());
   size_t packParamIndex = generic->params.size() - 1;
   // 确认具名变参参数位于参数列表末尾，且前面没有其它未命名变参。
   for (size_t i = 0; i < packParamIndex; ++i) {
@@ -2939,6 +2950,11 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
 
   const std::string resolvedName = generic->name;
   std::string specializedName = resolvedName + "__pk";
+  if (isMethod && !ownerName.empty()) {
+    // 成员函数的语义符号是全局注册的；带宿主前缀避免多个类出现同名
+    // pack 方法时单态化符号（及其方法名）互相冲突。
+    specializedName = ownerName + "__" + specializedName;
+  }
   if (argTypes.empty()) {
     specializedName += "_0";
     if (!explicitTypeArgs.empty()) {
@@ -2960,7 +2976,9 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
                                                : std::string("unknown"));
     }
   }
-  auto existing = packSpecializations_.find(specializedName);
+  const std::string cacheKey =
+      isMethod ? ownerName + "::" + specializedName : specializedName;
+  auto existing = packSpecializations_.find(cacheKey);
   if (existing != packSpecializations_.end()) {
     return existing->second;
   }
@@ -3449,7 +3467,29 @@ ast::FunctionDecl *SemanticAnalyzer::specializePackFunction(
     return nullptr;
   }
 
-  packSpecializations_[specializedName] = raw;
+  packSpecializations_[cacheKey] = raw;
+  if (isMethod) {
+    // 把单态化后的方法克隆加入宿主类/结构体，由 codegen 按普通成员函数生成。
+    if (ownerClass) {
+      ownerClass->members.push_back(std::move(cloned));
+    } else {
+      ownerStruct->members.push_back(std::move(cloned));
+    }
+    auto savedClassName = currentClassName_;
+    auto savedClassType = currentClassType_;
+    if (!ownerName.empty()) {
+      currentClassName_ = ownerName;
+    }
+    if (ownerType) {
+      currentClassType_ = ownerType;
+    }
+    registeringGenericSpecialization_ = true;
+    analyzeFunctionDecl(raw, ownerType, true);
+    registeringGenericSpecialization_ = false;
+    currentClassName_ = savedClassName;
+    currentClassType_ = savedClassType;
+    return raw;
+  }
   instantiatedFunctions_.insert(specializedName);
   functionSpecializations_.push_back(std::move(cloned));
 
@@ -3676,6 +3716,11 @@ void SemanticAnalyzer::analyzeStructDecl(ast::StructDecl *structDecl) {
       metadata.fields.push_back(fieldMeta);
       metadata.size += 8;
     } else if (auto *funcDecl = dynamic_cast<ast::FunctionDecl *>(member.get())) {
+      if (isPackFunctionDecl(funcDecl)) {
+        packMethods_[structDecl->name + "::" + funcDecl->name] =
+            PackMethodInfo{funcDecl, nullptr, structDecl};
+        continue;
+      }
       analyzeFunctionDecl(funcDecl, structType);
 
       // 把方法登记到结构体类型，供成员调用解析。
@@ -8462,6 +8507,94 @@ SemanticAnalyzer::analyzeCallExpr(ast::CallExpr *callExpr) {
   // 处理成员表达式调用的情况（如 Math.square(4)）
   if (auto *memberExpr =
           dynamic_cast<ast::MemberExpr *>(callExpr->callee.get())) {
+    // 类/结构体具名变参 pack 方法：按接收者动态绑定到宿主声明并单态化。
+    bool hasPackMethodName = false;
+    if (!packMethods_.empty()) {
+      const std::string suffix = "::" + memberExpr->member;
+      for (const auto &entry : packMethods_) {
+        if (entry.first.size() >= suffix.size() &&
+            entry.first.compare(entry.first.size() - suffix.size(),
+                                suffix.size(), suffix) == 0) {
+          hasPackMethodName = true;
+          break;
+        }
+      }
+    }
+    if (hasPackMethodName) {
+      auto receiverType = analyzeExpression(memberExpr->object.get());
+      while (receiverType &&
+             (receiverType->isPointer() || receiverType->isReference() ||
+              receiverType->isReadonly())) {
+        if (receiverType->isPointer()) {
+          auto ptrType =
+              std::dynamic_pointer_cast<types::PointerType>(receiverType);
+          receiverType = ptrType ? ptrType->getPointeeType() : nullptr;
+        } else if (receiverType->isReference()) {
+          auto refType =
+              std::dynamic_pointer_cast<types::ReferenceType>(receiverType);
+          receiverType = refType ? refType->getBaseType() : nullptr;
+        } else {
+          receiverType = receiverType->getBaseType();
+        }
+      }
+      if (auto *receiverClass =
+              dynamic_cast<types::ClassType *>(receiverType.get())) {
+        std::vector<std::shared_ptr<types::ClassType>> pending{
+            std::dynamic_pointer_cast<types::ClassType>(receiverType)};
+        std::unordered_set<std::string> visited;
+        const PackMethodInfo *packInfo = nullptr;
+        std::shared_ptr<types::ClassType> packOwnerType;
+        while (!pending.empty() && !packInfo) {
+          auto current = pending.back();
+          pending.pop_back();
+          if (!current || !visited.insert(current->getName()).second) {
+            continue;
+          }
+          auto it = packMethods_.find(current->getName() + "::" +
+                                      memberExpr->member);
+          if (it != packMethods_.end()) {
+            packInfo = &it->second;
+            packOwnerType = current;
+            break;
+          }
+          for (const auto &base : current->getBaseClasses()) {
+            pending.push_back(base);
+          }
+        }
+        if (packInfo) {
+          const std::string ownerName =
+              packInfo->classDecl
+                  ? packInfo->classDecl->name
+                  : (packInfo->structDecl ? packInfo->structDecl->name
+                                          : std::string());
+          auto *specialized = specializePackFunction(
+              ownerName + "." + memberExpr->member, packInfo->decl, argTypes,
+              {}, packInfo->classDecl, packInfo->structDecl, packOwnerType);
+          if (!specialized) {
+            return nullptr;
+          }
+          memberExpr->member = specialized->name;
+          memberExpr->structName = receiverClass->getName();
+          memberExpr->virtualDispatch = false;
+          memberExpr->movableReceiverCall = false;
+          std::shared_ptr<types::Type> returnType =
+              types::TypeFactory::getPrimitiveType(
+                  types::PrimitiveType::Kind::Void);
+          if (specialized->returnType) {
+            if (auto *returnTypeNode =
+                    dynamic_cast<ast::Type *>(specialized->returnType.get())) {
+              returnType = model_.getTypeNodeType(returnTypeNode);
+              if (!returnType) {
+                returnType = analyzeType(returnTypeNode);
+              }
+            }
+          }
+          model_.setExpressionType(callExpr, returnType);
+          return returnType;
+        }
+      }
+    }
+
     // 分析成员表达式，获取方法返回类型
     auto methodReturnType = analyzeMemberExpr(memberExpr);
     if (memberExpr->movableReceiverCall) {
