@@ -6434,16 +6434,31 @@ llvm::Value *LLVMCodeGenerator::coerceCallArgument(llvm::Value *arg,
     }
   }
 
-  // 切片地址 -> 切片值。
-  if (alloca && isSliceStructType(valueType) && paramType == valueType) {
-    return builder()->CreateLoad(valueType, alloca, "call.slice.load");
+  // 切片 / literalview 地址 -> 视图值。
+  auto isLiteralViewStructType = [&](llvm::Type *type) -> bool {
+    auto *structType = llvm::dyn_cast_or_null<llvm::StructType>(type);
+    return structType && structType->hasName() &&
+           structType->getName() == "literalview";
+  };
+  if (alloca && paramType == valueType &&
+      (isSliceStructType(valueType) ||
+       isLiteralViewStructType(valueType))) {
+    return builder()->CreateLoad(valueType, alloca, "call.view.load");
   }
 
-  // 字节指针 / 字符串字面量 -> byte[] 切片视图。
-  if (paramType->isStructTy() && isSliceStructType(paramType) &&
-      arg->getType()->isPointerTy()) {
-    auto *sliceType = llvm::cast<llvm::StructType>(paramType);
-    llvm::Type *elementType = getSliceElementType(sliceType);
+  // 字节指针 / 字符串字面量 -> byte[] 切片或 literalview 视图。
+  if (paramType->isStructTy() &&
+      (isSliceStructType(paramType) ||
+       isLiteralViewStructType(paramType)) &&
+      arg->getType()->isPointerTy() &&
+      !(alloca && isLiteralViewStructType(valueType))) {
+    llvm::Type *elementType = nullptr;
+    if (isSliceStructType(paramType)) {
+      auto *sliceType = llvm::cast<llvm::StructType>(paramType);
+      elementType = getSliceElementType(sliceType);
+    } else {
+      elementType = llvm::Type::getInt8Ty(context());
+    }
     if (elementType && elementType->isIntegerTy(8)) {
       llvm::FunctionCallee strlenFn = module()->getOrInsertFunction(
           "strlen", llvm::FunctionType::get(llvm::Type::getInt64Ty(context()),
@@ -7190,10 +7205,11 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
         auto sretArgs = coerceCallArguments(it->second, args, 1);
         return emitSretCall(it->second, it->first, sretArgs);
       }
+      auto coercedArgs = coerceCallArguments(it->second, args);
       if (it->second->getReturnType()->isVoidTy()) {
-        return builder()->CreateCall(it->second, args);
+        return builder()->CreateCall(it->second, coercedArgs);
       }
-      return builder()->CreateCall(it->second, args, "mcall");
+      return builder()->CreateCall(it->second, coercedArgs, "mcall");
     }
 
     // 扩展方法/普通函数回退：把对象作为第一个参数
@@ -7203,10 +7219,11 @@ LLVMCodeGenerator::generateCallExpr(std::unique_ptr<ast::CallExpr> callExpr) {
         auto sretArgs = coerceCallArguments(it->second, args);
         return emitSretCall(it->second, it->first, sretArgs);
       }
+      auto coercedArgs = coerceCallArguments(it->second, args);
       if (it->second->getReturnType()->isVoidTy()) {
-        return builder()->CreateCall(it->second, args);
+        return builder()->CreateCall(it->second, coercedArgs);
       }
-      return builder()->CreateCall(it->second, args, "mcall");
+      return builder()->CreateCall(it->second, coercedArgs, "mcall");
     }
 
     // 方法可能尚未生成函数体：按语义类型创建前向声明。
@@ -8147,6 +8164,49 @@ llvm::Value *LLVMCodeGenerator::generateMemberExpr(
                                            ident->name + ".load");
           }
         }
+      }
+    }
+  }
+  if (!object) {
+    // 固定数组变量的 `.ptr` 必须基于原始 alloca 取地址；若先走
+    // generateExpression 会把整个数组加载到临时副本，导致通过 `.ptr`
+    // 写回（例如 snprintf(tmp.ptr, ...)）全部写到副本上。
+    // 切片/类字段的 `.ptr` 原本就是普通值或字段指针，不在此处接管。
+    const std::string &memberNameForLValue = memberExpr->member;
+    if (memberNameForLValue == "ptr") {
+      std::function<bool(ast::Expression *)> isSimpleLValue =
+          [&](ast::Expression *e) -> bool {
+        if (dynamic_cast<ast::Identifier *>(e) ||
+            dynamic_cast<ast::SelfExpr *>(e)) {
+          return true;
+        }
+        if (auto *m = dynamic_cast<ast::MemberExpr *>(e)) {
+          if (m->tupleFieldAccess) {
+            return false;
+          }
+          return isSimpleLValue(m->object.get());
+        }
+        return false;
+      };
+      bool wantArrayLikeLValue = true;
+      if (semanticModel_) {
+        auto ownerType =
+            getExpressionSemanticType(memberExpr->object.get());
+        while (ownerType &&
+               (ownerType->isReference() || ownerType->isReadonly())) {
+          if (ownerType->isReference()) {
+            auto ref = std::dynamic_pointer_cast<types::ReferenceType>(
+                ownerType);
+            ownerType = ref ? ref->getBaseType() : nullptr;
+          } else {
+            ownerType = ownerType->getBaseType();
+          }
+        }
+        wantArrayLikeLValue = ownerType && ownerType->isArray();
+      }
+      if (wantArrayLikeLValue && isSimpleLValue(memberExpr->object.get())) {
+        object = getExpressionLValue(
+            cloneExpression(memberExpr->object.get()));
       }
     }
   }

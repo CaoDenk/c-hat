@@ -1,5 +1,9 @@
 module std.text;
 
+extern "C" {
+    func snprintf(byte^ buf, ulong count, byte!^ format, ...) -> int;
+}
+
 // 字符串插值 Handler 实现：把字面量和常见标量/文本值格式化到固定缓冲区，
 // result() 返回指向缓冲区的 string 视图。
 public struct TextHandler {
@@ -109,19 +113,32 @@ public struct TextHandler {
         }
     }
 
+    public func append_formatted_double(double v) {
+        if (len >= 1023) { return; }
+        byte[64] tmp = [0; 64];
+        int n = snprintf(tmp.ptr, 64 as ulong, "%g", v);
+        if (n <= 0) { return; }
+        int i = 0;
+        while (i < n && len < 1024) {
+            buf[len] = tmp[i];
+            len = len + 1;
+            i = i + 1;
+        }
+    }
+
+    public func append_value_float(float v) {
+        self.append_formatted_double(v as double);
+    }
+
+    public func append_value_double(double v) {
+        self.append_formatted_double(v);
+    }
+
     public func append_value_bool(bool v) {
-        if (len >= 1020) { return; }
         if (v) {
-            self.buf[self.len] = 116 as byte; self.len = self.len + 1;
-            self.buf[self.len] = 114 as byte; self.len = self.len + 1;
-            self.buf[self.len] = 117 as byte; self.len = self.len + 1;
-            self.buf[self.len] = 101 as byte; self.len = self.len + 1;
+            self.append_literal("true");
         } else {
-            self.buf[self.len] = 102 as byte; self.len = self.len + 1;
-            self.buf[self.len] = 97 as byte; self.len = self.len + 1;
-            self.buf[self.len] = 108 as byte; self.len = self.len + 1;
-            self.buf[self.len] = 115 as byte; self.len = self.len + 1;
-            self.buf[self.len] = 101 as byte; self.len = self.len + 1;
+            self.append_literal("false");
         }
     }
 

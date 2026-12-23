@@ -5445,6 +5445,96 @@ TEST_CASE("Integration: std.text interpolation handler",
       stdlibDir) == 42);
 }
 
+TEST_CASE("Integration: std.text interpolation float double bool",
+          "[integration][string][interpolation][std.text]") {
+  const std::string stdlibDir =
+      std::string(C_HAT_SOURCE_DIR) + "/stdlib";
+  REQUIRE(compileAndRunWithModules(
+      "import std.text;\n"
+      "func main() -> int {\n"
+      "    float f = 1.5;\n"
+      "    double d = -2.25;\n"
+      "    bool ok = true;\n"
+      "    bool no = false;\n"
+      "    string s = $\"f={f} d={d} ok={ok} no={no}\";\n"
+      "    if (s.len != 30) { return 1; }\n"
+      "    if (s.ptr[0] != 'f' || s.ptr[2] != '1' || s.ptr[3] != '.' || s.ptr[4] != '5') { return 2; }\n"
+      "    if (s.ptr[8] != '-' || s.ptr[9] != '2' || s.ptr[10] != '.' || s.ptr[11] != '2' || s.ptr[12] != '5') { return 3; }\n"
+      "    if (s.ptr[17] != 't' || s.ptr[20] != 'e') { return 4; }\n"
+      "    if (s.ptr[25] != 'f' || s.ptr[29] != 'e') { return 5; }\n"
+      "    float whole = 2.0;\n"
+      "    double neg = -0.5;\n"
+      "    string w = $\"w={whole} n={neg}\";\n"
+      "    if (w.len != 10) { return 6; }\n"
+      "    if (w.ptr[2] != '2' || w.ptr[6] != '-' || w.ptr[9] != '5') { return 7; }\n"
+      "    TextHandler h = TextHandler(0);\n"
+      "    h.append_value_float(3.5);\n"
+      "    h.append_value_double(-0.25);\n"
+      "    h.append_value_bool(false);\n"
+      "    string v = h.result();\n"
+      "    if (v.len != 13) { return 8; }\n"
+      "    if (v.ptr[0] != '3' || v.ptr[3] != '-' || v.ptr[7] != '5' || v.ptr[8] != 'f') { return 9; }\n"
+      "    return 42;\n"
+      "}\n",
+      stdlibDir) == 42);
+}
+
+TEST_CASE("Integration: literalview method argument coercion",
+          "[integration][literalview][method]") {
+  REQUIRE(compileAndRun(
+      "struct Sink {\n"
+      "    public byte[16] buf;\n"
+      "    public int count;\n"
+      "    public Sink(int unused) { count = 0; }\n"
+      "    public func take(literalview s) -> int {\n"
+      "        int i = 0;\n"
+      "        while (i < s.len && count < 16) {\n"
+      "            buf[count] = s.ptr[i];\n"
+      "            count += 1;\n"
+      "            i += 1;\n"
+      "        }\n"
+      "        return count;\n"
+      "    }\n"
+      "    public func take_self(literalview s) -> int {\n"
+      "        return self.take(s);\n"
+      "    }\n"
+      "    public func take_literal() -> int {\n"
+      "        return self.take(\"ef\");\n"
+      "    }\n"
+      "}\n"
+      "func take_fn(literalview s) -> int { return s.len; }\n"
+      "func main() -> int {\n"
+      "    Sink s = Sink(0);\n"
+      "    if (s.take(\"abcd\") != 4) { return 1; }\n"
+      "    if (s.take_literal() != 6) { return 2; }\n"
+      "    if (s.take_self(\"gh\") != 8) { return 3; }\n"
+      "    if (s.buf[0] != 'a' || s.buf[3] != 'd' || s.buf[5] != 'f' || s.buf[7] != 'h') { return 4; }\n"
+      "    if (take_fn(\"hello\") != 5) { return 5; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
+TEST_CASE("Integration: array ptr lvalue write",
+          "[integration][array][pointer]") {
+  REQUIRE(compileAndRun(
+      "func fill_two(byte^ p) {\n"
+      "    p[0] = 65 as byte;\n"
+      "    p[1] = 66 as byte;\n"
+      "}\n"
+      "func main() -> int {\n"
+      "    byte[4] a = [0, 0, 0, 0];\n"
+      "    a.ptr[2] = 67 as byte;\n"
+      "    fill_two(a.ptr);\n"
+      "    if (a[0] != 'A' || a[1] != 'B' || a[2] != 'C') { return 1; }\n"
+      "    if (a.len != 4) { return 2; }\n"
+      "    byte[4] b = [0, 0, 0, 0];\n"
+      "    byte[] view = b[0..4];\n"
+      "    view[3] = 68 as byte;\n"
+      "    if (b[3] != 'D') { return 3; }\n"
+      "    return 42;\n"
+      "}\n") == 42);
+}
+
 TEST_CASE("Integration: string interpolation byte slice",
           "[integration][string][interpolation]") {
   const std::string stdlibDir =
